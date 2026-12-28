@@ -3,7 +3,6 @@ import { kerbApi } from "./api/kerb";
 import { CommandPalette } from "./components/CommandPalette";
 import { DiffDrawer } from "./components/DiffDrawer";
 import { MainCanvas } from "./components/MainCanvas";
-import { MergeSafetyModal } from "./components/MergeSafetyModal";
 import { RepoConfigModal } from "./components/RepoConfigModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
@@ -15,14 +14,14 @@ import {
   appStore,
   bootstrapApp,
   closeDiffDrawer,
-  closeMergeModal,
+  confirmMergeTask,
   openDiffDrawer,
-  openMergeModal,
+  openNewConversation,
   resolveDecision,
   scopedTasks,
-  selectCoordinator,
   selectTask,
   setAppStore,
+  showActionError,
   toggleTheme,
   visibleTasks,
 } from "./store/appStore";
@@ -66,6 +65,14 @@ export function App() {
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
+        if (appStore.projects.length > 0) {
+          e.preventDefault();
+          openNewConversation();
+        }
+        return;
+      }
+
       if (e.key === "Escape") {
         if (appStore.draftCommentLine !== null) {
           setAppStore("draftCommentLine", null);
@@ -83,10 +90,6 @@ export function App() {
           setAppStore("paletteOpen", false);
           return;
         }
-        if (appStore.mergeModalTaskId !== null) {
-          closeMergeModal();
-          return;
-        }
         if (appStore.drawerTaskId !== null) {
           closeDiffDrawer();
           return;
@@ -101,8 +104,7 @@ export function App() {
         inInput ||
         appStore.paletteOpen ||
         appStore.settingsModalOpen ||
-        appStore.repoModalOpen ||
-        appStore.mergeModalTaskId !== null
+        appStore.repoModalOpen
       ) {
         return;
       }
@@ -117,10 +119,6 @@ export function App() {
       }
       if (key === "t") {
         toggleTheme();
-        return;
-      }
-      if (key === "0") {
-        selectCoordinator();
         return;
       }
       if (key === "1") {
@@ -158,21 +156,28 @@ export function App() {
         return;
       }
 
-      const cur = appStore.tasks.find((t) => t.id === appStore.activeId);
+      // Resolve active decision card via Y/E/N (works on active thread OR front card on Home Ask Deck)
+      const cur =
+        appStore.tasks.find((t) => t.id === appStore.activeId) ??
+        scopedTasks().find((t) => t.state === "blocked" || t.state === "failed");
+
+      if (appStore.activeId && cur) {
+        if (key === "d") {
+          e.preventDefault();
+          void openDiffDrawer(cur.id, 0);
+          return;
+        }
+        if (key === "m" && cur.state === "done") {
+          e.preventDefault();
+          void confirmMergeTask(cur.id).catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!msg.includes("合并冲突")) showActionError(err);
+          });
+          return;
+        }
+      }
+
       if (!cur) return;
-
-      if (key === "d") {
-        e.preventDefault();
-        void openDiffDrawer(cur.id, 0);
-        return;
-      }
-
-      if (key === "m" && cur.state === "done") {
-        openMergeModal(cur.id);
-        return;
-      }
-
-      // Active decision card quick keys: Y / E / N
       const detail = appStore.taskDetails[cur.id];
       if (!detail) return;
       const resolvedIds = new Set<string>();
@@ -212,13 +217,13 @@ export function App() {
   return (
     <Show
       when={!appStore.loading}
-      fallback={<div class="loading-screen">KERB // INITIALIZING SQLITE EVENT STORE...</div>}
+      fallback={<div class="loading-screen">正在加载 Kerb...</div>}
     >
       <Show
         when={!appStore.error}
         fallback={
           <div class="loading-screen" style={{ color: "var(--sig-blocked)" }}>
-            KERB // BOOT ERROR: {appStore.error}
+            启动失败：{appStore.error}
           </div>
         }
       >
@@ -230,9 +235,21 @@ export function App() {
           </div>
           <DiffDrawer />
           <CommandPalette />
-          <RepoConfigModal />
-          <SettingsModal />
-          <MergeSafetyModal />
+          <Show when={appStore.mode === "live"}>
+            <RepoConfigModal />
+            <SettingsModal />
+          </Show>
+          <Show when={appStore.actionError}>
+            <div class="action-error" role="alert">
+              <span>{appStore.actionError}</span>
+              <button
+                class="btn ghost sm"
+                onClick={() => setAppStore("actionError", null)}
+              >
+                关闭
+              </button>
+            </div>
+          </Show>
           <ToastStack />
         </div>
       </Show>

@@ -3,25 +3,81 @@
 //! task-scoped approvals, and cancellation.
 
 use crate::adapters::{
-    AdapterRunContext, AgentAdapter,
     claude_code::ClaudeCodeAdapter,
     codex::CodexAdapter,
     normalize_adapter_kind,
     opencode_acp::{AcpSpawnConfig, OpencodeAcpAdapter},
+    AdapterRunContext, AgentAdapter,
 };
 use crate::event_hub::EventHub;
-use crate::protocol::Task;
+use crate::protocol::{new_id, EventKind, EventSource, HubEnvelope, NewEvent, Task, TaskState};
 use crate::security::vault_guard;
 use crate::store::EventStore;
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
+
+type ActiveTasks = Arc<Mutex<HashMap<String, ActiveTurn>>>;
+
+struct ActiveTurn {
+    cancel: mpsc::Sender<()>,
+    cwd: std::path::PathBuf,
+    cancelling: bool,
+}
+
+struct TurnGuard {
+    active: ActiveTasks,
+    id: String,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+fn report_failure(store: &EventStore, hub: &EventHub, task: &Task, reason: &str) {
+    // Adapters can have already emitted a richer Error, or the user cancelled this turn.
+    if let Ok(current) = store.get_task(&task.id) {
+        if current.state == TaskState::Failed || current.state.is_hidden_archive() {
+            return;
+        }
+    }
+    let result = store.append_event(NewEvent {
+        task_id: Some(task.id.clone()),
+        project_id: task.project_id.clone(),
+        source: EventSource::Harness,
+        kind: EventKind::Error,
+        payload: json!({"card_id":new_id(), "kind":"error", "summary":reason,
+            "actions":[{"id":"retry","label":"重试","key":"Y","style":"primary"},
+                       {"id":"dismiss","label":"暂缓","key":"N","style":"ghost"}]}),
+    });
+    match result {
+        Ok((event, updated)) => {
+            let toast = crate::attention::evaluate_toast(&event, updated.as_ref());
+            hub.publish(HubEnvelope {
+                event: event.clone(),
+                task: updated.clone(),
+                toast,
+            });
+            crate::coordinator::report_task_transition(store, hub, &event, updated.as_ref());
+        }
+        Err(e) => eprintln!(
+            "Cannot persist runtime failure for {}: {reason} ({e})",
+            task.id
+        ),
+    }
+}
 
 pub struct RuntimeManager {
     store: Arc<EventStore>,
     hub: Arc<EventHub>,
     adapters: HashMap<&'static str, Arc<dyn AgentAdapter>>,
-    active_tasks: Arc<Mutex<HashMap<String, mpsc::Sender<()>>>>,
+    active_tasks: ActiveTasks,
     pending_decisions: Arc<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>>,
     vault_approvals: Arc<vault_guard::VaultApprovals>,
 }
@@ -46,15 +102,31 @@ impl RuntimeManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_adapter(
+        store: Arc<EventStore>,
+        hub: Arc<EventHub>,
+        adapter: Arc<dyn AgentAdapter>,
+    ) -> Self {
+        let mut manager = Self::new(store, hub);
+        manager.adapters.insert(adapter.kind(), adapter);
+        manager
+    }
+
     pub fn adapter(&self, kind: &str) -> Option<Arc<dyn AgentAdapter>> {
-        self.adapters.get(normalize_adapter_kind(kind)).cloned()
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "opencode" | "claude" | "claude_code" | "claude-code" | "codex" => {
+                self.adapters.get(normalize_adapter_kind(kind)).cloned()
+            }
+            _ => None,
+        }
     }
 
     pub fn is_task_running(&self, task_id: &str) -> bool {
         self.active_tasks
             .lock()
             .map(|m| m.contains_key(task_id))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     pub fn allow_vault_rule_for_task(&self, task_id: &str, rule_key: &str) {
@@ -66,45 +138,80 @@ impl RuntimeManager {
         task: Task,
         prompt: String,
         spawn_override: Option<AcpSpawnConfig>,
-    ) -> bool {
-        let settings = self.store.get_global_settings();
-        let adapter_kind = normalize_adapter_kind(&task.adapter_kind);
-        let Some(adapter) = self.adapter(adapter_kind) else {
-            return false;
-        };
+    ) -> Result<(), String> {
+        self.store.require_live()?;
+        if task.state.is_hidden_archive() {
+            return Err("任务已归档".into());
+        }
+        let task_id = task.id.clone();
         let wt = crate::worktree::expand_tilde(&task.worktree_path);
-
-        let Some(spawn) = spawn_override.or_else(|| {
-            let override_path = match adapter_kind {
-                "claude_code" => (!settings.claude_bin.trim().is_empty())
-                    .then_some(settings.claude_bin.as_str()),
-                "codex" => (!settings.codex_bin.trim().is_empty())
-                    .then_some(settings.codex_bin.as_str()),
-                _ => (!settings.opencode_bin.trim().is_empty())
-                    .then_some(settings.opencode_bin.as_str()),
+        let cwd = wt.canonicalize().unwrap_or_else(|_| wt.clone());
+        let (cancel_tx, cancel_rx) = mpsc::channel(1);
+        {
+            let mut map = self.active_tasks.lock().map_err(|_| "任务注册表不可用")?;
+            if map.contains_key(&task_id) {
+                return Err("任务已在运行或正在退出".into());
+            }
+            if map.values().any(|v| v.cwd == cwd) {
+                drop(map);
+                let err = "工作目录仍被其他任务占用";
+                report_failure(&self.store, &self.hub, &task, err);
+                return Err(err.into());
+            }
+            map.insert(
+                task_id.clone(),
+                ActiveTurn {
+                    cancel: cancel_tx,
+                    cwd,
+                    cancelling: false,
+                },
+            );
+        }
+        let guard = TurnGuard {
+            active: self.active_tasks.clone(),
+            id: task_id,
+        };
+        let prepare = || -> Result<_, String> {
+            let adapter = self.adapter(&task.adapter_kind).ok_or("不支持的适配器")?;
+            let handle = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+            if let Some(spawn) = spawn_override {
+                return Ok((handle, adapter, spawn));
+            }
+            let project = self
+                .store
+                .get_project(&task.project_id)
+                .map_err(|e| e.to_string())?;
+            let wt = crate::worktree::task_workspace(&project, &task)?;
+            let settings = self.store.get_global_settings();
+            if settings.macos_sandbox_enabled
+                && (!cfg!(target_os = "macos")
+                    || !std::path::Path::new("/usr/bin/sandbox-exec").is_file())
+            {
+                return Err("已启用的 macOS 沙盒不可用".into());
+            }
+            let raw = match adapter.kind() {
+                "claude_code" => &settings.claude_bin,
+                "codex" => &settings.codex_bin,
+                _ => &settings.opencode_bin,
             };
-            let bin = adapter.probe_binary(override_path)?;
-            Some(adapter.build_spawn(
+            let bin = adapter
+                .probe_binary(Some(raw))
+                .ok_or_else(|| format!("未找到可执行的 {} CLI", adapter.kind()))?;
+            let spawn = adapter.build_spawn(
                 bin,
                 wt,
                 &prompt,
                 task.session_id.as_deref(),
                 &task.project_id,
                 &settings,
-            ))
-        }) else {
-            return false;
+            );
+            Ok((handle, adapter, spawn))
         };
-
-        let (cancel_tx, cancel_rx) = mpsc::channel(1);
-        let task_id = task.id.clone();
-        if let Ok(mut map) = self.active_tasks.lock() {
-            if map.contains_key(&task_id) {
-                return false;
-            }
-            map.insert(task_id.clone(), cancel_tx);
-        }
-
+        let (handle, adapter, spawn) =
+            prepare().inspect_err(|err| report_failure(&self.store, &self.hub, &task, err))?;
+        let monitor_task = task.clone();
+        let store = self.store.clone();
+        let hub = self.hub.clone();
         let ctx = AdapterRunContext {
             task,
             prompt,
@@ -115,15 +222,26 @@ impl RuntimeManager {
             vault_approvals: self.vault_approvals.clone(),
             cancel_rx,
         };
-        let active_tasks = self.active_tasks.clone();
-
-        tokio::spawn(async move {
-            let _ = adapter.run_turn(ctx).await;
-            if let Ok(mut map) = active_tasks.lock() {
-                map.remove(&task_id);
+        handle.spawn(async move {
+            let _guard = guard;
+            // Await a separate Tokio task so an adapter panic cannot bypass cleanup.
+            let result = tokio::spawn(async move { adapter.run_turn(ctx).await }).await;
+            let failure = match result {
+                Ok(Ok(_)) => None,
+                Ok(Err(err)) => Some(err),
+                Err(err) => Some(format!("适配器异常终止: {err}")),
+            };
+            if let Some(err) = failure {
+                report_failure(&store, &hub, &monitor_task, &err);
             }
         });
-        true
+        Ok(())
+    }
+
+    pub fn is_waiting_for_decision(&self, card_id: &str) -> bool {
+        self.pending_decisions
+            .lock()
+            .is_ok_and(|pending| pending.contains_key(card_id))
     }
 
     /// Wakes a waiting ACP `session/request_permission` request with the user's selected option.
@@ -146,16 +264,147 @@ impl RuntimeManager {
     }
 
     pub fn cancel_task(&self, task_id: &str) -> bool {
-        let tx = self
-            .active_tasks
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(task_id));
-        if let Some(sender) = tx {
-            let _ = sender.try_send(());
-            true
-        } else {
-            false
+        let Ok(mut map) = self.active_tasks.lock() else {
+            return false;
+        };
+        let Some(active) = map.get_mut(task_id) else {
+            return false;
+        };
+        if active.cancelling {
+            return false;
         }
+        active.cancelling = active.cancel.try_send(()).is_ok();
+        active.cancelling
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::{AdapterCapabilities, TurnOutcome};
+    use crate::protocol::GlobalSettings;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    struct PanickingAdapter;
+
+    #[async_trait::async_trait]
+    impl AgentAdapter for PanickingAdapter {
+        fn kind(&self) -> &'static str {
+            "codex"
+        }
+
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                adapter_kind: "codex".to_string(),
+                supports_acp: false,
+                supports_session_resume: false,
+                supports_permission_prompts: false,
+            }
+        }
+
+        fn probe_binary(&self, _override_path: Option<&str>) -> Option<PathBuf> {
+            None
+        }
+
+        fn build_spawn(
+            &self,
+            binary: PathBuf,
+            worktree_path: PathBuf,
+            _prompt: &str,
+            _session_id: Option<&str>,
+            _project_id: &str,
+            _settings: &GlobalSettings,
+        ) -> AcpSpawnConfig {
+            AcpSpawnConfig {
+                program: binary,
+                args: Vec::new(),
+                cwd: worktree_path,
+                env: Vec::new(),
+            }
+        }
+
+        async fn run_turn(&self, _ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
+            panic!("boom");
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_panic_is_reported_once_and_releases_active_slot() {
+        let dir = std::env::temp_dir().join(format!("kerb-rt-panic-{}", new_id()));
+        let store =
+            Arc::new(EventStore::open_with_blobs(&dir.join("test.db"), dir.join("blobs")).unwrap());
+        let hub = Arc::new(EventHub::new(32));
+        let mut rx = hub.subscribe();
+        let runtime = RuntimeManager::with_test_adapter(
+            store.clone(),
+            hub.clone(),
+            Arc::new(PanickingAdapter),
+        );
+        let project = store
+            .create_project("test", dir.to_str().unwrap(), "main", "")
+            .unwrap();
+        let task = store
+            .insert_task_row_full(
+                &project.id,
+                "Panic Task",
+                TaskState::Running,
+                "running",
+                dir.to_str().unwrap(),
+                "main",
+                "codex",
+                None,
+                1 << 30,
+                10,
+                3,
+                0,
+            )
+            .unwrap();
+
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "trigger panic".into(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("/usr/bin/false"),
+                    args: Vec::new(),
+                    cwd: dir.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.is_task_running(&task.id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("panic guard should release active slot");
+
+        assert!(!runtime.is_task_running(&task.id));
+        let detail = store.get_task_detail(&task.id).unwrap();
+        assert_eq!(detail.task.state, TaskState::Failed);
+        let stored_errors: Vec<_> = detail
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::Error)
+            .collect();
+        assert_eq!(stored_errors.len(), 1);
+        assert!(stored_errors[0]
+            .payload
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("适配器异常终止")));
+
+        let hub_errors: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|e| e.event.kind == EventKind::Error)
+            .collect();
+        assert_eq!(hub_errors.len(), 1);
+        assert!(hub_errors[0].toast.is_some());
+
+        drop(runtime);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

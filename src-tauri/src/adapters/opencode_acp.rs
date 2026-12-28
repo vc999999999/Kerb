@@ -12,11 +12,11 @@
 
 use crate::attention::evaluate_toast;
 use crate::event_hub::EventHub;
-use crate::protocol::{EventKind, EventSource, HubEnvelope, NewEvent, Task, new_id};
+use crate::protocol::{new_id, EventKind, EventSource, HubEnvelope, NewEvent, Task};
 use crate::quota::{QuotaBreach, QuotaLimits, QuotaTracker};
 use crate::store::EventStore;
 use crate::worktree;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -57,42 +57,11 @@ pub fn resolve_opencode_binary() -> Option<PathBuf> {
 }
 
 pub fn resolve_opencode_binary_with_override(override_bin: Option<&str>) -> Option<PathBuf> {
-    if let Some(raw) = override_bin {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = worktree::expand_tilde(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    if let Ok(custom) = std::env::var("KERB_OPENCODE_BIN") {
-        let p = worktree::expand_tilde(&custom);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    for bin_name in ["opencode2", "opencode"] {
-        let user_bin = worktree::expand_tilde(&format!("~/.opencode/bin/{bin_name}"));
-        if user_bin.is_file() {
-            return Some(user_bin);
-        }
-        if let Ok(path_env) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_env) {
-                let candidate = dir.join(bin_name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        for prefix in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            let candidate = PathBuf::from(prefix).join(bin_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    super::resolve_named_binary(
+        override_bin,
+        "KERB_OPENCODE_BIN",
+        &["opencode2", "opencode"],
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -343,7 +312,7 @@ fn capture_and_emit_checkpoint(
     store: &EventStore,
     hub: &EventHub,
     task: &Task,
-    cwd: &PathBuf,
+    cwd: &std::path::Path,
     label: &str,
     only_if_changed: bool,
 ) {
@@ -353,12 +322,9 @@ fn capture_and_emit_checkpoint(
     let existing = store.list_checkpoints(&task.id).unwrap_or_default();
     let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
     let cp_id = new_id();
-    let Ok(snap) = worktree::checkpoint::capture_shadow_checkpoint(
-        cwd,
-        &task.id,
-        &cp_id,
-        prev_oid.as_deref(),
-    ) else {
+    let Ok(snap) =
+        worktree::checkpoint::capture_shadow_checkpoint(cwd, &task.id, &cp_id, prev_oid.as_deref())
+    else {
         return;
     };
     if only_if_changed && prev_oid.as_deref() == Some(snap.git_tree_oid.as_str()) {
@@ -616,7 +582,7 @@ pub async fn run_acp_turn_with_vault(
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = super::process::ManagedChild::spawn(&mut cmd).map_err(|e| {
         let msg = format!("启动 ACP 子进程失败 ({}): {e}", spawn.program.display());
         emit_error(&store, &hub, &task, &msg, "");
         msg
@@ -655,12 +621,14 @@ pub async fn run_acp_turn_with_vault(
         }
     });
 
-    let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type RpcWaiters = HashMap<u64, oneshot::Sender<Result<Value, Value>>>;
+    let pending_rpc: Arc<Mutex<RpcWaiters>> = Arc::new(Mutex::new(HashMap::new()));
     let batch_buf = Arc::new(Mutex::new(ToolBatchBuffer::default()));
     let assistant_text = Arc::new(Mutex::new(String::new()));
     let created_card_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed_reader = closed.clone();
     let pending_rpc_r = pending_rpc.clone();
     let batch_buf_r = batch_buf.clone();
     let assistant_text_r = assistant_text.clone();
@@ -744,12 +712,17 @@ pub async fn run_acp_turn_with_vault(
                             .and_then(Value::as_array)
                             .map(|arr| {
                                 arr.iter()
-                                    .filter_map(|v| v.get("path").and_then(Value::as_str).map(String::from))
+                                    .filter_map(|v| {
+                                        v.get("path").and_then(Value::as_str).map(String::from)
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();
                         let vault_risk = crate::security::vault_guard::inspect_tool_call_ext(
-                            tool_call.get("kind").and_then(Value::as_str).unwrap_or("tool"),
+                            tool_call
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool"),
                             Some(summary_title),
                             &raw_paths,
                             &cwd_r,
@@ -757,14 +730,19 @@ pub async fn run_acp_turn_with_vault(
                         );
                         if let Some(ref risk) = vault_risk {
                             let pre_approved = vault_r.is_allowed(&task_r.id, &risk.rule_key)
-                                || store_r.consume_or_check_permission_grant(&task_r.id, &risk.rule_key);
+                                || store_r
+                                    .consume_or_check_permission_grant(&task_r.id, &risk.rule_key);
                             if pre_approved {
-                                if let Some(first_allow) = options.iter().find(|o| {
-                                    o.get("kind")
-                                        .and_then(Value::as_str)
-                                        .map(|k| k.starts_with("allow"))
-                                        .unwrap_or(false)
-                                }).and_then(|o| o.get("optionId").and_then(Value::as_str)) {
+                                if let Some(first_allow) = options
+                                    .iter()
+                                    .find(|o| {
+                                        o.get("kind")
+                                            .and_then(Value::as_str)
+                                            .map(|k| k.starts_with("allow"))
+                                            .unwrap_or(false)
+                                    })
+                                    .and_then(|o| o.get("optionId").and_then(Value::as_str))
+                                {
                                     let _ = write_tx_r.send(
                                         json!({
                                             "jsonrpc": "2.0",
@@ -856,6 +834,11 @@ pub async fn run_acp_turn_with_vault(
                 }
             }
         }
+        // EOF must release both existing waiters and requests made after the final response.
+        closed_reader.store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut pending) = pending_rpc_r.lock() {
+            pending.clear();
+        }
     });
 
     let mut next_id: u64 = 1;
@@ -863,6 +846,9 @@ pub async fn run_acp_turn_with_vault(
         |method: &str, params: Value, id: u64| -> oneshot::Receiver<Result<Value, Value>> {
             let (tx, rx) = oneshot::channel();
             if let Ok(mut map) = pending_rpc.lock() {
+                if closed.load(std::sync::atomic::Ordering::Acquire) {
+                    return rx;
+                }
                 map.insert(id, tx);
             }
             let req = json!({
@@ -871,7 +857,11 @@ pub async fn run_acp_turn_with_vault(
                 "method": method,
                 "params": params
             });
-            let _ = write_tx.send(req.to_string());
+            if write_tx.send(req.to_string()).is_err() {
+                if let Ok(mut pending) = pending_rpc.lock() {
+                    pending.remove(&id);
+                }
+            }
             rx
         };
 
@@ -923,15 +913,35 @@ pub async fn run_acp_turn_with_vault(
         }
     });
 
-    let cleanup = |pending_decisions: &Mutex<HashMap<String, oneshot::Sender<Option<String>>>>,
-                   created_card_ids: &Mutex<Vec<String>>| {
-        if let (Ok(mut map), Ok(ids)) = (pending_decisions.lock(), created_card_ids.lock()) {
-            for cid in ids.iter() {
-                map.remove(cid);
+    struct AcpTurnGuard {
+        pending_decisions: Arc<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>>,
+        created_card_ids: Arc<Mutex<Vec<String>>>,
+        flusher_handle: tokio::task::AbortHandle,
+        reader_handle: tokio::task::AbortHandle,
+    }
+
+    impl Drop for AcpTurnGuard {
+        fn drop(&mut self) {
+            self.flusher_handle.abort();
+            self.reader_handle.abort();
+            if let (Ok(mut map), Ok(ids)) =
+                (self.pending_decisions.lock(), self.created_card_ids.lock())
+            {
+                for cid in ids.iter() {
+                    map.remove(cid);
+                }
             }
         }
+    }
+
+    let _turn_guard = AcpTurnGuard {
+        pending_decisions: pending_decisions.clone(),
+        created_card_ids: created_card_ids.clone(),
+        flusher_handle: flusher.abort_handle(),
+        reader_handle: reader_task.abort_handle(),
     };
 
+    let handshake_timeout = Duration::from_secs(task.quota_timeout_secs.clamp(1, 30) as u64);
     // 1. Initialize handshake
     let init_id = next_id;
     next_id += 1;
@@ -945,23 +955,24 @@ pub async fn run_acp_turn_with_vault(
         init_id,
     );
     let init_res = tokio::select! {
+        _=tokio::time::sleep(handshake_timeout)=>Err("ACP initialize 超时".to_string()),
         res = init_rx => res.map_err(|_| "ACP 子进程在 initialize 期间退出".to_string()),
         _ = cancel_rx.recv() => {
             let _ = child.kill().await;
-            flusher.abort();
-            reader_task.abort();
-            cleanup(&pending_decisions, &created_card_ids);
             return Ok(());
         }
     };
     if let Err(err) = init_res.and_then(|r| r.map_err(|e| e.to_string())) {
         let tail = read_stderr(&stderr_tail);
         flush_tools(&batch_buf, &store, &hub, &task, true);
-        emit_error(&store, &hub, &task, &format!("ACP initialize 失败: {err}"), &tail);
+        emit_error(
+            &store,
+            &hub,
+            &task,
+            &format!("ACP initialize 失败: {err}"),
+            &tail,
+        );
         let _ = child.kill().await;
-        flusher.abort();
-        reader_task.abort();
-        cleanup(&pending_decisions, &created_card_ids);
         return Err(err);
     }
 
@@ -982,12 +993,10 @@ pub async fn run_acp_turn_with_vault(
                 load_id,
             );
             let load_res = tokio::select! {
+                _=tokio::time::sleep(handshake_timeout)=>Ok(Err(json!("session/load 超时"))),
                 res = load_rx => res,
                 _ = cancel_rx.recv() => {
                     let _ = child.kill().await;
-                    flusher.abort();
-                    reader_task.abort();
-                    cleanup(&pending_decisions, &created_card_ids);
                     return Ok(());
                 }
             };
@@ -1009,12 +1018,10 @@ pub async fn run_acp_turn_with_vault(
                     new_sess_id,
                 );
                 let new_res = tokio::select! {
+                    _=tokio::time::sleep(handshake_timeout)=>Ok(Err(json!("session/new 超时"))),
                     res = new_rx => res,
                     _ = cancel_rx.recv() => {
                         let _ = child.kill().await;
-                        flusher.abort();
-                        reader_task.abort();
-                        cleanup(&pending_decisions, &created_card_ids);
                         return Ok(());
                     }
                 };
@@ -1025,9 +1032,6 @@ pub async fn run_acp_turn_with_vault(
                         let msg = format!("ACP session/new 失败: {e}");
                         emit_error(&store, &hub, &task, &msg, &tail);
                         let _ = child.kill().await;
-                        flusher.abort();
-                        reader_task.abort();
-                        cleanup(&pending_decisions, &created_card_ids);
                         return Err(msg);
                     }
                     Err(_) => {
@@ -1035,17 +1039,18 @@ pub async fn run_acp_turn_with_vault(
                         let msg = "ACP 子进程在 session/new 期间意外退出".to_string();
                         emit_error(&store, &hub, &task, &msg, &tail);
                         let _ = child.kill().await;
-                        flusher.abort();
-                        reader_task.abort();
-                        cleanup(&pending_decisions, &created_card_ids);
                         return Err(msg);
                     }
                 };
-                let parsed = val
+                let Some(parsed) = val
                     .get("sessionId")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| "ACP session/new 响应缺少 sessionId".to_string())?
-                    .to_string();
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    let _ = child.kill().await;
+                    return Err("ACP session/new 响应缺少 sessionId".into());
+                };
+                let parsed = parsed.to_string();
                 let _ = store.set_task_session_id(&task.id, &parsed);
                 parsed
             }
@@ -1074,11 +1079,8 @@ pub async fn run_acp_turn_with_vault(
             let _ = write_tx.send(cancel_notif.to_string());
             tokio::time::sleep(Duration::from_millis(80)).await;
             let _ = child.kill().await;
-            flusher.abort();
-            reader_task.abort();
             flush_tools(&batch_buf, &store, &hub, &task, true);
             emit_quota_breach(&store, &hub, &task, breach);
-            cleanup(&pending_decisions, &created_card_ids);
             return Ok(());
         }
         _ = cancel_rx.recv() => {
@@ -1090,10 +1092,7 @@ pub async fn run_acp_turn_with_vault(
             let _ = write_tx.send(cancel_notif.to_string());
             tokio::time::sleep(Duration::from_millis(120)).await;
             let _ = child.kill().await;
-            flusher.abort();
-            reader_task.abort();
             flush_tools(&batch_buf, &store, &hub, &task, true);
-            cleanup(&pending_decisions, &created_card_ids);
             return Ok(());
         }
     };
@@ -1101,7 +1100,13 @@ pub async fn run_acp_turn_with_vault(
     flusher.abort();
     flush_tools(&batch_buf, &store, &hub, &task, true);
 
-    match prompt_res.and_then(|r| r.map_err(|e| e.to_string())) {
+    let turn = prompt_res
+        .and_then(|r| r.map_err(|e| e.to_string()))
+        .and_then(|result| match result["stopReason"].as_str() {
+            Some("end_turn") => Ok(result),
+            other => Err(format!("ACP 未正常完成，stopReason={other:?}")),
+        });
+    let outcome = match turn {
         Ok(_turn_result) => {
             capture_and_emit_checkpoint(&store, &hub, &task, &spawn.cwd, "本轮修改完成", true);
 
@@ -1140,6 +1145,7 @@ pub async fn run_acp_turn_with_vault(
                     }),
                 },
             );
+            Ok(())
         }
         Err(err) => {
             let tail = read_stderr(&stderr_tail);
@@ -1149,14 +1155,13 @@ pub async fn run_acp_turn_with_vault(
                 &[],
             );
             emit_error(&store, &hub, &task, &summary, &excerpt);
+            Err(summary)
         }
-    }
+    };
 
     drop(write_tx);
     let _ = child.kill().await;
-    reader_task.abort();
-    cleanup(&pending_decisions, &created_card_ids);
-    Ok(())
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1331,7 +1336,8 @@ mod tests {
         std::fs::write(repo.join("app.txt"), "hello world\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "initial"]);
-        let wt = worktree::create_worktree(&repo, "repo", "main", "kerb/e2e-acp", &wt_root).unwrap();
+        let wt =
+            worktree::create_worktree(&repo, "repo", "main", "kerb/e2e-acp", &wt_root).unwrap();
         (tmp, repo, wt_root, wt)
     }
 
@@ -1418,16 +1424,18 @@ rl.on("line", (line) => {
             )
             .unwrap();
 
-        runtime.spawn_task_turn(
-            task.clone(),
-            "Modify app.txt".to_string(),
-            Some(AcpSpawnConfig {
-                program: PathBuf::from("node"),
-                args: vec![mock_script.to_string_lossy().to_string()],
-                cwd: wt.path.clone(),
-                env: Vec::new(),
-            }),
-        );
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "Modify app.txt".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock_script.to_string_lossy().to_string()],
+                    cwd: wt.path.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
 
         let mut card_id = None;
         let mut saw_tool_batch = false;
@@ -1449,7 +1457,10 @@ rl.on("line", (line) => {
                 }
             }
         }
-        assert!(saw_tool_batch, "expected tool_call_batch before permission request");
+        assert!(
+            saw_tool_batch,
+            "expected tool_call_batch before permission request"
+        );
         let cid = card_id.expect("expected decision_required card_id");
         assert!(runtime.resolve_decision(&cid, "once"));
 
@@ -1466,13 +1477,19 @@ rl.on("line", (line) => {
                         .and_then(Value::as_array)
                         .expect("diff_files array");
                     assert_eq!(files.len(), 1);
-                    assert_eq!(files[0].get("path").and_then(Value::as_str), Some("app.txt"));
+                    assert_eq!(
+                        files[0].get("path").and_then(Value::as_str),
+                        Some("app.txt")
+                    );
                     saw_done = true;
                     break;
                 }
             }
         }
-        assert!(saw_done, "expected acceptance_ready after approving permission");
+        assert!(
+            saw_done,
+            "expected acceptance_ready after approving permission"
+        );
 
         drop(runtime);
         drop(store);
@@ -1480,7 +1497,11 @@ rl.on("line", (line) => {
         let detail = reopened.get_task_detail(&task.id).unwrap();
         assert_eq!(detail.task.state, TaskState::Done);
         assert_eq!(detail.task.session_id.as_deref(), Some("sess-mock-1"));
-        assert_eq!(detail.checkpoints.len(), 2, "expected pre-turn and post-turn shadow checkpoints");
+        assert_eq!(
+            detail.checkpoints.len(),
+            2,
+            "expected pre-turn and post-turn shadow checkpoints"
+        );
         assert_eq!(
             std::fs::read_to_string(wt.path.join("app.txt")).unwrap(),
             "hello kerb acp\n"
@@ -1551,16 +1572,18 @@ rl.on("line", (line) => {
                 )
                 .unwrap();
 
-            runtime.spawn_task_turn(
-                task.clone(),
-                "run tests".to_string(),
-                Some(AcpSpawnConfig {
-                    program: PathBuf::from("node"),
-                    args: vec![mock_script.to_string_lossy().to_string()],
-                    cwd: wt.path.clone(),
-                    env: Vec::new(),
-                }),
-            );
+            runtime
+                .spawn_task_turn(
+                    task.clone(),
+                    "run tests".to_string(),
+                    Some(AcpSpawnConfig {
+                        program: PathBuf::from("node"),
+                        args: vec![mock_script.to_string_lossy().to_string()],
+                        cwd: wt.path.clone(),
+                        env: Vec::new(),
+                    }),
+                )
+                .unwrap();
 
             let mut tripped = false;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1579,7 +1602,10 @@ rl.on("line", (line) => {
                     }
                 }
             }
-            assert!(tripped, "expected 3 consecutive errors to trip circuit breaker");
+            assert!(
+                tripped,
+                "expected 3 consecutive errors to trip circuit breaker"
+            );
             let _ = worktree::remove_worktree(&repo, &wt.path, true);
             let _ = std::fs::remove_dir_all(&tmp);
         }
@@ -1641,16 +1667,18 @@ rl.on("line", (line) => {
                 .unwrap();
             task.quota_timeout_secs = 1;
 
-            runtime.spawn_task_turn(
-                task,
-                "run slow cmd".to_string(),
-                Some(AcpSpawnConfig {
-                    program: PathBuf::from("node"),
-                    args: vec![mock_script.to_string_lossy().to_string()],
-                    cwd: wt.path.clone(),
-                    env: Vec::new(),
-                }),
-            );
+            runtime
+                .spawn_task_turn(
+                    task,
+                    "run slow cmd".to_string(),
+                    Some(AcpSpawnConfig {
+                        program: PathBuf::from("node"),
+                        args: vec![mock_script.to_string_lossy().to_string()],
+                        cwd: wt.path.clone(),
+                        env: Vec::new(),
+                    }),
+                )
+                .unwrap();
 
             let mut tripped = false;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1669,7 +1697,10 @@ rl.on("line", (line) => {
                     }
                 }
             }
-            assert!(tripped, "expected hung tool call to trigger timeout breaker");
+            assert!(
+                tripped,
+                "expected hung tool call to trigger timeout breaker"
+            );
             let _ = worktree::remove_worktree(&repo, &wt.path, true);
             let _ = std::fs::remove_dir_all(&tmp);
         }
@@ -1714,16 +1745,18 @@ rl.on("line", (line) => {
             )
             .unwrap();
 
-        runtime.spawn_task_turn(
-            task.clone(),
-            "hello".to_string(),
-            Some(AcpSpawnConfig {
-                program: PathBuf::from("node"),
-                args: vec![mock_script.to_string_lossy().to_string()],
-                cwd: wt.path.clone(),
-                env: Vec::new(),
-            }),
-        );
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "hello".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock_script.to_string_lossy().to_string()],
+                    cwd: wt.path.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
 
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(runtime.is_task_running(&task.id));

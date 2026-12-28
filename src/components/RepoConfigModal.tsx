@@ -31,7 +31,11 @@ export function RepoConfigModal() {
 
   const firstStatus = () => {
     const first = appStore.projects[0];
-    return first ? appStore.runtimeStatuses[first.id] : undefined;
+    return (
+      (first ? appStore.runtimeStatuses[first.id] : undefined) ??
+      appStore.defaultRuntimeStatus ??
+      undefined
+    );
   };
 
   const handlePickForAdd = async () => {
@@ -100,17 +104,6 @@ export function RepoConfigModal() {
     }
   };
 
-  const inputStyle = {
-    flex: 1,
-    padding: "7px 10px",
-    background: "var(--bg-canvas)",
-    border: "1px solid var(--border-strong)",
-    color: "var(--text-primary)",
-    "font-family": "var(--font-mono)",
-    "font-size": "12px",
-    outline: "none",
-  };
-
   return (
     <Show when={appStore.repoModalOpen}>
       <div
@@ -119,75 +112,36 @@ export function RepoConfigModal() {
           if (e.target === e.currentTarget) setAppStore("repoModalOpen", false);
         }}
       >
-        <div
-          class="modal"
-          style={{
-            "border-color": "var(--border-focus)",
-            width: "min(620px, 94vw)",
-          }}
-        >
-          <div class="mono" style={{ "font-weight": "700" }}>
-            [PROJECTS // 本地多仓库管理]
-          </div>
-          <div style={{ "font-size": "12px", color: "var(--text-secondary)" }}>
-            同时添加多个本地 Git 仓库并行调度。在顶栏默认 <span class="mono">ALL</span> 视图下跨项目聚合所有阻塞与待验收任务，也可点击单个项目过滤。
+        <div class="modal" style={{ width: "min(580px, 94vw)" }}>
+          <div class="modal-header">
+            <h2 class="modal-title">管理本地 Git 仓库</h2>
+            <button
+              class="btn ghost sm"
+              onClick={() => setAppStore("repoModalOpen", false)}
+            >
+              关闭 <span class="kbd">ESC</span>
+            </button>
           </div>
 
-          <div
-            class="code-box"
-            style={{
-              display: "flex",
-              "justify-content": "space-between",
-              "flex-wrap": "wrap",
-              gap: "8px",
-              "font-size": "11px",
-            }}
-          >
-            <div style={{ display: "flex", gap: "12px", "flex-wrap": "wrap" }}>
-              <span>
-                opencode:{" "}
-                <span
-                  style={{
-                    color: firstStatus()?.opencode_available
-                      ? "var(--sig-done)"
-                      : "var(--text-muted)",
-                  }}
-                >
-                  {firstStatus()?.opencode_available ? "✓" : "✗"}
-                </span>
-              </span>
-              <span>
-                claude:{" "}
-                <span
-                  style={{
-                    color: firstStatus()?.claude_available
-                      ? "var(--sig-done)"
-                      : "var(--text-muted)",
-                  }}
-                >
-                  {firstStatus()?.claude_available ? "✓" : "✗"}
-                </span>
-              </span>
-              <span>
-                codex:{" "}
-                <span
-                  style={{
-                    color: firstStatus()?.codex_available
-                      ? "var(--sig-done)"
-                      : "var(--text-muted)",
-                  }}
-                >
-                  {firstStatus()?.codex_available ? "✓" : "✗"}
-                </span>
-              </span>
-            </div>
-            <span>PROJECTS: {appStore.projects.length}</span>
+          <div class="cli-status-row">
+            <span class="cli-status-item">
+              <span class={`proj-dot ${firstStatus()?.opencode_available ? "live" : ""}`} />
+              opencode {firstStatus()?.opencode_available ? "就绪" : "未检测到"}
+            </span>
+            <span class="cli-status-item">
+              <span class={`proj-dot ${firstStatus()?.claude_available ? "live" : ""}`} />
+              claude {firstStatus()?.claude_available ? "就绪" : "未检测到"}
+            </span>
+            <span class="cli-status-item">
+              <span class={`proj-dot ${firstStatus()?.codex_available ? "live" : ""}`} />
+              codex {firstStatus()?.codex_available ? "就绪" : "未检测到"}
+            </span>
           </div>
 
-          {/* Add new project */}
           <div style={{ display: "flex", gap: "8px" }}>
             <input
               ref={inputRef}
+              class="field-input mono"
               type="text"
               value={newRepoPath()}
               onInput={(e) => setNewRepoPath(e.currentTarget.value)}
@@ -197,15 +151,9 @@ export function RepoConfigModal() {
                   void handleAdd();
                 }
               }}
-              placeholder="输入本地 Git 仓库路径，例如: ~/code/my-project"
-              style={inputStyle}
+              placeholder="输入本地 Git 仓库路径，例如 ~/code/my-project"
             />
-            <button
-              class="btn"
-              disabled={saving()}
-              onClick={() => void handlePickForAdd()}
-              title="打开系统原生文件夹选择器"
-            >
+            <button class="btn" disabled={saving()} onClick={() => void handlePickForAdd()}>
               浏览…
             </button>
             <button
@@ -213,121 +161,115 @@ export function RepoConfigModal() {
               disabled={saving() || !newRepoPath().trim()}
               onClick={() => void handleAdd()}
             >
-              {saving() ? "校验中..." : "+ 添加项目"}
+              {saving() ? "校验中..." : "添加"}
             </button>
           </div>
 
-          {/* Existing projects */}
-          <div class="file-list" style={{ "max-height": "260px", "overflow-y": "auto" }}>
-            <For each={appStore.projects}>
-              {(proj) => {
-                const live = () => isProjectLive(proj.id);
-                const adapterTag = () => effectiveProjectAdapter(proj.id).toUpperCase();
-                const isEditing = () => editingId() === proj.id;
-                return (
-                  <div class="project-list-row" style={{ "flex-direction": "column", "align-items": "stretch" }}>
-                    <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
-                      <div style={{ "min-width": 0 }}>
-                        <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
-                          <span style={{ "font-weight": "700" }}>{proj.name}</span>
-                          <span style={{ color: "var(--text-muted)" }}>({proj.default_branch})</span>
-                          <span class={`pill ${live() ? "done" : "quota"}`}>
-                            {live() ? `LIVE · ${adapterTag()}` : "DEMO"}
-                          </span>
-                        </div>
-                        <div
-                          style={{
-                            "font-size": "11px",
-                            color: "var(--text-secondary)",
-                            overflow: "hidden",
-                            "text-overflow": "ellipsis",
-                            "white-space": "nowrap",
-                          }}
-                        >
-                          {proj.repo_path}
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", gap: "6px", "flex-shrink": 0 }}>
-                        <button
-                          class="btn ghost"
-                          onClick={() => {
-                            setActiveProject(proj.id);
-                            setAppStore("repoModalOpen", false);
-                          }}
-                        >
-                          聚焦
-                        </button>
-                        <button
-                          class="btn ghost"
-                          onClick={() => {
-                            if (isEditing()) {
-                              setEditingId(null);
-                            } else {
-                              setEditingId(proj.id);
-                              setEditPath(proj.repo_path);
-                            }
-                          }}
-                        >
-                          {isEditing() ? "收起" : "重绑"}
-                        </button>
-                        <Show when={appStore.projects.length > 1}>
-                          <button
-                            class="btn ghost"
-                            disabled={saving()}
-                            onClick={() => void handleRemove(proj.id)}
-                            style={{ color: "var(--sig-blocked)" }}
+          <Show when={appStore.projects.length > 0}>
+            <div class="file-list" style={{ "max-height": "260px", "overflow-y": "auto" }}>
+              <For each={appStore.projects}>
+                {(proj) => {
+                  const live = () => isProjectLive(proj.id);
+                  const adapterTag = () => effectiveProjectAdapter(proj.id);
+                  const isEditing = () => editingId() === proj.id;
+                  return (
+                    <div class="project-list-row">
+                      <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
+                        <div style={{ "min-width": 0 }}>
+                          <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                            <span style={{ "font-weight": "600" }}>{proj.name}</span>
+                            <span style={{ color: "var(--text-muted)" }}>{proj.default_branch}</span>
+                            <span class={`pill ${live() ? "done" : "quota"}`}>
+                              {live() ? `就绪 · ${adapterTag()}` : "未就绪"}
+                            </span>
+                          </div>
+                          <div
+                            class="mono"
+                            style={{
+                              "font-size": "11px",
+                              color: "var(--text-secondary)",
+                              overflow: "hidden",
+                              "text-overflow": "ellipsis",
+                              "white-space": "nowrap",
+                            }}
                           >
-                            移除
+                            {proj.repo_path}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: "4px", "flex-shrink": 0 }}>
+                          <button
+                            class="btn ghost sm"
+                            onClick={() => {
+                              setActiveProject(proj.id);
+                              setAppStore("repoModalOpen", false);
+                            }}
+                          >
+                            聚焦
                           </button>
-                        </Show>
+                          <button
+                            class="btn ghost sm"
+                            onClick={() => {
+                              if (isEditing()) {
+                                setEditingId(null);
+                              } else {
+                                setEditingId(proj.id);
+                                setEditPath(proj.repo_path);
+                              }
+                            }}
+                          >
+                            {isEditing() ? "收起" : "重绑"}
+                          </button>
+                          <Show when={appStore.projects.length > 1}>
+                            <button
+                              class="btn ghost sm"
+                              disabled={saving()}
+                              style={{ color: "var(--sig-blocked)" }}
+                              onClick={() => void handleRemove(proj.id)}
+                            >
+                              移除
+                            </button>
+                          </Show>
+                        </div>
                       </div>
+
+                      <Show when={isEditing()}>
+                        <div style={{ display: "flex", gap: "6px" }}>
+                          <input
+                            class="field-input mono"
+                            type="text"
+                            value={editPath()}
+                            onInput={(e) => setEditPath(e.currentTarget.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.isComposing) {
+                                e.preventDefault();
+                                void handleRebind(proj.id);
+                              }
+                            }}
+                          />
+                          <button class="btn sm" disabled={saving()} onClick={() => void handlePickForEdit()}>
+                            浏览…
+                          </button>
+                          <button class="btn primary sm" disabled={saving()} onClick={() => void handleRebind(proj.id)}>
+                            保存
+                          </button>
+                        </div>
+                      </Show>
                     </div>
-
-                    <Show when={isEditing()}>
-                      <div style={{ display: "flex", gap: "6px", "margin-top": "4px" }}>
-                        <input
-                          type="text"
-                          value={editPath()}
-                          onInput={(e) => setEditPath(e.currentTarget.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.isComposing) {
-                              e.preventDefault();
-                              void handleRebind(proj.id);
-                            }
-                          }}
-                          style={inputStyle}
-                        />
-                        <button
-                          class="btn"
-                          disabled={saving()}
-                          onClick={() => void handlePickForEdit()}
-                        >
-                          浏览…
-                        </button>
-                        <button
-                          class="btn primary"
-                          disabled={saving()}
-                          onClick={() => void handleRebind(proj.id)}
-                        >
-                          保存路径
-                        </button>
-                      </div>
-                    </Show>
-                  </div>
-                );
-              }}
-            </For>
-          </div>
-
-          <Show when={errorMsg()}>
-            <div class="mono" style={{ "font-size": "11px", color: "var(--sig-blocked)" }}>
-              ERR: {errorMsg()}
+                  );
+                }}
+              </For>
             </div>
           </Show>
 
-          <div style={{ display: "flex", "justify-content": "flex-end", gap: "8px" }}>
+          <Show when={errorMsg()}>
+            <div class="inline-error-box" role="alert">
+              {errorMsg()}
+            </div>
+          </Show>
+
+          <div class="modal-footer">
             <button class="btn" onClick={() => setAppStore("repoModalOpen", false)}>
-              完成 <span class="kbd">ESC</span>
+              完成
             </button>
           </div>
         </div>

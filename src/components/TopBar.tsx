@@ -1,53 +1,53 @@
 import { For, Show } from "solid-js";
 import {
   appStore,
-  effectiveProjectAdapter,
   isProjectLive,
+  openNewConversation,
   projectAttentionCount,
   setActiveProject,
   setAppStore,
   simulateAlert,
-  toggleTheme,
   totalAttentionCount,
-  visibleTasks,
 } from "../store/appStore";
-import { formatGB } from "../types/protocol";
 
 export function TopBar() {
-  const totalBytes = () =>
-    visibleTasks().reduce((sum, t) => sum + t.disk_usage_bytes, 0);
-  const totalLimit = () =>
-    visibleTasks().reduce((sum, t) => sum + t.quota_disk_limit_bytes, 0) || 1;
-  const pct = () => Math.min(100, Math.round((totalBytes() / totalLimit()) * 100));
-  const fillClass = () => (pct() >= 90 ? "danger" : pct() >= 60 ? "warn" : "");
-
   return (
-    <header class="topbar">
+    <header class="topbar" style={{ height: "44px" }}>
       <div class="topbar-left">
-        <span class="brand">KERB // 0.1</span>
-        <div class="project-strip" role="tablist" aria-label="项目筛选">
-          <button
-            class={`proj-chip ${appStore.activeProjectId === "all" ? "active" : ""}`}
-            onClick={() => setActiveProject("all")}
-            title="跨项目聚合视图（显示所有项目的任务与焦点）"
-          >
-            <span>ALL</span>
-            <span style={{ opacity: "0.65" }}>({appStore.projects.length})</span>
-            <Show when={totalAttentionCount() > 0}>
-              <span class="proj-alert-badge">{totalAttentionCount()}</span>
-            </Show>
-          </button>
+        <span
+          class="brand"
+          onClick={() => openNewConversation()}
+          title="返回主对话 (⌘N)"
+        >
+          <span class="brand-mark" />
+          <span>Kerb</span>
+          <Show when={appStore.mode === "demo"}>
+            <span class="mode-chip">演示</span>
+          </Show>
+        </span>
+
+        <div class="project-strip" role="tablist" aria-label="仓库筛选">
+          <Show when={appStore.projects.length > 1}>
+            <button
+              class={`proj-chip ${appStore.activeProjectId === "all" ? "active" : ""}`}
+              onClick={() => setActiveProject("all")}
+            >
+              <span>全部</span>
+              <Show when={totalAttentionCount() > 0}>
+                <span class="proj-alert-badge">{totalAttentionCount()}</span>
+              </Show>
+            </button>
+          </Show>
 
           <For each={appStore.projects}>
             {(proj) => {
               const live = () => isProjectLive(proj.id);
-              const adapterTag = () => effectiveProjectAdapter(proj.id).toUpperCase();
               const alerts = () => projectAttentionCount(proj.id);
               return (
                 <button
-                  class={`proj-chip ${appStore.activeProjectId === proj.id ? "active" : ""}`}
+                  class={`proj-chip ${appStore.activeProjectId === proj.id || appStore.projects.length === 1 ? "active" : ""}`}
                   onClick={() => setActiveProject(proj.id)}
-                  title={`${proj.name} (${proj.default_branch}) · ${proj.repo_path} · ${live() ? `LIVE ${adapterTag()}` : "DEMO"}`}
+                  title={proj.repo_path}
                 >
                   <span class={`proj-dot ${live() ? "live" : ""}`} />
                   <span>{proj.name}</span>
@@ -59,44 +59,45 @@ export function TopBar() {
             }}
           </For>
 
-          <button
-            class="proj-chip add-btn"
-            onClick={() => setAppStore("repoModalOpen", true)}
-            title="添加或管理本地 Git 仓库"
-          >
-            + 项目
-          </button>
+          <Show when={appStore.mode === "live" && appStore.projects.length === 0}>
+            <button
+              class="proj-chip add-btn"
+              onClick={() => setAppStore("repoModalOpen", true)}
+            >
+              + 仓库
+            </button>
+          </Show>
         </div>
       </div>
 
       <div class="topbar-right">
-        <div
-          class="quota-mini"
-          title={
-            appStore.activeProjectId === "all"
-              ? "全部项目活跃 Worktree 总占盘"
-              : "当前项目活跃 Worktree 总占盘"
-          }
-        >
-          <span>DISK</span>
-          <div class="quota-bar">
-            <div class={`quota-fill ${fillClass()}`} style={{ width: `${pct()}%` }} />
-          </div>
-          <span>{formatGB(totalBytes())}</span>
-        </div>
+        <Show when={appStore.mode === "demo"}>
+          <button
+            class="btn ghost sm"
+            onClick={() => void simulateAlert("blocked_quota")}
+            title="触发一条模拟告警用于预览 Toast"
+          >
+            模拟告警
+          </button>
+        </Show>
+
         <button
-          class="btn ghost"
-          onClick={() => void simulateAlert("blocked_quota")}
-          title="向 SQLite 写入一条模拟 BLOCKED 事件并测试低噪 Toast"
+          class="btn ghost sm"
+          onClick={() => setAppStore("paletteOpen", true)}
+          title="命令面板 (⌘K)"
         >
-          模拟告警
+          <span class="kbd">⌘K</span>
         </button>
-        <button class="btn ghost" onClick={toggleTheme} title="快捷键 T">
-          {appStore.theme === "carbon" ? "PAPER" : "CARBON"} <span class="kbd">T</span>
-        </button>
-        <button class="btn" onClick={() => setAppStore("paletteOpen", true)}>
-          命令面板 <span class="kbd">⌘K</span>
-        </button>
+
+        <Show when={appStore.mode === "live"}>
+          <button
+            class="btn ghost sm"
+            onClick={() => setAppStore("settingsModalOpen", true)}
+            title="设置与维护"
+          >
+            设置
+          </button>
+        </Show>
       </div>
     </header>
   );

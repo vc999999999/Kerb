@@ -2,7 +2,7 @@
 //! Keeps SQLite fast to boot while preserving full command logs on disk under `~/.kerb/blobs/`.
 
 use crate::worktree::expand_tilde;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub const MAX_INLINE_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -125,6 +125,7 @@ pub fn maybe_spill_payload(event_id: &str, payload: &Value, blobs_dir: &Path) ->
 pub fn read_blob_confined(raw_ref: &str, blobs_dir: &Path) -> Result<String, String> {
     let trimmed = raw_ref.trim();
     if trimmed.is_empty()
+        || !trimmed.ends_with(".log")
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
@@ -132,8 +133,11 @@ pub fn read_blob_confined(raw_ref: &str, blobs_dir: &Path) -> Result<String, Str
         return Err("无效的日志引用路径".to_string());
     }
     let root = std::fs::canonicalize(blobs_dir).map_err(|e| format!("日志目录不可用: {e}"))?;
-    let target =
-        std::fs::canonicalize(blobs_dir.join(trimmed)).map_err(|e| format!("日志不存在: {e}"))?;
+    let candidate = blobs_dir.join(trimmed);
+    if candidate.is_symlink() {
+        return Err("拒绝访问符号链接日志".to_string());
+    }
+    let target = std::fs::canonicalize(&candidate).map_err(|e| format!("日志不存在: {e}"))?;
     if !target.starts_with(&root) {
         return Err("拒绝访问越界路径".to_string());
     }

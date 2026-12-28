@@ -6,11 +6,11 @@
 use kerb_lib::adapters::opencode_acp::AcpSpawnConfig;
 use kerb_lib::adapters::runtime::RuntimeManager;
 use kerb_lib::event_hub::EventHub;
-use kerb_lib::protocol::{EventKind, EventSource, NewEvent, TaskState, new_id};
+use kerb_lib::protocol::{new_id, EventKind, EventSource, NewEvent, TaskState};
 use kerb_lib::quota::DEFAULT_DISK_LIMIT_BYTES;
 use kerb_lib::store::EventStore;
 use kerb_lib::worktree::{self, WorktreeError};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -25,7 +25,12 @@ fn init_repo(root: &Path) {
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-b", "main"]);
     git(&["config", "user.email", "kerb@test.local"]);
@@ -122,16 +127,18 @@ rl.on("line", (line) => {
         )
         .unwrap();
 
-    assert!(runtime.spawn_task_turn(
-        task.clone(),
-        "create feature.txt".to_string(),
-        Some(AcpSpawnConfig {
-            program: PathBuf::from("node"),
-            args: vec![mock.to_string_lossy().to_string()],
-            cwd: wt.path.clone(),
-            env: Vec::new(),
-        }),
-    ));
+    runtime
+        .spawn_task_turn(
+            task.clone(),
+            "create feature.txt".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock.to_string_lossy().to_string()],
+                cwd: wt.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
 
     let mut approved = false;
     let mut got_vault_rule = false;
@@ -145,7 +152,12 @@ rl.on("line", (line) => {
                 {
                     got_vault_rule = true;
                 }
-                let card_id = env.event.payload.get("card_id").and_then(Value::as_str).unwrap();
+                let card_id = env
+                    .event
+                    .payload
+                    .get("card_id")
+                    .and_then(Value::as_str)
+                    .unwrap();
                 runtime.resolve_decision(card_id, "allow_once");
                 approved = true;
             } else if env.event.kind == EventKind::AcceptanceReady {
@@ -156,8 +168,14 @@ rl.on("line", (line) => {
         }
     }
 
-    assert!(approved && got_vault_rule, "expected VaultGuard rule on ACP permission request");
-    assert!(accepted, "expected acceptance_ready after approving ACP permission");
+    assert!(
+        approved && got_vault_rule,
+        "expected VaultGuard rule on ACP permission request"
+    );
+    assert!(
+        accepted,
+        "expected acceptance_ready after approving ACP permission"
+    );
     assert!(!store.list_checkpoints(&task.id).unwrap().is_empty());
 
     let outcome = worktree::merge_and_recycle(
@@ -170,7 +188,10 @@ rl.on("line", (line) => {
     )
     .unwrap();
     assert!(outcome.recycled, "expected 5-condition auto recycle");
-    assert_eq!(std::fs::read_to_string(repo.join("feature.txt")).unwrap(), "ok\n");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("feature.txt")).unwrap(),
+        "ok\n"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -231,16 +252,18 @@ emit({ type: "result", subtype: "success", session_id: "cc-matrix-1", result: "C
         .unwrap();
 
     // 1. First run blocked by VaultGuard on `git reset --hard`
-    runtime.spawn_task_turn(
-        task.clone(),
-        "reset".to_string(),
-        Some(AcpSpawnConfig {
-            program: PathBuf::from("node"),
-            args: vec![mock_guard.to_string_lossy().to_string()],
-            cwd: wt.path.clone(),
-            env: Vec::new(),
-        }),
-    );
+    runtime
+        .spawn_task_turn(
+            task.clone(),
+            "reset".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock_guard.to_string_lossy().to_string()],
+                cwd: wt.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
 
     let mut blocked_rule = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -269,16 +292,18 @@ emit({ type: "result", subtype: "success", session_id: "cc-matrix-1", result: "C
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // 3. Re-run passes VaultGuard automatically via persisted permission_grants
-    runtime.spawn_task_turn(
-        store.get_task(&task.id).unwrap(),
-        "resume".to_string(),
-        Some(AcpSpawnConfig {
-            program: PathBuf::from("node"),
-            args: vec![mock_guard.to_string_lossy().to_string()],
-            cwd: wt.path.clone(),
-            env: Vec::new(),
-        }),
-    );
+    runtime
+        .spawn_task_turn(
+            store.get_task(&task.id).unwrap(),
+            "resume".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock_guard.to_string_lossy().to_string()],
+                cwd: wt.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
 
     let mut accepted = false;
     let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -290,7 +315,10 @@ emit({ type: "result", subtype: "success", session_id: "cc-matrix-1", result: "C
             }
         }
     }
-    assert!(accepted, "persisted permission_grant must allow Claude resume");
+    assert!(
+        accepted,
+        "persisted permission_grant must allow Claude resume"
+    );
     assert_eq!(
         std::fs::read_to_string(wt.path.join("cc_done.txt")).unwrap(),
         "approved-and-ran\n"
@@ -325,16 +353,18 @@ emit({ type: "result", subtype: "success", session_id: "cc-matrix-1", result: "C
             0,
         )
         .unwrap();
-    runtime.spawn_task_turn(
-        hang_task.clone(),
-        "hang".to_string(),
-        Some(AcpSpawnConfig {
-            program: PathBuf::from("node"),
-            args: vec![mock_hang.to_string_lossy().to_string()],
-            cwd: wt.path.clone(),
-            env: Vec::new(),
-        }),
-    );
+    runtime
+        .spawn_task_turn(
+            hang_task.clone(),
+            "hang".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock_hang.to_string_lossy().to_string()],
+                cwd: wt.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
     let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < ready_deadline {
         if store
@@ -356,7 +386,10 @@ emit({ type: "result", subtype: "success", session_id: "cc-matrix-1", result: "C
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    assert_eq!(std::fs::read_to_string(&sig_file).unwrap_or_default(), "SIGINT");
+    assert_eq!(
+        std::fs::read_to_string(&sig_file).unwrap_or_default(),
+        "SIGINT"
+    );
 
     let _ = worktree::remove_worktree(&repo, &wt.path, true);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -407,16 +440,18 @@ for (let i = 1; i <= 3; i++) {
         )
         .unwrap();
 
-    runtime.spawn_task_turn(
-        task.clone(),
-        "run tests".to_string(),
-        Some(AcpSpawnConfig {
-            program: PathBuf::from("node"),
-            args: vec![mock_breaker.to_string_lossy().to_string()],
-            cwd: wt.path.clone(),
-            env: Vec::new(),
-        }),
-    );
+    runtime
+        .spawn_task_turn(
+            task.clone(),
+            "run tests".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock_breaker.to_string_lossy().to_string()],
+                cwd: wt.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
 
     let mut tripped = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -430,7 +465,10 @@ for (let i = 1; i <= 3; i++) {
             }
         }
     }
-    assert!(tripped, "expected Codex 3-error circuit breaker DecisionRequired");
+    assert!(
+        tripped,
+        "expected Codex 3-error circuit breaker DecisionRequired"
+    );
 
     // Simulate Git merge conflict -> conflict_detected -> keep_manual preserves `done` state
     std::fs::write(repo.join("app.txt"), "main-edit\n").unwrap();
@@ -501,8 +539,15 @@ for (let i = 1; i <= 3; i++) {
         })
         .unwrap();
     let t_after = after_keep.unwrap();
-    assert_eq!(t_after.state, TaskState::Done, "keep_manual must leave task in done state");
-    assert!(wt.path.exists(), "Worktree must be preserved for manual conflict handling");
+    assert_eq!(
+        t_after.state,
+        TaskState::Done,
+        "keep_manual must leave task in done state"
+    );
+    assert!(
+        wt.path.exists(),
+        "Worktree must be preserved for manual conflict handling"
+    );
 
     let _ = worktree::remove_worktree(&repo, &wt.path, true);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -526,7 +571,7 @@ async fn mock_claude_is_error_guard_and_codex_timeout_flags_and_post_checkpoint(
     );
     assert_eq!(
         init_cfg.args,
-        vec!["exec", "--json", "-s", "workspace-write", "hello"]
+        vec!["exec", "--json", "-s", "workspace-write", "--", "hello"]
     );
     let resume_cfg = kerb_lib::adapters::codex::build_codex_spawn(
         PathBuf::from("codex"),
@@ -538,7 +583,7 @@ async fn mock_claude_is_error_guard_and_codex_timeout_flags_and_post_checkpoint(
     );
     assert_eq!(
         resume_cfg.args,
-        vec!["exec", "resume", "--json", "sess-123", "continue"]
+        vec!["exec", "resume", "--json", "--", "sess-123", "continue"]
     );
 
     let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
@@ -559,7 +604,8 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "error_during_exe
 process.exit(0);
 "#,
     );
-    let wt1 = worktree::create_worktree(&repo, "repo", "main", "kerb/reg-cc-err", &wt_root).unwrap();
+    let wt1 =
+        worktree::create_worktree(&repo, "repo", "main", "kerb/reg-cc-err", &wt_root).unwrap();
     let t_cc = store
         .insert_task_row_full(
             &proj.id,
@@ -576,16 +622,18 @@ process.exit(0);
             0,
         )
         .unwrap();
-    runtime.spawn_task_turn(
-        t_cc.clone(),
-        "auth check".to_string(),
-        Some(AcpSpawnConfig {
-            program: PathBuf::from("node"),
-            args: vec![mock_claude_err.to_string_lossy().to_string()],
-            cwd: wt1.path.clone(),
-            env: Vec::new(),
-        }),
-    );
+    runtime
+        .spawn_task_turn(
+            t_cc.clone(),
+            "auth check".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock_claude_err.to_string_lossy().to_string()],
+                cwd: wt1.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
 
     let mut saw_cc_err = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -604,7 +652,10 @@ process.exit(0);
             }
         }
     }
-    assert!(saw_cc_err, "expected EventKind::Error on Claude is_error:true");
+    assert!(
+        saw_cc_err,
+        "expected EventKind::Error on Claude is_error:true"
+    );
     assert_eq!(store.get_task(&t_cc.id).unwrap().state, TaskState::Failed);
 
     // 3. Codex post-turn Shadow Checkpoint creation + silent command timeout circuit breaker
@@ -637,16 +688,18 @@ process.stdout.write(JSON.stringify({ item: { type: "agent_message", text: "Done
             0,
         )
         .unwrap();
-    runtime.spawn_task_turn(
-        t_cx_ok.clone(),
-        "write codex_cp.txt".to_string(),
-        Some(AcpSpawnConfig {
-            program: PathBuf::from("node"),
-            args: vec![mock_codex_ok.to_string_lossy().to_string()],
-            cwd: wt2.path.clone(),
-            env: Vec::new(),
-        }),
-    );
+    runtime
+        .spawn_task_turn(
+            t_cx_ok.clone(),
+            "write codex_cp.txt".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock_codex_ok.to_string_lossy().to_string()],
+                cwd: wt2.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
 
     let mut cx_accepted = false;
     let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -689,16 +742,18 @@ process.stdout.write(JSON.stringify({ item: { type: "agent_message", text: "Done
             0,
         )
         .unwrap();
-    runtime.spawn_task_turn(
-        t_cx_hang.clone(),
-        "hang".to_string(),
-        Some(AcpSpawnConfig {
-            program: PathBuf::from("node"),
-            args: vec![mock_codex_hang.to_string_lossy().to_string()],
-            cwd: wt2.path.clone(),
-            env: Vec::new(),
-        }),
-    );
+    runtime
+        .spawn_task_turn(
+            t_cx_hang.clone(),
+            "hang".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock_codex_hang.to_string_lossy().to_string()],
+                cwd: wt2.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
 
     let mut timed_out = false;
     let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -713,7 +768,10 @@ process.stdout.write(JSON.stringify({ item: { type: "agent_message", text: "Done
             }
         }
     }
-    assert!(timed_out, "Codex adapter must trip command timeout circuit breaker on hung process");
+    assert!(
+        timed_out,
+        "Codex adapter must trip command timeout circuit breaker on hung process"
+    );
 
     let _ = worktree::remove_worktree(&repo, &wt1.path, true);
     let _ = worktree::remove_worktree(&repo, &wt2.path, true);

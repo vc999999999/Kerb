@@ -83,10 +83,7 @@ pub fn parse_template_prefix(input: &str) -> (Option<TaskTemplate>, String) {
     (None, trimmed.to_string())
 }
 
-pub fn effective_limits(
-    tpl: Option<&TaskTemplate>,
-    settings: &GlobalSettings,
-) -> (i64, i64, i64) {
+pub fn effective_limits(tpl: Option<&TaskTemplate>, settings: &GlobalSettings) -> (i64, i64, i64) {
     match tpl {
         Some(t) => (t.disk_limit_mb, t.timeout_secs, t.max_errors),
         None => (
@@ -99,10 +96,11 @@ pub fn effective_limits(
 
 pub fn infer_template_from_text(text: &str) -> Option<TaskTemplate> {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("单测") || lower.contains("测试") || lower.contains("test") {
-        if !lower.contains("修复") && !lower.contains("bug") {
-            return find_template("test");
-        }
+    if (lower.contains("单测") || lower.contains("测试") || lower.contains("test"))
+        && !lower.contains("修复")
+        && !lower.contains("bug")
+    {
+        return find_template("test");
     }
     if lower.contains("bug")
         || lower.contains("修")
@@ -135,7 +133,10 @@ mod tests {
         let (tpl_test, body_test) = parse_template_prefix("/test 补齐限流中间件测试");
         assert_eq!(tpl_test.as_ref().unwrap().id, "test");
         assert_eq!(body_test, "补齐限流中间件测试");
-        assert_eq!(effective_limits(tpl_test.as_ref(), &settings), (512, 300, 2));
+        assert_eq!(
+            effective_limits(tpl_test.as_ref(), &settings),
+            (512, 300, 2)
+        );
 
         let (none_tpl, plain) = parse_template_prefix("普通任务描述");
         assert!(none_tpl.is_none());

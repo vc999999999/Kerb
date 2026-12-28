@@ -69,6 +69,23 @@ impl SafetyCheckReport {
     }
 }
 
+pub(crate) fn safe_relative_path(root: &Path, rel: &Path) -> bool {
+    let mut current = root.to_path_buf();
+    if rel.as_os_str().is_empty() || root.is_symlink() {
+        return false;
+    }
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        current.push(name);
+        if current.is_symlink() || name.eq_ignore_ascii_case(".git") {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
@@ -114,16 +131,50 @@ pub fn branch_to_slug(branch: &str) -> String {
     }
 }
 
-fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
-    // Force LC_ALL=C (borrowed from herdr) so Git error messages are locale-independent.
-    let output = Command::new("git")
-        .env("LC_ALL", "C")
+pub(crate) fn git_command(repo_dir: &Path) -> Command {
+    let mut cmd = Command::new(if cfg!(target_os = "macos") {
+        "/usr/bin/git"
+    } else {
+        "git"
+    });
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
         .arg("-C")
         .arg(repo_dir)
-        .args(args)
-        .output()?;
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "merge.autoStash=false",
+        ]);
+    cmd
+}
+
+fn validate_branch(repo: &Path, branch: &str) -> Result<(), WorktreeError> {
+    if branch.starts_with('-') || branch.starts_with("@{") || branch.is_empty() {
+        return Err(WorktreeError::Git("无效分支名".into()));
+    }
+    run_git(repo, &["check-ref-format", &format!("refs/heads/{branch}")])?;
+    Ok(())
+}
+
+fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    // Force LC_ALL=C (borrowed from herdr) so Git error messages are locale-independent.
+    let output = git_command(repo_dir).args(args).output()?;
     if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_string());
+        return Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_string());
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -139,27 +190,104 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
 
 pub fn validate_git_repo(raw_path: &str) -> Result<RepoInfo, WorktreeError> {
     let expanded = expand_tilde(raw_path);
-    if !expanded.exists() {
+    if !expanded.is_absolute() || !expanded.is_dir() || raw_path.contains(['\n', '\r']) {
         return Err(WorktreeError::InvalidRepo(format!(
             "路径不存在: {}",
             expanded.display()
         )));
     }
     let root_str = run_git(&expanded, &["rev-parse", "--show-toplevel"])?;
-    let root = PathBuf::from(root_str);
+    let root = PathBuf::from(root_str).canonicalize()?;
+    if !root.join(".git").is_dir() || root.join(".git").is_symlink() {
+        return Err(WorktreeError::InvalidRepo("请选择 Git 主工作目录".into()));
+    }
     let name = root
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("repo")
         .to_string();
-    let default_branch = run_git(&root, &["symbolic-ref", "--short", "HEAD"])
-        .or_else(|_| run_git(&root, &["rev-parse", "--short", "HEAD"]))
-        .unwrap_or_else(|_| "main".to_string());
+    let default_branch = run_git(&root, &["symbolic-ref", "--short", "HEAD"])?;
+    validate_branch(&root, &default_branch)?;
+    run_git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     Ok(RepoInfo {
         root,
         name,
         default_branch,
     })
+}
+
+// The marker lives in Git's administrative directory, never in checked-out content.
+#[derive(Debug, Serialize, Deserialize)]
+struct Ownership {
+    repo: PathBuf,
+    path: PathBuf,
+    branch: String,
+}
+
+fn admin_dir(wt: &Path) -> Option<PathBuf> {
+    let git = wt.join(".git");
+    if git.is_symlink() || !git.is_file() {
+        return None;
+    }
+    let pointer = std::fs::read_to_string(&git).ok()?;
+    let admin = Path::new(pointer.trim_end().strip_prefix("gitdir: ")?)
+        .canonicalize()
+        .ok()?;
+    let backlink = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+    (Path::new(backlink.trim_end()).canonicalize().ok()? == git.canonicalize().ok()?)
+        .then_some(admin)
+}
+
+fn ownership(wt: &Path) -> Option<Ownership> {
+    if wt.is_symlink() {
+        return None;
+    }
+    let admin = admin_dir(wt)?;
+    let marker = admin.join("kerb-owner.json");
+    if marker.is_symlink() {
+        return None;
+    }
+    let owner: Ownership = serde_json::from_slice(&std::fs::read(marker).ok()?).ok()?;
+    if owner.path != wt.canonicalize().ok()?
+        || admin.parent()? != owner.repo.join(".git/worktrees")
+        || !owner.branch.starts_with("kerb/")
+    {
+        return None;
+    }
+    Some(owner)
+}
+
+fn managed(repo: &Path, wt: &Path, branch: &str) -> bool {
+    ownership(wt).is_some_and(|owner| {
+        repo.canonicalize().ok().as_ref() == Some(&owner.repo) && owner.branch == branch
+    })
+}
+
+pub fn task_workspace(
+    project: &crate::protocol::Project,
+    task: &crate::protocol::Task,
+) -> Result<PathBuf, String> {
+    let repo = expand_tilde(&project.repo_path);
+    let wt = expand_tilde(&task.worktree_path);
+    if task.project_id != project.id
+        || task.state.is_hidden_archive()
+        || !wt.is_absolute()
+        || wt.canonicalize().ok().as_ref() != Some(&wt)
+        || repo.canonicalize().ok().as_ref() != Some(&repo)
+        || !repo.join(".git").is_dir()
+        || repo.join(".git").is_symlink()
+        || (wt != repo && !managed(&repo, &wt, &task.branch_name))
+    {
+        return Err("工作区已丢失或与项目不匹配".into());
+    }
+    if run_git(&wt, &["symbolic-ref", "--short", "HEAD"])
+        .as_deref()
+        .ok()
+        != Some(&task.branch_name)
+    {
+        return Err("工作区分支与任务不匹配".into());
+    }
+    Ok(wt)
 }
 
 pub fn create_worktree(
@@ -169,18 +297,58 @@ pub fn create_worktree(
     branch_name: &str,
     worktree_root: &Path,
 ) -> Result<WorktreeInfo, WorktreeError> {
-    let slug = branch_to_slug(branch_name);
-    let wt_path = worktree_root.join(repo_name).join(slug);
-    if let Some(parent) = wt_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    validate_branch(repo_root, base_branch)?;
+    validate_branch(repo_root, branch_name)?;
+    if !branch_name.starts_with("kerb/")
+        || !worktree_root.is_absolute()
+        || !matches!(
+            Path::new(repo_name)
+                .components()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [std::path::Component::Normal(_)]
+        )
+        || repo_name.contains(['/', '\\', '\n', '\r'])
+    {
+        return Err(WorktreeError::InvalidRepo(
+            "无效的 Worktree 路径或分支".into(),
+        ));
     }
-
+    std::fs::create_dir_all(worktree_root)?;
+    let root = worktree_root.canonicalize()?;
+    let parent = root.join(repo_name);
+    if parent.is_symlink() {
+        return Err(WorktreeError::InvalidRepo(
+            "Worktree 父路径不允许符号链接".into(),
+        ));
+    }
+    std::fs::create_dir_all(&parent)?;
+    let wt_path = parent.join(branch_to_slug(branch_name));
+    if parent.canonicalize()? != parent || wt_path.try_exists()? || wt_path.is_symlink() {
+        return Err(WorktreeError::InvalidRepo(
+            "Worktree 路径已占用或越界".into(),
+        ));
+    }
     let wt_str = wt_path.to_string_lossy().to_string();
     run_git(
         repo_root,
         &["worktree", "add", "-b", branch_name, &wt_str, base_branch],
     )?;
 
+    let admin =
+        admin_dir(&wt_path).ok_or_else(|| WorktreeError::Git("无法验证 Git Worktree".into()))?;
+    let owner = Ownership {
+        repo: repo_root.canonicalize()?,
+        path: wt_path.canonicalize()?,
+        branch: branch_name.into(),
+    };
+    if admin.parent() != Some(owner.repo.join(".git/worktrees").as_path()) {
+        return Err(WorktreeError::Git("Git Worktree 归属不符".into()));
+    }
+    std::fs::write(
+        admin.join("kerb-owner.json"),
+        serde_json::to_vec(&owner).map_err(std::io::Error::other)?,
+    )?;
     let base_commit =
         run_git(&wt_path, &["rev-parse", "--short", "HEAD"]).unwrap_or_else(|_| "HEAD".to_string());
 
@@ -204,51 +372,106 @@ pub fn create_worktree_with_setup(
     worktree_root: &Path,
     setup_command: Option<&str>,
 ) -> Result<WorktreeInfo, WorktreeError> {
-    let wt = create_worktree(repo_root, repo_name, base_branch, branch_name, worktree_root)?;
-    let Some(cmd) = setup_command.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(wt);
+    // Setup is an explicit, trusted local executable. Do not interpret persisted text as shell code.
+    let Some(raw) = setup_command.map(str::trim).filter(|s| !s.is_empty()) else {
+        return create_worktree(
+            repo_root,
+            repo_name,
+            base_branch,
+            branch_name,
+            worktree_root,
+        );
     };
-
-    let workspace_name = wt
-        .path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(repo_name);
-    let output = Command::new("bash")
-        .args(["-lc", cmd])
-        .current_dir(&wt.path)
-        .env("KERB_ROOT_PATH", repo_root)
-        .env("KERB_WORKTREE_PATH", &wt.path)
-        .env("KERB_WORKSPACE_NAME", workspace_name)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => Ok(wt),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                format!("exit code {:?}", out.status.code())
-            };
-            let _ = remove_worktree(repo_root, &wt.path, true);
-            let _ = run_git(repo_root, &["branch", "-D", branch_name]);
-            Err(WorktreeError::Git(format!(
-                "Worktree 初始化脚本失败（已自动回滚清理）: {detail}"
-            )))
-        }
-        Err(err) => {
-            let _ = remove_worktree(repo_root, &wt.path, true);
-            let _ = run_git(repo_root, &["branch", "-D", branch_name]);
-            Err(WorktreeError::Git(format!(
-                "无法启动 Worktree 初始化脚本（已自动回滚清理）: {err}"
-            )))
+    let hook = expand_tilde(raw);
+    if !hook.is_absolute() || !hook.is_file() {
+        return Err(WorktreeError::InvalidRepo(
+            "初始化脚本须为仓库与 Worktree 之外的可信可执行文件绝对路径".into(),
+        ));
+    }
+    let canon_hook = hook.canonicalize()?;
+    let canon_repo = repo_root.canonicalize()?;
+    let canon_wt_root = worktree_root.canonicalize().ok();
+    if hook.starts_with(repo_root)
+        || hook.starts_with(worktree_root)
+        || canon_hook.starts_with(&canon_repo)
+        || canon_wt_root
+            .as_ref()
+            .is_some_and(|root| canon_hook.starts_with(root))
+    {
+        return Err(WorktreeError::InvalidRepo(
+            "初始化脚本须为仓库与 Worktree 之外的可信可执行文件绝对路径".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if canon_hook.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(WorktreeError::InvalidRepo(
+                "初始化脚本必须具有可执行权限".into(),
+            ));
         }
     }
+    let wt = create_worktree(
+        repo_root,
+        repo_name,
+        base_branch,
+        branch_name,
+        worktree_root,
+    )?;
+    let mut cmd = Command::new(canon_hook);
+    cmd.current_dir(&wt.path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env_remove("BASH_ENV")
+        .env_remove("ENV")
+        .env_remove("CDPATH")
+        .env("KERB_ROOT_PATH", repo_root)
+        .env("KERB_WORKTREE_PATH", &wt.path)
+        .env(
+            "KERB_WORKSPACE_NAME",
+            wt.path.file_name().unwrap_or_default(),
+        )
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let result = cmd.spawn().and_then(|mut child| {
+        let start = std::time::Instant::now();
+        let result = loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break Ok(()),
+                Ok(Some(status)) => break Err(std::io::Error::other(status.to_string())),
+                Err(e) => break Err(e),
+                Ok(None) if start.elapsed().as_secs() >= 120 => {
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "初始化超过 120 秒",
+                    ))
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        };
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    });
+    if let Err(err) = result {
+        remove_worktree(repo_root, &wt.path, true)?;
+        run_git(repo_root, &["branch", "-D", branch_name])?;
+        return Err(WorktreeError::Git(format!(
+            "Worktree 初始化脚本失败（已自动回滚清理）: {err}"
+        )));
+    }
+    Ok(wt)
 }
 
 pub fn collect_worktree_diff(worktree_path: &Path) -> Result<WorktreeDiffSummary, WorktreeError> {
@@ -278,8 +501,11 @@ pub fn collect_worktree_diff(worktree_path: &Path) -> Result<WorktreeDiffSummary
 
     // Fallback for unborn repositories with no HEAD yet
     // 1. Tracked file changes vs HEAD
-    let unified = run_git(worktree_path, &["diff", "HEAD", "--unified=3", "--no-color"])
-        .unwrap_or_default();
+    let unified = run_git(
+        worktree_path,
+        &["diff", "HEAD", "--unified=3", "--no-color"],
+    )
+    .unwrap_or_default();
     if !unified.is_empty() {
         for snap in parse_unified_diff(&unified) {
             changed_files.push(ChangedFileStat {
@@ -292,13 +518,24 @@ pub fn collect_worktree_diff(worktree_path: &Path) -> Result<WorktreeDiffSummary
     }
 
     // 2. Untracked new files
-    let untracked =
-        run_git(worktree_path, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
+    let untracked = run_git(
+        worktree_path,
+        &["ls-files", "--others", "--exclude-standard"],
+    )
+    .unwrap_or_default();
     for rel in untracked.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if changed_files.iter().any(|c| c.path == rel) {
             continue;
         }
         let full = worktree_path.join(rel);
+        if full.is_symlink()
+            || !full.is_file()
+            || !full
+                .canonicalize()
+                .is_ok_and(|p| p.starts_with(worktree_path))
+        {
+            continue;
+        }
         let Ok(raw_bytes) = std::fs::read(&full) else {
             changed_files.push(ChangedFileStat {
                 path: rel.to_string(),
@@ -392,12 +629,7 @@ pub(crate) fn parse_unified_diff(raw: &str) -> Vec<DiffFileSnapshot> {
             if let Some(finished) = current.take() {
                 files.push(finished);
             }
-            let path = rest
-                .split(" b/")
-                .nth(1)
-                .unwrap_or(rest)
-                .trim()
-                .to_string();
+            let path = rest.split(" b/").nth(1).unwrap_or(rest).trim().to_string();
             current = Some(DiffFileSnapshot {
                 path,
                 added: 0,
@@ -534,12 +766,12 @@ pub fn check_merge_safety(
     default_branch: &str,
     has_running_process: bool,
 ) -> SafetyCheckReport {
-    let wt_root = default_worktree_root();
-    let canonical_wt =
-        std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
-    let canonical_root = std::fs::canonicalize(&wt_root).unwrap_or(wt_root);
-    let managed_by_kerb = canonical_wt.starts_with(&canonical_root)
-        || worktree_path.to_string_lossy().contains("/kerb/");
+    let canonical_wt = worktree_path.canonicalize().unwrap_or_default();
+    let managed_by_kerb = managed(repo_root, worktree_path, branch_name)
+        && run_git(worktree_path, &["symbolic-ref", "--short", "HEAD"])
+            .as_deref()
+            .ok()
+            == Some(branch_name);
 
     let clean_working_tree = run_git(worktree_path, &["status", "--porcelain"])
         .map(|out| out.is_empty())
@@ -551,21 +783,18 @@ pub fn check_merge_safety(
     )
     .is_ok();
 
-    let not_locked = !run_git(repo_root, &["worktree", "list", "--porcelain"])
-        .map(|list| {
-            let mut in_target = false;
-            for line in list.lines() {
-                if let Some(p) = line.strip_prefix("worktree ") {
-                    let listed =
-                        std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-                    in_target = listed == canonical_wt;
-                } else if in_target && line.starts_with("locked") {
-                    return true;
-                }
-            }
-            false
+    let not_locked = run_git(repo_root, &["worktree", "list", "--porcelain"]).is_ok_and(|list| {
+        list.split("\n\n").any(|record| {
+            let mut lines = record.lines();
+            let matches = lines
+                .next()
+                .and_then(|line| line.strip_prefix("worktree "))
+                .and_then(|p| Path::new(p).canonicalize().ok())
+                .as_ref()
+                == Some(&canonical_wt);
+            matches && !lines.any(|line| line.starts_with("locked"))
         })
-        .unwrap_or(false);
+    });
 
     SafetyCheckReport {
         managed_by_kerb,
@@ -602,8 +831,33 @@ pub fn merge_and_recycle(
 
     let freed_bytes = estimate_dir_bytes(worktree_path, 6);
 
-    // 1. Commit uncommitted worktree changes onto the task branch
-    let wt_status = run_git(worktree_path, &["status", "--porcelain"]).unwrap_or_default();
+    validate_branch(repo_root, branch_name)?;
+    validate_branch(repo_root, default_branch)?;
+    let pre = check_merge_safety(repo_root, worktree_path, branch_name, default_branch, false);
+    if !pre.managed_by_kerb || !pre.not_locked || branch_name == default_branch {
+        return Err(WorktreeError::Git(
+            "拒绝合并未受管、已锁定或分支不匹配的工作区".into(),
+        ));
+    }
+    if run_git(repo_root, &["rev-parse", "--verify", "-q", "MERGE_HEAD"]).is_ok() {
+        return Err(WorktreeError::Git("主仓库存在未完成的合并".into()));
+    }
+    // 1. Ensure main repo is clean and on the target default branch
+    let cur_branch = run_git(repo_root, &["symbolic-ref", "--short", "HEAD"])?;
+    if cur_branch != default_branch {
+        return Err(WorktreeError::Git(format!(
+            "主仓库当前位于 `{cur_branch}` 而非目标分支 `{default_branch}`，请先切回目标分支"
+        )));
+    }
+    let repo_status = run_git(repo_root, &["status", "--porcelain"])?;
+    if !repo_status.is_empty() {
+        return Err(WorktreeError::Git(
+            "主仓库存在未提交改动，无法自动合并".to_string(),
+        ));
+    }
+
+    // 2. Commit uncommitted worktree changes onto the task branch
+    let wt_status = run_git(worktree_path, &["status", "--porcelain"])?;
     if !wt_status.is_empty() {
         run_git(worktree_path, &["add", "-A"])?;
         run_git(
@@ -618,21 +872,6 @@ pub fn merge_and_recycle(
                 commit_msg,
             ],
         )?;
-    }
-
-    // 2. Ensure main repo is clean and on the target default branch
-    let cur_branch = run_git(repo_root, &["symbolic-ref", "--short", "HEAD"])
-        .unwrap_or_default();
-    if cur_branch != default_branch {
-        return Err(WorktreeError::Git(format!(
-            "主仓库当前位于 `{cur_branch}` 而非目标分支 `{default_branch}`，请先切回目标分支"
-        )));
-    }
-    let repo_status = run_git(repo_root, &["status", "--porcelain"]).unwrap_or_default();
-    if !repo_status.is_empty() {
-        return Err(WorktreeError::Git(
-            "主仓库存在未提交改动，无法自动合并".to_string(),
-        ));
     }
 
     // 3. Merge task branch into default branch (abort cleanly on conflict)
@@ -659,18 +898,25 @@ pub fn merge_and_recycle(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .collect();
-        let _ = run_git(repo_root, &["merge", "--abort"]);
+        if run_git(repo_root, &["rev-parse", "--verify", "-q", "MERGE_HEAD"]).is_err() {
+            return Err(WorktreeError::Git(format!("合并失败，保留工作区: {err}")));
+        }
+        run_git(repo_root, &["merge", "--abort"]).map_err(|abort| {
+            WorktreeError::Git(format!("合并失败: {err}，自动中止失败: {abort}"))
+        })?;
         if !conflict_files.is_empty() {
             return Err(WorktreeError::MergeConflict {
                 files: conflict_files,
                 detail: err.to_string(),
             });
         }
-        return Err(WorktreeError::Git(format!("合并失败，已自动回滚 merge: {err}")));
+        return Err(WorktreeError::Git(format!(
+            "合并失败，已自动回滚 merge: {err}"
+        )));
     }
 
-    let merged_commit =
-        run_git(repo_root, &["rev-parse", "--short", "HEAD"]).unwrap_or_else(|_| "HEAD".to_string());
+    let merged_commit = run_git(repo_root, &["rev-parse", "--short", "HEAD"])
+        .unwrap_or_else(|_| "HEAD".to_string());
 
     // 4. Verify 5-condition safety gate before removing worktree & branch
     let report = check_merge_safety(repo_root, worktree_path, branch_name, default_branch, false);
@@ -694,6 +940,11 @@ pub fn remove_worktree(
     worktree_path: &Path,
     force: bool,
 ) -> Result<(), WorktreeError> {
+    if !ownership(worktree_path)
+        .is_some_and(|o| repo_root.canonicalize().ok().as_ref() == Some(&o.repo))
+    {
+        return Err(WorktreeError::Git("拒绝删除未受管的工作区".into()));
+    }
     let wt_str = worktree_path.to_string_lossy().to_string();
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -745,21 +996,37 @@ pub fn open_in_external_target(dir: &Path, target: &str) -> Result<(), String> {
     match target {
         "finder" => {
             #[cfg(target_os = "macos")]
-            let status = Command::new("open").arg(&dir_str).status();
+            let status = Command::new("/usr/bin/open").arg(&dir_str).status();
             #[cfg(not(target_os = "macos"))]
             let status = Command::new("xdg-open").arg(&dir_str).status();
             status
                 .map_err(|e| format!("打开目录失败: {e}"))
-                .and_then(|s| if s.success() { Ok(()) } else { Err("打开文件管理器失败".into()) })
+                .and_then(|s| {
+                    if s.success() {
+                        Ok(())
+                    } else {
+                        Err("打开文件管理器失败".into())
+                    }
+                })
         }
         "terminal" => {
             #[cfg(target_os = "macos")]
-            let status = Command::new("open").args(["-a", "Terminal", &dir_str]).status();
+            let status = Command::new("/usr/bin/open")
+                .args(["-a", "Terminal", &dir_str])
+                .status();
             #[cfg(not(target_os = "macos"))]
-            let status = Command::new("x-terminal-emulator").current_dir(dir).status();
+            let status = Command::new("x-terminal-emulator")
+                .current_dir(dir)
+                .status();
             status
                 .map_err(|e| format!("打开终端失败: {e}"))
-                .and_then(|s| if s.success() { Ok(()) } else { Err("打开终端应用失败".into()) })
+                .and_then(|s| {
+                    if s.success() {
+                        Ok(())
+                    } else {
+                        Err("打开终端应用失败".into())
+                    }
+                })
         }
         "cursor" | "vscode" | "zed" => {
             let (cli, mac_app) = match target {
@@ -774,14 +1041,14 @@ pub fn open_in_external_target(dir: &Path, target: &str) -> Result<(), String> {
             }
             #[cfg(target_os = "macos")]
             {
-                let status = Command::new("open")
+                let status = Command::new("/usr/bin/open")
                     .args(["-a", mac_app, &dir_str])
                     .status()
                     .map_err(|e| format!("无法打开 {mac_app}: {e}"))?;
                 if status.success() {
                     return Ok(());
                 }
-                return Err(format!("未找到 {mac_app}（可先安装或将其 CLI 加入 PATH）"));
+                Err(format!("未找到 {mac_app}（可先安装或将其 CLI 加入 PATH）"))
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -814,7 +1081,7 @@ pub fn scan_orphan_worktrees(
     };
     for repo_entry in repos.flatten() {
         let repo_path = repo_entry.path();
-        if !repo_path.is_dir() {
+        if !repo_path.is_dir() || repo_path.is_symlink() {
             continue;
         }
         let Ok(wts) = std::fs::read_dir(&repo_path) else {
@@ -822,7 +1089,7 @@ pub fn scan_orphan_worktrees(
         };
         for wt_entry in wts.flatten() {
             let wt_path = wt_entry.path();
-            if !wt_path.is_dir() {
+            if !wt_path.is_dir() || ownership(&wt_path).is_none() {
                 continue;
             }
             let canon = std::fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
@@ -834,7 +1101,7 @@ pub fn scan_orphan_worktrees(
             }
         }
     }
-    orphans.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    orphans.sort_by_key(|item| std::cmp::Reverse(item.size_bytes));
     orphans
 }
 
@@ -854,7 +1121,10 @@ pub fn clean_orphan_worktrees(worktree_root: &Path, active_paths: &[String]) -> 
         if !canon_p.starts_with(&canon_root) || canon_p == canon_root {
             continue;
         }
-        if std::fs::remove_dir_all(&canon_p).is_ok() {
+        let Some(owner) = ownership(&p) else {
+            continue;
+        };
+        if remove_worktree(&owner.repo, &p, false).is_ok() {
             removed += 1;
             freed_bytes += item.size_bytes;
         }
@@ -915,7 +1185,11 @@ mod tests {
 
         // Modify tracked file + add untracked file
         std::fs::write(wt.path.join("hello.txt"), "line1\nline2-updated\nline3\n").unwrap();
-        std::fs::write(wt.path.join("new_file.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        std::fs::write(
+            wt.path.join("new_file.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .unwrap();
 
         let diff = collect_worktree_diff(&wt.path).expect("collect diff");
         assert_eq!(diff.changed_files.len(), 2);
@@ -949,8 +1223,9 @@ mod tests {
     #[test]
     fn real_merge_and_five_condition_auto_recycle() {
         let repo = init_temp_git_repo("merge");
-        // Put worktree under a path containing `/kerb/` so managed_by_kerb recognizes it
-        let wt_root = std::env::temp_dir().join(format!("kerb-wt-merge-{}", new_id())).join("kerb");
+        let wt_root = std::env::temp_dir()
+            .join(format!("kerb-wt-merge-{}", new_id()))
+            .join("kerb");
 
         let wt = create_worktree(&repo, "repo", "main", "kerb/feature-ok", &wt_root).unwrap();
         std::fs::write(wt.path.join("feature.txt"), "shipped!\n").unwrap();
@@ -967,7 +1242,10 @@ mod tests {
 
         assert!(outcome.report.all_passed(), "report: {:?}", outcome.report);
         assert!(outcome.recycled);
-        assert!(!wt.path.exists(), "worktree dir must be removed after merge");
+        assert!(
+            !wt.path.exists(),
+            "worktree dir must be removed after merge"
+        );
         assert_eq!(
             std::fs::read_to_string(repo.join("feature.txt")).unwrap(),
             "shipped!\n"
@@ -992,7 +1270,10 @@ mod tests {
         std::os::unix::fs::symlink(&wt.path, &symlink_path).unwrap();
 
         let report_real = check_merge_safety(&repo, &wt.path, "kerb/lock-check", "main", false);
-        assert!(!report_real.not_locked, "real path must detect locked worktree");
+        assert!(
+            !report_real.not_locked,
+            "real path must detect locked worktree"
+        );
 
         #[cfg(unix)]
         {
@@ -1007,7 +1288,10 @@ mod tests {
         // Unlock and verify not_locked flips back to true
         run_git(&repo, &["worktree", "unlock", wt.path.to_str().unwrap()]).unwrap();
         let report_unlocked = check_merge_safety(&repo, &wt.path, "kerb/lock-check", "main", false);
-        assert!(report_unlocked.not_locked, "unlocked worktree should report not_locked=true");
+        assert!(
+            report_unlocked.not_locked,
+            "unlocked worktree should report not_locked=true"
+        );
 
         let _ = std::fs::remove_file(&symlink_path);
         let _ = remove_worktree(&repo, &wt.path, true);
@@ -1019,19 +1303,24 @@ mod tests {
     fn orphan_worktree_scan_and_clean() {
         let root = std::env::temp_dir().join(format!("kerb-orphan-{}", new_id()));
         let active = root.join("repo").join("active-wt");
-        let orphan = root.join("repo").join("stale-wt");
+        let repo = init_temp_git_repo("orphan");
         std::fs::create_dir_all(&active).unwrap();
-        std::fs::create_dir_all(&orphan).unwrap();
-        std::fs::write(orphan.join("junk.bin"), vec![1u8; 4096]).unwrap();
-
+        let orphan = create_worktree(&repo, "repo", "main", "kerb/stale-wt", &root)
+            .unwrap()
+            .path;
+        let foreign = root.join("repo").join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("junk.bin"), vec![1u8; 4096]).unwrap();
         let found = scan_orphan_worktrees(&root, &[active.to_string_lossy().to_string()]);
         assert_eq!(found.len(), 1);
-        assert!(found[0].size_bytes >= 4096);
+        assert!(found[0].size_bytes > 0);
 
         let (removed, freed) =
             clean_orphan_worktrees(&root, &[active.to_string_lossy().to_string()]);
         assert_eq!(removed, 1);
-        assert!(freed >= 4096);
+        assert!(freed > 0);
+        assert!(foreign.exists());
+        let _ = std::fs::remove_dir_all(repo);
         assert!(active.exists());
         assert!(!orphan.exists());
 
@@ -1049,7 +1338,15 @@ mod tests {
         run_git(&repo, &["add", "hello.txt"]).unwrap();
         run_git(
             &repo,
-            &["-c", "user.name=K", "-c", "user.email=k@l", "commit", "-m", "main edit"],
+            &[
+                "-c",
+                "user.name=K",
+                "-c",
+                "user.email=k@l",
+                "commit",
+                "-m",
+                "main edit",
+            ],
         )
         .unwrap();
 
@@ -1073,7 +1370,9 @@ mod tests {
         }
 
         // Main branch must be clean after abort
-        assert!(run_git(&repo, &["status", "--porcelain"]).unwrap().is_empty());
+        assert!(run_git(&repo, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
 
         let _ = remove_worktree(&repo, &wt.path, true);
         let _ = std::fs::remove_dir_all(&repo);
@@ -1092,17 +1391,35 @@ mod tests {
         std::fs::write(wt.path.join("big.txt"), big).unwrap();
 
         let summary = collect_worktree_diff(&wt.path).unwrap();
-        let hello = summary.diff_files.iter().find(|f| f.path == "hello.txt").unwrap();
+        let hello = summary
+            .diff_files
+            .iter()
+            .find(|f| f.path == "hello.txt")
+            .unwrap();
         assert!(hello.added >= 1);
 
-        let big_snap = summary.diff_files.iter().find(|f| f.path == "big.txt").unwrap();
-        assert!(big_snap.truncated, "expected >2000-line file to be truncated");
-        assert!(big_snap.omitted_lines >= 100, "expected omitted_lines >= 100, got {}", big_snap.omitted_lines);
+        let big_snap = summary
+            .diff_files
+            .iter()
+            .find(|f| f.path == "big.txt")
+            .unwrap();
+        assert!(
+            big_snap.truncated,
+            "expected >2000-line file to be truncated"
+        );
+        assert!(
+            big_snap.omitted_lines >= 100,
+            "expected omitted_lines >= 100, got {}",
+            big_snap.omitted_lines
+        );
         assert_eq!(big_snap.lines.len(), MAX_DIFF_LINES_PER_FILE);
 
         // Real `.git/index` must stay untouched (no staged changes)
         let staged = run_git(&wt.path, &["diff", "--cached", "--name-only"]).unwrap();
-        assert!(staged.is_empty(), "temp-index live diff must never stage into .git/index");
+        assert!(
+            staged.is_empty(),
+            "temp-index live diff must never stage into .git/index"
+        );
 
         let _ = remove_worktree(&repo, &wt.path, true);
         let _ = std::fs::remove_dir_all(&repo);
@@ -1115,6 +1432,23 @@ mod tests {
         let wt_root = std::env::temp_dir().join(format!("kerb-wt-setup-{}", new_id()));
         std::fs::write(repo.join(".env.local"), "SECRET=1\n").unwrap();
 
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!("kerb-hook-{}", new_id()));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncp \"$KERB_ROOT_PATH/.env.local\" \"$KERB_WORKTREE_PATH/.env.local\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(create_worktree_with_setup(
+            &repo,
+            "repo",
+            "main",
+            "kerb/reject",
+            &wt_root,
+            Some("echo injected > file")
+        )
+        .is_err());
         // 1. Success path: copies .env.local from $KERB_ROOT_PATH into new worktree
         let wt = create_worktree_with_setup(
             &repo,
@@ -1122,7 +1456,7 @@ mod tests {
             "main",
             "kerb/setup-ok",
             &wt_root,
-            Some("cp \"$KERB_ROOT_PATH/.env.local\" \"$KERB_WORKTREE_PATH/.env.local\""),
+            script.to_str(),
         )
         .expect("setup hook should succeed");
         assert!(is_linked_worktree(wt.path.to_str().unwrap()));
@@ -1133,6 +1467,7 @@ mod tests {
             "SECRET=1\n"
         );
 
+        std::fs::remove_file(script).unwrap();
         // 2. Failure path: non-zero exit must roll back and remove the half-created worktree
         let fail_err = create_worktree_with_setup(
             &repo,
@@ -1140,7 +1475,7 @@ mod tests {
             "main",
             "kerb/setup-fail",
             &wt_root,
-            Some("echo boom >&2 && exit 1"),
+            Some("/usr/bin/false"),
         )
         .expect_err("failing setup hook must error");
         assert!(fail_err.to_string().contains("已自动回滚清理"));
@@ -1159,5 +1494,88 @@ mod tests {
         let _ = remove_worktree(&repo, &wt.path, true);
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&wt_root);
+    }
+
+    #[test]
+    fn merge_preflight_never_mutates_dirty_main_or_task_branch() {
+        let repo = init_temp_git_repo("merge-fail");
+        let root = std::env::temp_dir().join(format!("kerb-test-{}", new_id()));
+        let wt = create_worktree(&repo, "repo", "main", "kerb/stay", &root).unwrap();
+        let before = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(repo.join("hello.txt"), "local change").unwrap();
+        std::fs::write(wt.path.join("hello.txt"), "pending change").unwrap();
+        let merge = |name: &str| merge_and_recycle(&repo, &wt.path, name, "main", "merge", false);
+        assert!(merge(&wt.branch)
+            .unwrap_err()
+            .to_string()
+            .contains("未提交"));
+        assert!(merge("--help").is_err());
+        assert_eq!(run_git(&wt.path, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "local change"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("hello.txt")).unwrap(),
+            "pending change"
+        );
+        assert_eq!(clean_orphan_worktrees(&root, &[]).0, 0);
+        assert!(wt.path.exists());
+        remove_worktree(&repo, &wt.path, true).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_merge_preserves_worktree_when_main_index_is_locked() {
+        let repo = init_temp_git_repo("merge-lock");
+        let root = std::env::temp_dir().join(format!("kerb-test-{}", new_id()));
+        let wt = create_worktree(&repo, "repo", "main", "kerb/preserve", &root).unwrap();
+        let head = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(wt.path.join("pending"), "work").unwrap();
+        std::fs::write(repo.join(".git/index.lock"), "occupied").unwrap();
+        let err =
+            merge_and_recycle(&repo, &wt.path, &wt.branch, "main", "merge", false).unwrap_err();
+        assert!(err.to_string().contains("合并失败"), "{err}");
+        assert!(!err.to_string().contains("已自动回滚"));
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".git/index.lock")).unwrap(),
+            "occupied"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("pending")).unwrap(),
+            "work"
+        );
+        std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
+        remove_worktree(&repo, &wt.path, true).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_redirect_creation_cleanup_or_restore() {
+        use std::os::unix::fs::symlink;
+        let repo = init_temp_git_repo("path");
+        let root = std::env::temp_dir().join(format!("kerb-test-{}", new_id()));
+        let outside = root.join("other");
+        std::fs::create_dir_all(outside.join(".cache")).unwrap();
+        let sentinel = outside.join(".cache/keep");
+        std::fs::write(&sentinel, "untouched").unwrap();
+        symlink(&outside, root.join("repo")).unwrap();
+        assert!(create_worktree(&repo, "repo", "main", "kerb/test", &root).is_err());
+        assert!(create_worktree(&repo, "../other", "main", "kerb/test", &root).is_err());
+        assert!(create_worktree(&repo, "repo", "--help", "kerb/test", &root).is_err());
+        assert!(scan_orphan_worktrees(&root, &[]).is_empty());
+        let tree = run_git(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        symlink(&outside, repo.join("node_modules")).unwrap();
+        assert_eq!(crate::quota::clean_worktree_caches(&repo), 0);
+        std::fs::remove_file(repo.join("hello.txt")).unwrap();
+        symlink(&sentinel, repo.join("hello.txt")).unwrap();
+        assert!(checkpoint::restore_shadow_checkpoint(&repo, &tree).is_err());
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "untouched");
+        std::fs::remove_dir_all(repo).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

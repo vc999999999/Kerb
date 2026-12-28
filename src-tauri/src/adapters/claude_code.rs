@@ -4,18 +4,20 @@
 
 use crate::adapters::opencode_acp::AcpSpawnConfig;
 use crate::adapters::{
-    AdapterCapabilities, AdapterRunContext, AgentAdapter, TurnOutcome, emit_quota_breach_card,
-    resolve_named_binary, terminate_child_with_signal,
+    emit_quota_breach_card, resolve_named_binary, AdapterCapabilities, AdapterRunContext,
+    AgentAdapter, TurnOutcome,
 };
 use crate::attention::evaluate_toast;
 use crate::coordinator;
 use crate::event_hub::EventHub;
-use crate::protocol::{EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task, new_id};
+use crate::protocol::{
+    new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task,
+};
 use crate::quota::{QuotaBreach, QuotaLimits, QuotaTracker};
 use crate::security::{sandbox, vault_guard};
 use crate::store::EventStore;
 use crate::worktree;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -109,6 +111,7 @@ pub fn build_claude_spawn(
             args.push(sid.to_string());
         }
     }
+    args.push("--".into());
     args.push(prompt.to_string());
 
     let env = sandbox::build_cache_env(&worktree_path, share_caches);
@@ -198,7 +201,7 @@ pub async fn run_claude_turn(
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = super::process::ManagedChild::spawn(&mut cmd).map_err(|e| {
         let msg = format!("启动 Claude Code 子进程失败 ({}): {e}", spawn.program.display());
         emit_event(
             &store,
@@ -220,8 +223,14 @@ pub async fn run_claude_turn(
         msg
     })?;
 
-    let stdout = child.stdout.take().ok_or("failed to capture claude stdout")?;
-    let stderr = child.stderr.take().ok_or("failed to capture claude stderr")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("failed to capture claude stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("failed to capture claude stderr")?;
 
     let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let stderr_bg = stderr_tail.clone();
@@ -238,6 +247,7 @@ pub async fn run_claude_turn(
     });
 
     let mut lines = BufReader::new(stdout).lines();
+    let mut saw_output = false;
     let custom_vault = store.get_global_settings().custom_vault_patterns;
     let mut tool_items: Vec<Value> = Vec::new();
     let mut assistant_text = String::new();
@@ -295,7 +305,7 @@ pub async fn run_claude_turn(
             }
             _ = cancel_rx.recv() => {
                 #[cfg(unix)]
-                terminate_child_with_signal(&mut child, libc::SIGINT).await;
+                child.terminate(libc::SIGINT).await;
                 #[cfg(not(unix))]
                 let _ = child.kill().await;
                 flush_batch(&mut tool_items);
@@ -303,7 +313,7 @@ pub async fn run_claude_turn(
             }
         };
 
-        let Ok(Some(raw)) = next else {
+        let Some(raw) = next.map_err(|e| format!("读取 CLI 输出失败: {e}"))? else {
             break;
         };
         let trimmed = raw.trim();
@@ -314,6 +324,7 @@ pub async fn run_claude_turn(
             continue;
         };
 
+        saw_output |= matches!(msg["type"].as_str(), Some("assistant" | "result"));
         if let Some(sid) = msg.get("session_id").and_then(Value::as_str) {
             let _ = store.set_task_session_id(&task.id, sid);
         }
@@ -333,15 +344,11 @@ pub async fn run_claude_turn(
                                 }
                             }
                             "tool_use" => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool");
+                                let name =
+                                    block.get("name").and_then(Value::as_str).unwrap_or("tool");
                                 let input = block.get("input").cloned().unwrap_or(Value::Null);
-                                let call_id = block
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(name);
+                                let call_id =
+                                    block.get("id").and_then(Value::as_str).unwrap_or(name);
                                 let cmd_text = input.get("command").and_then(Value::as_str);
                                 let mut paths = Vec::new();
                                 for key in ["file_path", "path", "filePath"] {
@@ -358,8 +365,12 @@ pub async fn run_claude_turn(
                                     &spawn.cwd,
                                     &custom_vault,
                                 ) {
-                                    let approved = vault_approvals.is_allowed(&task.id, &risk.rule_key)
-                                        || store.consume_or_check_permission_grant(&task.id, &risk.rule_key);
+                                    let approved = vault_approvals
+                                        .is_allowed(&task.id, &risk.rule_key)
+                                        || store.consume_or_check_permission_grant(
+                                            &task.id,
+                                            &risk.rule_key,
+                                        );
                                     if !approved {
                                         flush_batch(&mut tool_items);
                                         let _ = child.kill().await;
@@ -424,11 +435,9 @@ pub async fn run_claude_turn(
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool");
-                            let detail = block
-                                .get("content")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if let Some(b) = quota.on_tool_finish(call_id, "claude_tool", is_err, detail)
+                            let detail = block.get("content").and_then(Value::as_str).unwrap_or("");
+                            if let Some(b) =
+                                quota.on_tool_finish(call_id, "claude_tool", is_err, detail)
                             {
                                 error_breach = Some(b);
                                 break;
@@ -474,8 +483,13 @@ pub async fn run_claude_turn(
         return Ok(());
     }
 
-    let status = child.wait().await;
-    let ok = status.map(|s| s.success()).unwrap_or(false) && !result_is_error;
+    let Some(status) = child.finish_after_eof(&mut cancel_rx).await? else {
+        return Ok(());
+    };
+    let ok = status.success() && !result_is_error;
+    if ok && !saw_output {
+        return Err("CLI 未返回可识别的执行结果".into());
+    }
     if ok {
         if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
             let existing = store.list_checkpoints(&task.id).unwrap_or_default();
@@ -511,14 +525,14 @@ pub async fn run_claude_turn(
             }
         }
 
-        let diff = worktree::collect_worktree_diff(&spawn.cwd).unwrap_or(
-            worktree::WorktreeDiffSummary {
+        let diff =
+            worktree::collect_worktree_diff(&spawn.cwd).unwrap_or(worktree::WorktreeDiffSummary {
                 changed_files: Vec::new(),
                 diff_files: Vec::new(),
                 disk_usage_bytes: task.disk_usage_bytes,
-            },
-        );
-        let summary = coordinator::summarizer::summarize_acceptance(&diff, &assistant_text, "unknown");
+            });
+        let summary =
+            coordinator::summarizer::summarize_acceptance(&diff, &assistant_text, "unknown");
         emit_event(
             &store,
             &hub,
@@ -597,7 +611,12 @@ mod tests {
         let db_path = tmp.join("kerb.db");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            let out = StdCommand::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            let out = StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success());
         };
         git(&["init", "-b", "main"]);
@@ -606,7 +625,8 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "1\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "init"]);
-        let wt = worktree::create_worktree(&repo, "repo", "main", "kerb/claude-e2e", &wt_root).unwrap();
+        let wt =
+            worktree::create_worktree(&repo, "repo", "main", "kerb/claude-e2e", &wt_root).unwrap();
 
         let mock = tmp.join("mock-claude.mjs");
         std::fs::write(
@@ -631,7 +651,9 @@ send({
         let hub = Arc::new(EventHub::new(32));
         let mut rx = hub.subscribe();
         let runtime = RuntimeManager::new(store.clone(), hub.clone());
-        let proj = store.create_project("repo", repo.to_str().unwrap(), "main", "").unwrap();
+        let proj = store
+            .create_project("repo", repo.to_str().unwrap(), "main", "")
+            .unwrap();
         let task = store
             .insert_task_row_full(
                 &proj.id,
@@ -649,16 +671,18 @@ send({
             )
             .unwrap();
 
-        runtime.spawn_task_turn(
-            task.clone(),
-            "clean up".to_string(),
-            Some(AcpSpawnConfig {
-                program: PathBuf::from("node"),
-                args: vec![mock.to_string_lossy().to_string()],
-                cwd: wt.path.clone(),
-                env: Vec::new(),
-            }),
-        );
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "clean up".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string()],
+                    cwd: wt.path.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
 
         let mut blocked = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -674,7 +698,10 @@ send({
                 }
             }
         }
-        assert!(blocked, "Vault Guard must block rm -rf from Claude stream-json");
+        assert!(
+            blocked,
+            "Vault Guard must block rm -rf from Claude stream-json"
+        );
 
         let _ = worktree::remove_worktree(&repo, &wt.path, true);
         let _ = std::fs::remove_dir_all(&tmp);

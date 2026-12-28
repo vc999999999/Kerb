@@ -1,22 +1,21 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import {
   appStore,
-  dispatchNewTask,
-  prefillCoordinatorComposer,
+  openNewConversation,
   projectName,
-  selectCoordinator,
   selectTask,
   setActiveProject,
   setAppStore,
+  showActionError,
   simulateAlert,
   toggleTheme,
   visibleTasks,
 } from "../store/appStore";
-import { formatMB } from "../types/protocol";
 
 interface PaletteCmd {
   label: string;
   hint: string;
+  category: "LIVE" | "SIM" | "COMMON";
   run: () => void | Promise<void>;
 }
 
@@ -34,100 +33,125 @@ export function CommandPalette() {
   });
 
   const commands = (): PaletteCmd[] => {
-    const projectSwitchCmds: PaletteCmd[] = [
-      {
-        label: `切换视图：ALL 全部项目 (${appStore.projects.length})`,
-        hint: "ALL",
-        run: () => setActiveProject("all"),
-      },
-      ...appStore.projects.map((p) => ({
-        label: `聚焦项目：${p.name} (${p.default_branch})`,
-        hint: "PROJ",
-        run: () => setActiveProject(p.id),
-      })),
-    ];
+    const projectSwitchCmds: PaletteCmd[] =
+      appStore.projects.length > 1
+        ? [
+            {
+              label: `查看全部仓库 (${appStore.projects.length})`,
+              hint: "筛选",
+              category: "COMMON",
+              run: () => setActiveProject("all"),
+            },
+            ...appStore.projects.map((p) => ({
+              label: `仅看仓库：${p.name}`,
+              hint: p.default_branch,
+              category: "COMMON" as const,
+              run: () => setActiveProject(p.id),
+            })),
+          ]
+        : [];
 
     const base: PaletteCmd[] = [
       {
-        label: "添加 / 管理本地 Git 仓库 (+ 项目)",
-        hint: "REPO",
+        label: "开启新会话",
+        hint: "⌘N",
+        category: "COMMON",
+        run: () => openNewConversation(),
+      },
+      {
+        label: "先拆解复杂需求（Task Plan）",
+        hint: "/plan",
+        category: "COMMON",
+        run: () => openNewConversation({ planMode: true }),
+      },
+      {
+        label: "模板：修 Bug",
+        hint: "/bug",
+        category: "COMMON",
+        run: () => openNewConversation({ template: "bug" }),
+      },
+      {
+        label: "模板：写功能",
+        hint: "/feat",
+        category: "COMMON",
+        run: () => openNewConversation({ template: "feat" }),
+      },
+      {
+        label: "模板：重构",
+        hint: "/refactor",
+        category: "COMMON",
+        run: () => openNewConversation({ template: "refactor" }),
+      },
+      {
+        label: "模板：补单测",
+        hint: "/test",
+        category: "COMMON",
+        run: () => openNewConversation({ template: "test" }),
+      },
+      {
+        label: "管理本地 Git 仓库",
+        hint: "仓库",
+        category: "LIVE",
         run: () => setAppStore("repoModalOpen", true),
       },
-      ...projectSwitchCmds,
       {
-        label: "全局设置 & 主控指令 (模型 / 配额 / opencode 路径)",
-        hint: "CONF",
+        label: "打开设置（CLI、配额、安全、维护）",
+        hint: "设置",
+        category: "LIVE",
         run: () => setAppStore("settingsModalOpen", true),
       },
       {
-        label: "主控查进度 (汇总当前视图并行任务)",
-        hint: "STAT",
-        run: () => {
-          selectCoordinator();
-          return dispatchNewTask("查进度");
-        },
-      },
-      {
-        label: "切换主题 (CARBON / PAPER)",
+        label:
+          appStore.theme === "carbon"
+            ? "切换为浅色外观 (Paper)"
+            : "切换为深色外观 (Carbon)",
         hint: "T",
+        category: "COMMON",
         run: toggleTheme,
       },
+      ...projectSwitchCmds,
       {
-        label: "切回主控对话 Bot (异步派发任务)",
-        hint: "0",
-        run: selectCoordinator,
-      },
-      {
-        label: "模板：/bug 修 Bug（512MB · 5min · 必补回归单测）",
-        hint: "TPL",
-        run: () => prefillCoordinatorComposer("/bug "),
-      },
-      {
-        label: "模板：/feat 写功能（1GB · 10min · 遵循模块边界）",
-        hint: "TPL",
-        run: () => prefillCoordinatorComposer("/feat "),
-      },
-      {
-        label: "模板：/refactor 重构（行为等价 · 分步 Checkpoint）",
-        hint: "TPL",
-        run: () => prefillCoordinatorComposer("/refactor "),
-      },
-      {
-        label: "模板：/test 补单测（512MB · 5min · 仅改测试文件）",
-        hint: "TPL",
-        run: () => prefillCoordinatorComposer("/test "),
-      },
-      {
-        label: "规划：/plan 智能拆解复合需求（输出 Plan Preview Card）",
-        hint: "PLAN",
-        run: () => prefillCoordinatorComposer("/plan "),
-      },
-      {
-        label: "模拟一条 BLOCKED / QUOTA 告警 Toast",
-        hint: "SIM",
+        label: "模拟一条配额超限告警",
+        hint: "演示",
+        category: "SIM",
         run: () => simulateAlert("blocked_quota"),
       },
       {
-        label: "模拟一条 FAILED / ERROR 熔断告警",
-        hint: "SIM",
+        label: "模拟一条执行报错熔断",
+        hint: "演示",
+        category: "SIM",
         run: () => simulateAlert("error"),
       },
       {
-        label: "模拟一条 CHECKPOINT 快照事件",
-        hint: "SIM",
+        label: "模拟一条快照节点",
+        hint: "演示",
+        category: "SIM",
         run: () => simulateAlert("checkpoint"),
       },
       ...visibleTasks().map((t) => ({
         label:
           appStore.projects.length > 1
-            ? `[${projectName(t.project_id)} · ${t.state.toUpperCase()}] ${t.title}`
-            : `[${t.state.toUpperCase()}] ${t.title}`,
-        hint: formatMB(t.disk_usage_bytes),
+            ? `${projectName(t.project_id)} · ${t.title}`
+            : t.title,
+        hint:
+          t.state === "done"
+            ? "待验收"
+            : t.state === "blocked"
+              ? "需要你"
+              : t.state === "failed"
+                ? "失败"
+                : "运行中",
+        category: "COMMON" as const,
         run: () => selectTask(t.id),
       })),
     ];
+
     const q = query().trim().toLowerCase();
-    return q ? base.filter((c) => c.label.toLowerCase().includes(q)) : base;
+    return base.filter((c) => {
+      if (appStore.mode === "demo" && c.category === "LIVE") return false;
+      if (appStore.mode === "live" && c.category === "SIM") return false;
+      return !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q);
+    });
   };
 
   const execute = (idx: number) => {
@@ -135,7 +159,7 @@ export function CommandPalette() {
     const target = list[idx];
     if (!target) return;
     setAppStore("paletteOpen", false);
-    void target.run();
+    void Promise.resolve(target.run()).catch(showActionError);
   };
 
   return (
@@ -170,7 +194,7 @@ export function CommandPalette() {
                 execute(selectedIdx());
               }
             }}
-            placeholder="> 输入命令、项目名或任务名... (↑↓ 选择 · ↵ 执行 · ESC 退出)"
+            placeholder="搜索命令、模板或线程..."
           />
           <div class="palette-list">
             <For each={commands()}>
@@ -180,7 +204,9 @@ export function CommandPalette() {
                   onClick={() => execute(idx())}
                 >
                   <span>{cmd.label}</span>
-                  <span style={{ opacity: "0.7" }}>{cmd.hint}</span>
+                  <span style={{ color: "var(--text-muted)", "font-size": "11.5px" }}>
+                    {cmd.hint}
+                  </span>
                 </div>
               )}
             </For>

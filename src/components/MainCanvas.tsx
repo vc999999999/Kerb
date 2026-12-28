@@ -1,17 +1,16 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { kerbApi } from "../api/kerb";
 import {
   appStore,
   archiveCurrentTask,
-  cancelActiveTask,
-  dispatchNewTask,
-  effectiveDispatchProject,
-  getTaskDiffFiles,
+  confirmMergeTask,
   openDiffDrawer,
+  projectById,
   projectName,
   retryFailedTask,
-  sendMessageToTask,
+  scopedTasks,
   setAppStore,
+  showActionError,
   simulateAlert,
   toggleMute,
 } from "../store/appStore";
@@ -22,42 +21,198 @@ import {
   type CheckpointCreatedPayload,
   type DecisionRequiredPayload,
   type DecisionResolvedPayload,
+  type MergeSafetyStatus,
   type ReviewCommentsSentPayload,
+  type Task,
   type ToolCallBatchPayload,
 } from "../types/protocol";
-import { CoordinatorView } from "./CoordinatorView";
-import { AcceptanceCard } from "./cards/AcceptanceCard";
+import { AgentAskDeck } from "./AgentAskDeck";
+import { AiComposer } from "./AiComposer";
+import { PlanMorphCard } from "./PlanMorphCard";
 import { CheckpointCard } from "./cards/CheckpointCard";
 import { DecisionCard } from "./cards/DecisionCard";
 import { ToolBatchBar } from "./cards/ToolBatchBar";
+import { HoldConfirmButton } from "./ui/HoldConfirmButton";
+import { TextSwapButton } from "./ui/TextSwapButton";
+
+function statusLabel(task: Task): string {
+  switch (task.state) {
+    case "blocked":
+      return task.blocked_kind === "quota"
+        ? "占盘超限"
+        : task.blocked_kind === "permission"
+          ? "请求授权"
+          : "需要你";
+    case "failed":
+      return "执行失败";
+    case "done":
+      return "待验收";
+    case "running":
+      return "运行中";
+    case "queued":
+      return "排队中";
+    case "reviewing":
+      return "按批注修改";
+    case "merged":
+      return "已合并";
+    case "archived":
+      return "已归档";
+  }
+}
 
 export function MainCanvas() {
-  const [composerText, setComposerText] = createSignal("");
-  const [confirmArchive, setConfirmArchive] = createSignal<string | null>(null);
+  const [moreOpen, setMoreOpen] = createSignal(false);
+  const [openMenuOpen, setOpenMenuOpen] = createSignal(false);
   const [loadedBlobs, setLoadedBlobs] = createSignal<Record<string, string>>({});
-  const [openError, setOpenError] = createSignal<string | null>(null);
+  const [mergeSafety, setMergeSafety] = createSignal<MergeSafetyStatus | null>(null);
+  const [merging, setMerging] = createSignal(false);
+  const [mergedFlash, setMergedFlash] = createSignal(false);
+  const [mergeError, setMergeError] = createSignal<string | null>(null);
+  const [elapsedSecs, setElapsedSecs] = createSignal(0);
+
+  let transcriptRef: HTMLDivElement | undefined;
+
+  const activeTask = () =>
+    appStore.activeId
+      ? appStore.tasks.find((t) => t.id === appStore.activeId) ?? null
+      : null;
+
+  const detail = () => {
+    const t = activeTask();
+    return t ? appStore.taskDetails[t.id] ?? null : null;
+  };
+
+  const needsYouTasks = () =>
+    scopedTasks().filter((t) => t.state === "blocked" || t.state === "failed");
+
+  const runningCount = () =>
+    scopedTasks().filter(
+      (t) =>
+        t.state === "running" || t.state === "queued" || t.state === "reviewing",
+    ).length;
+
+  // Reset transient per-task state on switch
+  createEffect(() => {
+    void activeTask()?.id;
+    setMoreOpen(false);
+    setOpenMenuOpen(false);
+    setMergeError(null);
+    setMergedFlash(false);
+  });
+
+  // Live elapsed timer for running threads (never steals focus)
+  createEffect(() => {
+    const t = activeTask();
+    if (!t || (t.state !== "running" && t.state !== "queued" && t.state !== "reviewing")) {
+      setElapsedSecs(0);
+      return;
+    }
+    const update = () => {
+      const start = Date.parse(t.updated_at || t.created_at);
+      setElapsedSecs(Number.isNaN(start) ? 0 : Math.max(0, Math.floor((Date.now() - start) / 1000)));
+    };
+    update();
+    const id = window.setInterval(update, 1000);
+    onCleanup(() => window.clearInterval(id));
+  });
+
+  // Close popovers on outside click
+  createEffect(() => {
+    if (!moreOpen() && !openMenuOpen()) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest(".more-menu-wrap")) {
+        setMoreOpen(false);
+        setOpenMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDocClick);
+    onCleanup(() => window.removeEventListener("mousedown", onDocClick));
+  });
+
+  // Silently preload 5-condition merge safety on `done` tasks
+  createEffect(() => {
+    const t = activeTask();
+    if (!t || t.state !== "done") {
+      setMergeSafety(null);
+      return;
+    }
+    let cancelled = false;
+    void kerbApi
+      .getMergeSafety(t.id)
+      .then((res) => {
+        if (!cancelled) setMergeSafety(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setMergeError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const resolvedByCardId = createMemo(() => {
+    const map = new Map<
+      string,
+      { timestamp: string; payload: DecisionResolvedPayload }
+    >();
+    const d = detail();
+    if (!d) return map;
+    for (const ev of d.events) {
+      if (ev.kind === "decision_resolved") {
+        const p = ev.payload as unknown as DecisionResolvedPayload;
+        if (p?.card_id) map.set(p.card_id, { timestamp: ev.timestamp, payload: p });
+      }
+    }
+    return map;
+  });
+
+  // Filter out raw plumbing events (state_changed JSON, duplicate decision_resolved)
+  const transcriptEvents = createMemo(() => {
+    const d = detail();
+    if (!d) return [];
+    return d.events.filter(
+      (ev) => ev.kind !== "state_changed" && ev.kind !== "decision_resolved",
+    );
+  });
+
+  const hasUnresolvedDecision = createMemo(() => {
+    const resolved = resolvedByCardId();
+    return transcriptEvents().some((ev) => {
+      if (ev.kind !== "decision_required" && ev.kind !== "error") return false;
+      const p = ev.payload as unknown as DecisionRequiredPayload;
+      return Boolean(p?.card_id && !resolved.has(p.card_id));
+    });
+  });
 
   const handleOpenExternal = async (
     taskId: string,
     target: "cursor" | "vscode" | "zed" | "terminal" | "finder",
   ) => {
-    setOpenError(null);
+    setOpenMenuOpen(false);
     try {
       await kerbApi.openTaskWorkspace(taskId, target);
     } catch (err) {
-      setOpenError(err instanceof Error ? err.message : String(err));
-      setTimeout(() => setOpenError(null), 4000);
+      showActionError(err);
     }
   };
 
-  createEffect(() => {
-    const prefill = appStore.composerPrefill;
-    if (prefill !== null) {
-      setComposerText(prefill);
-      setAppStore("composerPrefill", null);
-      queueMicrotask(() => document.getElementById("composerInput")?.focus());
+  const handleMerge = async (taskId: string) => {
+    setMerging(true);
+    setMergeError(null);
+    try {
+      setMergedFlash(true);
+      await confirmMergeTask(taskId);
+    } catch (err) {
+      setMergedFlash(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes("合并冲突")) {
+        setMergeError(msg);
+      }
+    } finally {
+      setMerging(false);
     }
-  });
+  };
 
   const loadOffloadedBlob = async (eventId: string, blobPath: string) => {
     try {
@@ -71,476 +226,560 @@ export function MainCanvas() {
     }
   };
 
-  const isCoordinator = () => appStore.activeId === "coordinator";
-  const activeTask = () =>
-    appStore.tasks.find((t) => t.id === appStore.activeId) ?? null;
-  const detail = () =>
-    activeTask() ? appStore.taskDetails[activeTask()!.id] ?? null : null;
-
-  const resolvedByCardId = createMemo(() => {
-    const map = new Map<
-      string,
-      { timestamp: string; payload: DecisionResolvedPayload }
-    >();
-    const d = detail();
-    if (!d) return map;
-    for (const ev of d.events) {
-      if (ev.kind === "decision_resolved") {
-        const p = ev.payload as unknown as DecisionResolvedPayload;
-        if (p?.card_id) {
-          map.set(p.card_id, { timestamp: ev.timestamp, payload: p });
-        }
-      }
-    }
-    return map;
-  });
-
-  const quotaPct = () => {
-    const t = activeTask();
-    if (!t || t.quota_disk_limit_bytes <= 0) return 0;
-    return Math.min(
-      100,
-      Math.round((t.disk_usage_bytes / t.quota_disk_limit_bytes) * 100),
+  const canMerge = () => {
+    const s = mergeSafety();
+    if (!s) return true;
+    return (
+      s.report.managed_by_kerb &&
+      s.report.no_running_processes &&
+      s.report.not_locked
     );
   };
 
-  const hasDiff = () => {
-    const t = activeTask();
-    return t ? getTaskDiffFiles(t.id).length > 0 : false;
-  };
-
-  const handleSubmit = async () => {
-    const val = composerText().trim();
-    if (!val) return;
-    setComposerText("");
-    if (isCoordinator()) {
-      await dispatchNewTask(val);
-    } else if (activeTask()) {
-      await sendMessageToTask(activeTask()!.id, val);
-    }
-  };
+  const isRunning = (t: Task) =>
+    t.state === "running" || t.state === "queued" || t.state === "reviewing";
 
   return (
     <main class="main">
       <Show
-        when={!isCoordinator() && activeTask()}
-        fallback={<CoordinatorView />}
+        when={activeTask()}
+        fallback={
+          <>
+            <div class="home-canvas">
+              <div class="home-inner">
+                <Show
+                  when={appStore.mode === "live" && appStore.projects.length === 0}
+                  fallback={
+                    <>
+                      <Show when={needsYouTasks().length > 0}>
+                        <AgentAskDeck tasks={needsYouTasks()} />
+                      </Show>
+
+                      <Show when={appStore.activePlanSession}>
+                        <PlanMorphCard />
+                      </Show>
+
+                      <Show when={needsYouTasks().length === 0 && !appStore.activePlanSession}>
+                        <div class="home-hero">
+                          <h1 class="home-title">想推进什么？</h1>
+                          <p class="home-sub">
+                            {runningCount() > 0
+                              ? `当前有 ${runningCount()} 个分身在后台静音工作。你可以继续开新任务，它们互不干扰。`
+                              : "直接说一句话就开始执行；涉及多个目标时，点下方「先拆解」原地生成计划。"}
+                          </p>
+                          <div class="starter-row">
+                            <button
+                              type="button"
+                              class="starter-chip"
+                              onClick={() => {
+                                setAppStore("homeTemplate", "bug");
+                                document.getElementById("agentComposer")?.focus();
+                              }}
+                            >
+                              修 Bug
+                            </button>
+                            <button
+                              type="button"
+                              class="starter-chip"
+                              onClick={() => {
+                                setAppStore("homeTemplate", "feat");
+                                document.getElementById("agentComposer")?.focus();
+                              }}
+                            >
+                              写功能
+                            </button>
+                            <button
+                              type="button"
+                              class="starter-chip"
+                              onClick={() => {
+                                setAppStore("homeTemplate", "refactor");
+                                document.getElementById("agentComposer")?.focus();
+                              }}
+                            >
+                              重构模块
+                            </button>
+                            <button
+                              type="button"
+                              class="starter-chip"
+                              onClick={() => {
+                                setAppStore("homeTemplate", "test");
+                                document.getElementById("agentComposer")?.focus();
+                              }}
+                            >
+                              补单测
+                            </button>
+                            <button
+                              type="button"
+                              class="starter-chip"
+                              onClick={() => {
+                                setAppStore("homePlanMode", true);
+                                document.getElementById("agentComposer")?.focus();
+                              }}
+                            >
+                              先拆解复杂需求
+                            </button>
+                          </div>
+                        </div>
+                      </Show>
+                    </>
+                  }
+                >
+                  <div class="home-hero">
+                    <div class="empty-card" style={{ margin: "0 auto" }}>
+                      <h1 class="empty-title">欢迎使用 Kerb</h1>
+                      <p class="empty-desc">
+                        当前以纯净 Live 模式启动，无任何演示数据。添加一个本地 Git 仓库后，即可在独立 Worktree 里和多个 Agent 并行协作。
+                      </p>
+                      <div class="cli-status-row">
+                        <span class="cli-status-item">
+                          <span
+                            class={`proj-dot ${appStore.defaultRuntimeStatus?.opencode_available ? "live" : ""}`}
+                          />
+                          opencode{" "}
+                          <span style={{ color: "var(--text-muted)" }}>
+                            {appStore.defaultRuntimeStatus?.opencode_available ? "就绪" : "未安装"}
+                          </span>
+                        </span>
+                        <span class="cli-status-item">
+                          <span
+                            class={`proj-dot ${appStore.defaultRuntimeStatus?.claude_available ? "live" : ""}`}
+                          />
+                          claude{" "}
+                          <span style={{ color: "var(--text-muted)" }}>
+                            {appStore.defaultRuntimeStatus?.claude_available ? "就绪" : "未安装"}
+                          </span>
+                        </span>
+                        <span class="cli-status-item">
+                          <span
+                            class={`proj-dot ${appStore.defaultRuntimeStatus?.codex_available ? "live" : ""}`}
+                          />
+                          codex{" "}
+                          <span style={{ color: "var(--text-muted)" }}>
+                            {appStore.defaultRuntimeStatus?.codex_available ? "就绪" : "未安装"}
+                          </span>
+                        </span>
+                      </div>
+                      <div class="card-actions">
+                        <button
+                          class="btn primary"
+                          onClick={() => setAppStore("repoModalOpen", true)}
+                        >
+                          + 添加本地 Git 仓库
+                        </button>
+                        <button
+                          class="btn"
+                          onClick={() => setAppStore("settingsModalOpen", true)}
+                        >
+                          打开设置
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </Show>
+              </div>
+            </div>
+
+            <AiComposer mode="new" />
+          </>
+        }
       >
         {(task) => (
           <>
-            <div class="canvas-header">
+            {/* Clean Thread Header */}
+            <div class="canvas-header" style={{ padding: "11px 24px" }}>
               <div class="canvas-title-wrap">
                 <div class="canvas-title">
-                  <span>{task().title}</span>
+                  <span class="canvas-title-text">{task().title}</span>
                   <span
                     class={`pill ${task().blocked_kind === "quota" ? "quota" : task().state}`}
                   >
-                    {task().state}
+                    {statusLabel(task())}
                   </span>
                 </div>
                 <div class="canvas-sub">
-                  <span>repo: {projectName(task().project_id)}</span>
-                  <span>
-                    {appStore.projects.find((p) => p.id === task().project_id)?.repo_path === task().worktree_path
-                      ? "mode: DIRECT (主目录)"
-                      : `wt: ${task().worktree_path}`}
-                  </span>
-                  <span>branch: {task().branch_name}</span>
-                  <span>
-                    quota: {formatMB(task().disk_usage_bytes)}/
-                    {formatMB(task().quota_disk_limit_bytes)} ({quotaPct()}%)
-                  </span>
-                  <Show when={openError()}>
-                    <span style={{ color: "var(--sig-blocked)" }}>{openError()}</span>
-                  </Show>
+                  <span>{projectName(task().project_id)}</span>
+                  <span>·</span>
+                  <span class="mono">{task().branch_name}</span>
+                  <span>·</span>
+                  <span>{formatMB(task().disk_usage_bytes)}</span>
                 </div>
               </div>
+
               <div class="canvas-actions">
-                <select
-                  class="btn ghost"
-                  style={{ "padding-right": "6px", cursor: "pointer" }}
-                  value=""
-                  title="一键逃生舱：在外部 IDE、终端或 Finder 中打开当前任务目录"
-                  onChange={(e) => {
-                    const val = e.currentTarget.value as
-                      | "cursor"
-                      | "vscode"
-                      | "zed"
-                      | "terminal"
-                      | "finder"
-                      | "";
-                    e.currentTarget.value = "";
-                    if (val) void handleOpenExternal(task().id, val);
-                  }}
-                >
-                  <option value="" disabled>
-                    打开目录 ▾
-                  </option>
-                  <option value="cursor">在 Cursor 打开</option>
-                  <option value="vscode">在 VS Code 打开</option>
-                  <option value="zed">在 Zed 打开</option>
-                  <option value="terminal">在 Terminal 打开</option>
-                  <option value="finder">在 Finder 显示</option>
-                </select>
-                <button
-                  class="btn"
-                  onClick={() => void openDiffDrawer(task().id, 0)}
-                  title={hasDiff() ? "打开验收 Diff" : "尝试实时读取 Worktree diff"}
-                >
-                  查看 Diff <span class="kbd">D</span>
-                </button>
-                <button
-                  class="btn ghost"
-                  onClick={() => void toggleMute(task().id)}
-                >
-                  {task().muted ? "已静音" : "静音"}
-                </button>
-                <Show
-                  when={
-                    task().state === "running" ||
-                    task().state === "blocked" ||
-                    task().state === "reviewing"
-                  }
-                >
+                <Show when={task().state === "failed" && !hasUnresolvedDecision()}>
                   <button
-                    class="btn danger"
-                    onClick={() => void cancelActiveTask(task().id)}
-                    title="中止正在执行的 ACP 子进程"
-                  >
-                    中止
-                  </button>
-                </Show>
-                <Show when={task().state === "failed"}>
-                  <button
-                    class="btn primary"
+                    class="btn primary sm"
                     onClick={() => void retryFailedTask(task().id)}
-                    title="重新启动或续跑该任务的执行回合"
                   >
                     {task().session_id || task().stage.includes("重启中断")
                       ? "恢复继续"
                       : "重试"}
                   </button>
                 </Show>
-                <Show
-                  when={
-                    task().state !== "merged" && task().state !== "archived"
-                  }
-                >
-                  <Show
-                    when={confirmArchive() === task().id}
-                    fallback={
-                      <button
-                        class="btn ghost"
-                        onClick={() => setConfirmArchive(task().id)}
-                      >
-                        归档
-                      </button>
-                    }
-                  >
+
+                <Show when={appStore.mode === "live"}>
+                  <div class="more-menu-wrap">
                     <button
-                      class="btn danger"
+                      class="btn ghost sm"
                       onClick={() => {
-                        setConfirmArchive(null);
-                        void archiveCurrentTask(task().id);
+                        setMoreOpen(false);
+                        setOpenMenuOpen((v) => !v);
                       }}
                     >
-                      确认归档
+                      打开 ▾
                     </button>
-                    <button
-                      class="btn ghost"
-                      onClick={() => setConfirmArchive(null)}
-                    >
-                      取消
-                    </button>
-                  </Show>
+                    <Show when={openMenuOpen()}>
+                      <div class="more-menu-popover">
+                        <button class="menu-item" onClick={() => void handleOpenExternal(task().id, "cursor")}>
+                          Cursor
+                        </button>
+                        <button class="menu-item" onClick={() => void handleOpenExternal(task().id, "vscode")}>
+                          VS Code
+                        </button>
+                        <button class="menu-item" onClick={() => void handleOpenExternal(task().id, "zed")}>
+                          Zed
+                        </button>
+                        <button class="menu-item" onClick={() => void handleOpenExternal(task().id, "terminal")}>
+                          Terminal
+                        </button>
+                        <button class="menu-item" onClick={() => void handleOpenExternal(task().id, "finder")}>
+                          Finder
+                        </button>
+                      </div>
+                    </Show>
+                  </div>
                 </Show>
-                <button
-                  class="btn ghost"
-                  onClick={() => void simulateAlert("done", task().id)}
-                  title="模拟任务进入 done（验证不会弹 Toast 打扰）"
+
+                <Show
+                  when={
+                    appStore.mode === "demo" &&
+                    task().state !== "done" &&
+                    task().state !== "merged" &&
+                    task().state !== "archived"
+                  }
                 >
-                  模拟完成
-                </button>
+                  <button
+                    class="btn ghost sm"
+                    onClick={() => void simulateAlert("done", task().id)}
+                  >
+                    模拟完成
+                  </button>
+                </Show>
+
+                <div class="more-menu-wrap">
+                  <button
+                    class="btn ghost icon-btn"
+                    title="更多"
+                    onClick={() => {
+                      setOpenMenuOpen(false);
+                      setMoreOpen((v) => !v);
+                    }}
+                  >
+                    ⋯
+                  </button>
+                  <Show when={moreOpen()}>
+                    <div class="more-menu-popover">
+                      <button
+                        class="menu-item"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          void openDiffDrawer(task().id, 0);
+                        }}
+                      >
+                        <span>审阅改动</span>
+                        <span class="kbd">D</span>
+                      </button>
+                      <button
+                        class="menu-item"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          void toggleMute(task().id);
+                        }}
+                      >
+                        <span>{task().muted ? "取消静音" : "静音通知"}</span>
+                      </button>
+                      <Show when={task().state !== "merged" && task().state !== "archived"}>
+                        <div class="menu-sep" />
+                        <HoldConfirmButton
+                          class="menu-hold"
+                          label="长按归档线程"
+                          holdingLabel="继续按住归档…"
+                          onConfirm={() => {
+                            setMoreOpen(false);
+                            return archiveCurrentTask(task().id);
+                          }}
+                        />
+                      </Show>
+                    </div>
+                  </Show>
+                </div>
               </div>
             </div>
 
-            <div class="stream">
-              <div class="stream-inner">
+            {/* Clean Agent Transcript */}
+            <div class="transcript" ref={transcriptRef}>
+              <div class="transcript-inner">
                 <Show
                   when={detail()}
                   fallback={
-                    <div class="mono" style={{ color: "var(--text-muted)" }}>
-                      正在读取 SQLite 事件流...
+                    <div style={{ color: "var(--text-muted)", "font-size": "12.5px" }}>
+                      正在加载对话记录...
                     </div>
                   }
                 >
-                  {(d) => (
-                    <For each={d().events}>
-                      {(ev, eventIdx) => {
-                        if (ev.kind === "tool_call_batch") {
-                          return (
-                            <ToolBatchBar
-                              payload={
-                                ev.payload as unknown as ToolCallBatchPayload
-                              }
-                            />
-                          );
+                  <For each={transcriptEvents()}>
+                    {(ev, idx) => {
+                      if (ev.kind === "message") {
+                        const role = String(ev.payload.role ?? "user");
+                        const text = String(ev.payload.text ?? "");
+                        if (role === "user") {
+                          return <div class="turn-user">{text}</div>;
                         }
-                        if (ev.kind === "checkpoint_created") {
-                          const cpIdx = () =>
-                            d()
-                              .events.slice(0, eventIdx() + 1)
-                              .filter((e) => e.kind === "checkpoint_created")
-                              .length;
-                          return (
-                            <CheckpointCard
-                              taskId={task().id}
-                              index={cpIdx()}
-                              payload={
-                                ev.payload as unknown as CheckpointCreatedPayload
-                              }
-                            />
-                          );
-                        }
-                          if (
-                            ev.kind === "decision_required" ||
-                            ev.kind === "error"
-                          ) {
-                            const p =
-                              ev.payload as unknown as DecisionRequiredPayload;
-                            const resolved = () =>
-                              resolvedByCardId().get(p.card_id);
-                            return (
-                              <DecisionCard
-                                taskId={task().id}
-                                timestamp={ev.timestamp}
-                                payload={p}
-                                resolved={resolved()}
-                              />
-                            );
-                          }
-                          if (ev.kind === "decision_resolved") {
-                            return null;
-                          }
-                          if (ev.kind === "acceptance_ready") {
-                            return (
-                              <AcceptanceCard
-                                taskId={task().id}
-                                branchName={task().branch_name}
-                                payload={
-                                  ev.payload as unknown as AcceptanceReadyPayload
-                                }
-                              />
-                            );
-                          }
-                          if (ev.kind === "review_comments_sent") {
-                            const p =
-                              ev.payload as unknown as ReviewCommentsSentPayload;
-                            const text = () =>
-                              (p.comments ?? [])
-                                .map((c) => `• ${c.path}:${c.line} — ${c.body}`)
-                                .join("\n");
-                            return (
-                              <div class="card user-msg">
-                                <div class="card-banner">
-                                  <span>
-                                    REVIEW COMMENTS SENT // 已打回修改
-                                  </span>
-                                  <span>{formatHHMM(ev.timestamp)}</span>
-                                </div>
-                                <div class="card-body">
-                                  <pre class="code-box">{text()}</pre>
-                                </div>
-                              </div>
-                            );
-                          }
-                          if (ev.kind === "crash_recovered") {
-                            const prevState = String(ev.payload.previous_state ?? "running");
-                            const reason = String(ev.payload.reason ?? "应用重启中断 · 待恢复");
-                            const sess = typeof ev.payload.session_id === "string"
-                              ? ev.payload.session_id
-                              : null;
-                            return (
-                              <div class="card decision quota">
-                                <div class="card-banner">
-                                  <span>CRASH RECOVERED // 应用重启恢复</span>
-                                  <span>{formatHHMM(ev.timestamp)}</span>
-                                </div>
-                                <div class="card-body">
-                                  <p class="card-summary">
-                                    {reason}（原状态：{prevState}
-                                    {sess ? ` · 会话锚点：${sess}` : ""}）
-                                  </p>
-                                  <div class="card-actions">
-                                    <button
-                                      class="btn primary"
-                                      onClick={() => void retryFailedTask(task().id)}
-                                    >
-                                      一键恢复
-                                    </button>
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          }
-                          if (ev.kind === "conflict_detected") {
-                            const branch = String(ev.payload.target_branch ?? "main");
-                            const conflictFiles = (
-                              (ev.payload.conflict_files as string[] | undefined) ?? []
-                            ).join("、");
-                            return (
-                              <div class="card decision">
-                                <div class="card-banner">
-                                  <span>CONFLICT DETECTED // 合入冲突</span>
-                                  <span>{formatHHMM(ev.timestamp)}</span>
-                                </div>
-                                <div class="card-body">
-                                  <p class="card-summary">
-                                    合入 `{branch}` 检测到冲突文件：{conflictFiles || "未知"}（已自动中止合入保持主分支干净）。
-                                  </p>
-                                </div>
-                              </div>
-                            );
-                          }
-                          if (ev.kind === "blob_offloaded") {
-                            const blobPath = String(ev.payload.blob_path ?? "");
-                            const byteSize = Number(ev.payload.byte_size ?? 0);
-                            const loaded = () => loadedBlobs()[ev.event_id];
-                            return (
-                              <div class="noise-bar">
-                                <div class="noise-head">
-                                  <span>
-                                    [BLOB OFFLOADED] 外置大日志 ({Math.round(byteSize / 1024)} KB) · {blobPath}
-                                  </span>
-                                  <Show when={loaded() === undefined && blobPath}>
-                                    <button
-                                      class="btn ghost"
-                                      style={{ padding: "2px 8px", "font-size": "10.5px" }}
-                                      onClick={() => void loadOffloadedBlob(ev.event_id, blobPath)}
-                                    >
-                                      按需加载磁盘日志
-                                    </button>
-                                  </Show>
-                                </div>
-                                <Show when={loaded() !== undefined}>
-                                  <div class="noise-body">
-                                    <pre class="code-box" style={{ "max-height": "220px", overflow: "auto" }}>
-                                      {loaded()}
-                                    </pre>
-                                  </div>
-                                </Show>
-                              </div>
-                            );
-                          }
-                          if (ev.kind === "message") {
-                            const role = String(ev.payload.role ?? "user");
-                            const text = String(ev.payload.text ?? "");
-                            return (
-                              <div
-                                class={`card ${role === "user" ? "user-msg" : ""}`}
-                              >
-                                <div class="card-banner">
-                                  <span>
-                                    {role === "user" ? "YOU // 补充指令" : "TASK"}
-                                  </span>
-                                  <span>{formatHHMM(ev.timestamp)}</span>
-                                </div>
-                                <div class="card-body">
-                                  <p class="card-summary">{text}</p>
-                                </div>
-                              </div>
-                            );
-                          }
-                          return (
-                            <div class="card resolved">
-                              <span>
-                                [{ev.kind.toUpperCase()}]{" "}
-                                {JSON.stringify(ev.payload)}
-                              </span>
+                        return (
+                          <div class="turn-agent">
+                            <p class="turn-agent-text">{text}</p>
+                            <div class="turn-meta-line">{formatHHMM(ev.timestamp)}</div>
+                          </div>
+                        );
+                      }
+
+                      if (ev.kind === "tool_call_batch") {
+                        return (
+                          <ToolBatchBar
+                            payload={ev.payload as unknown as ToolCallBatchPayload}
+                          />
+                        );
+                      }
+
+                      if (ev.kind === "checkpoint_created") {
+                        const cpIdx = () =>
+                          transcriptEvents()
+                            .slice(0, idx() + 1)
+                            .filter((e) => e.kind === "checkpoint_created").length;
+                        return (
+                          <CheckpointCard
+                            taskId={task().id}
+                            index={cpIdx()}
+                            payload={ev.payload as unknown as CheckpointCreatedPayload}
+                          />
+                        );
+                      }
+
+                      if (ev.kind === "review_comments_sent") {
+                        const p = ev.payload as unknown as ReviewCommentsSentPayload;
+                        const text = () =>
+                          (p.comments ?? [])
+                            .map((c) => `${c.path}:${c.line} — ${c.body}`)
+                            .join("\n");
+                        return (
+                          <div class="turn-user">
+                            <div style={{ "font-size": "11px", color: "var(--text-muted)", "margin-bottom": "4px" }}>
+                              已打包批注发回修改
+                            </div>
+                            {text()}
+                          </div>
+                        );
+                      }
+
+                      if (ev.kind === "conflict_detected") {
+                        const files = () =>
+                          ((ev.payload.conflict_files as string[] | undefined) ?? []).join("、");
+                        const targetBranch = () => String(ev.payload.target_branch ?? "main");
+                        return (
+                          <div class="card resolved">
+                            <span>
+                              合入 <strong>{targetBranch()}</strong> 检测到冲突（{files() || "未知"}），已自动中止合并保持主分支干净。
+                            </span>
+                            <span style={{ color: "var(--text-muted)" }}>
+                              {formatHHMM(ev.timestamp)}
+                            </span>
+                          </div>
+                        );
+                      }
+
+                      if (ev.kind === "crash_recovered") {
+                        return (
+                          <div class="card decision quota">
+                            <div class="card-banner">
+                              <span>应用重启中断</span>
                               <span>{formatHHMM(ev.timestamp)}</span>
                             </div>
-                          );
-                      }}
-                    </For>
-                  )}
+                            <div class="card-body">
+                              <p class="card-summary">
+                                {String(ev.payload.reason ?? "上次应用退出导致任务中断，可恢复继续。")}
+                              </p>
+                              <Show when={task().state === "failed"}>
+                                <div class="card-actions">
+                                  <button
+                                    class="btn primary sm"
+                                    onClick={() => void retryFailedTask(task().id)}
+                                  >
+                                    恢复继续
+                                  </button>
+                                </div>
+                              </Show>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (ev.kind === "decision_required" || ev.kind === "error") {
+                        const p = ev.payload as unknown as DecisionRequiredPayload;
+                        return (
+                          <DecisionCard
+                            taskId={task().id}
+                            timestamp={ev.timestamp}
+                            payload={p}
+                            resolved={resolvedByCardId().get(p.card_id)}
+                          />
+                        );
+                      }
+
+                      if (ev.kind === "acceptance_ready") {
+                        const acc = ev.payload as unknown as AcceptanceReadyPayload;
+                        const targetBranch = () =>
+                          projectById(task().project_id)?.default_branch ?? "main";
+                        const mergeLabel = () => {
+                          if (merging()) return "合并中…";
+                          if (mergedFlash()) return "已合并 ✓";
+                          if (mergeSafety()?.is_direct_checkout) return "标记已合入";
+                          if (appStore.mode === "demo") return "模拟合并";
+                          return `合并回 ${targetBranch()}`;
+                        };
+                        const allMergeLabels = [
+                          "合并中…",
+                          "已合并 ✓",
+                          "标记已合入",
+                          "模拟合并",
+                          `合并回 ${targetBranch()}`,
+                        ];
+                        return (
+                          <div class="turn-agent">
+                            <p class="turn-agent-text">{acc.summary}</p>
+                            <div class="turn-meta-line">
+                              <span
+                                style={{
+                                  color:
+                                    acc.test_status === "passed"
+                                      ? "var(--sig-done)"
+                                      : acc.test_status === "failed"
+                                        ? "var(--sig-blocked)"
+                                        : "var(--text-muted)",
+                                }}
+                              >
+                                测试：{acc.test_label ?? acc.test_status}
+                              </span>
+                              <span>·</span>
+                              <span>占盘 {formatMB(acc.disk_usage_bytes)}</span>
+                            </div>
+
+                            <Show when={(acc.changed_files ?? []).length > 0}>
+                              <div class="chip-row">
+                                <For each={acc.changed_files}>
+                                  {(f, fIdx) => (
+                                    <button
+                                      type="button"
+                                      class="file-chip"
+                                      onClick={() => void openDiffDrawer(task().id, fIdx())}
+                                    >
+                                      <span>{f.path}</span>
+                                      <span class="add-fg">+{f.added}</span>
+                                      <span class="del-fg">-{f.deleted}</span>
+                                    </button>
+                                  )}
+                                </For>
+                              </div>
+                            </Show>
+
+                            <Show when={task().state === "done"}>
+                              <div class="card-actions" style={{ "margin-top": "4px" }}>
+                                <button
+                                  type="button"
+                                  class="btn sm"
+                                  onClick={() => void openDiffDrawer(task().id, 0)}
+                                >
+                                  审阅 Diff <span class="kbd">D</span>
+                                </button>
+                                <TextSwapButton
+                                  text={mergeLabel()}
+                                  allLabels={allMergeLabels}
+                                  class="done sm"
+                                  disabled={merging() || !canMerge()}
+                                  onClick={() => void handleMerge(task().id)}
+                                />
+                              </div>
+                              <Show when={mergeError()}>
+                                <div class="composer-inline-error">{mergeError()}</div>
+                              </Show>
+                              <Show when={mergeSafety()?.is_direct_checkout}>
+                                <div style={{ "font-size": "11.5px", color: "var(--text-muted)" }}>
+                                  直连主目录模式：确认后仅标记任务已合入，不删除主仓库。
+                                </div>
+                              </Show>
+                            </Show>
+                          </div>
+                        );
+                      }
+
+                      if (ev.kind === "blob_offloaded") {
+                        const blobPath = String(ev.payload.blob_path ?? "");
+                        const byteSize = Number(ev.payload.byte_size ?? 0);
+                        const loaded = () => loadedBlobs()[ev.event_id];
+                        return (
+                          <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
+                            <div class="chip-row">
+                              <button
+                                type="button"
+                                class="tool-chip"
+                                onClick={() => {
+                                  if (loaded() === undefined && blobPath) {
+                                    void loadOffloadedBlob(ev.event_id, blobPath);
+                                  }
+                                }}
+                              >
+                                <span>外置大日志 ({Math.round(byteSize / 1024)} KB)</span>
+                                <span style={{ color: "var(--text-muted)" }}>
+                                  {loaded() === undefined ? "点击加载" : "已展开"}
+                                </span>
+                              </button>
+                            </div>
+                            <Show when={loaded() !== undefined}>
+                              <pre class="code-box" style={{ "max-height": "220px", overflow: "auto" }}>
+                                {loaded()}
+                              </pre>
+                            </Show>
+                          </div>
+                        );
+                      }
+
+                      return null;
+                    }}
+                  </For>
+
+                  {/* Alive Working Indicator with Pixel Shimmer + Elapsed Timer */}
+                  <Show when={isRunning(task())}>
+                    <div class="thinking-indicator">
+                      <div class="pixel-loader" aria-hidden="true">
+                        <span /><span /><span />
+                        <span /><span /><span />
+                        <span /><span /><span />
+                      </div>
+                      <span>{task().stage || "正在执行…"}</span>
+                      <span class="mono" style={{ "font-size": "11px", color: "var(--text-muted)" }}>
+                        {elapsedSecs()}s
+                      </span>
+                    </div>
+                  </Show>
                 </Show>
               </div>
             </div>
+
+            <Show when={task().state !== "merged" && task().state !== "archived"}>
+              <AiComposer mode="thread" task={task()} />
+            </Show>
           </>
         )}
       </Show>
-
-      <div class="composer">
-        <Show when={isCoordinator()}>
-          <div
-            class="composer-inner"
-            style={{
-              "margin-bottom": "6px",
-              gap: "6px",
-              "flex-wrap": "wrap",
-            }}
-          >
-            <For
-              each={[
-                { cmd: "/bug ", label: "修 Bug" },
-                { cmd: "/feat ", label: "写功能" },
-                { cmd: "/refactor ", label: "重构" },
-                { cmd: "/test ", label: "补单测" },
-                { cmd: "/plan ", label: "智能拆解" },
-              ]}
-            >
-              {(tpl) => (
-                <button
-                  class="btn ghost"
-                  style={{ padding: "2px 7px", "font-size": "10.5px" }}
-                  onClick={() => {
-                    setComposerText((cur) => `${tpl.cmd}${cur.replace(/^\/[a-z]+\s*/, "")}`);
-                    document.getElementById("composerInput")?.focus();
-                  }}
-                >
-                  {tpl.cmd.trim()} · {tpl.label}
-                </button>
-              )}
-            </For>
-          </div>
-        </Show>
-        <div class="composer-inner">
-          <Show when={isCoordinator() && appStore.projects.length > 1 && appStore.activeProjectId === "all"}>
-            <select
-              class="composer-select"
-              value={effectiveDispatchProject()?.id ?? ""}
-              onChange={(e) => setAppStore("dispatchProjectId", e.currentTarget.value)}
-              title="选择派发目标项目（也可直接在输入框以 @项目名 开头）"
-            >
-              <For each={appStore.projects}>
-                {(p) => <option value={p.id}>@{p.name}</option>}
-              </For>
-            </select>
-          </Show>
-          <input
-            id="composerInput"
-            type="text"
-            value={composerText()}
-            onInput={(e) => setComposerText(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.isComposing) {
-                e.preventDefault();
-                void handleSubmit();
-              }
-            }}
-            placeholder={
-              isCoordinator()
-                ? appStore.projects.length > 1 && appStore.activeProjectId === "all"
-                  ? `派发至 @${effectiveDispatchProject()?.name ?? ""}（支持 @项目名 切换、「并行推进：A；B」或「查进度」）...`
-                  : "输入需求回车派发（支持「并行推进：A；B；C」拆多任务，或输入「查进度」）..."
-                : `向 [${activeTask()?.title ?? ""}] 补充上下文或纠正指令...`
-            }
-          />
-          <button class="btn primary" onClick={() => void handleSubmit()}>
-            发送 <span class="kbd">↵</span>
-          </button>
-        </div>
-      </div>
     </main>
   );
 }

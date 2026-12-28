@@ -4,6 +4,7 @@
 pub mod claude_code;
 pub mod codex;
 pub mod opencode_acp;
+mod process;
 pub mod runtime;
 
 use crate::adapters::opencode_acp::AcpSpawnConfig;
@@ -11,7 +12,7 @@ use crate::attention::evaluate_toast;
 use crate::coordinator;
 use crate::event_hub::EventHub;
 use crate::protocol::{
-    EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task, new_id,
+    new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task,
 };
 use crate::quota::QuotaBreach;
 use crate::security::vault_guard::VaultApprovals;
@@ -73,28 +74,6 @@ pub trait AgentAdapter: Send + Sync {
     async fn run_turn(&self, ctx: AdapterRunContext) -> Result<TurnOutcome, String>;
 }
 
-/// Sends a graceful UNIX signal (`SIGINT` / `SIGTERM`), waits up to 2s for exit,
-/// then falls back to `SIGKILL` (`child.kill()`) if the process does not terminate.
-pub async fn terminate_child_with_signal(child: &mut tokio::process::Child, sig: i32) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = child.id() {
-            unsafe {
-                libc::kill(pid as i32, sig);
-            }
-            if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
-                .await
-                .is_ok()
-            {
-                return;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = sig;
-    let _ = child.kill().await;
-}
-
 fn format_bytes_human_short(bytes: i64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 1024.0 {
@@ -107,7 +86,12 @@ fn format_bytes_human_short(bytes: i64) -> String {
 }
 
 /// Emits a unified `DecisionRequired` card when any `QuotaBreach` (disk, timeout, or consecutive errors) trips.
-pub fn emit_quota_breach_card(store: &EventStore, hub: &EventHub, task: &Task, breach: QuotaBreach) {
+pub fn emit_quota_breach_card(
+    store: &EventStore,
+    hub: &EventHub,
+    task: &Task,
+    breach: QuotaBreach,
+) {
     let card_id = new_id();
     let payload = match breach {
         QuotaBreach::DiskLimitExceeded {
@@ -201,40 +185,43 @@ pub fn resolve_named_binary(
     env_var: &str,
     names: &[&str],
 ) -> Option<PathBuf> {
-    if let Some(raw) = override_bin {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = crate::worktree::expand_tilde(trimmed);
-            if p.is_file() {
-                return Some(p);
+    fn executable(path: PathBuf) -> Option<PathBuf> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let meta = path.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return None;
             }
         }
+        // Keep launcher symlinks intact. Some shims select their tool by argv[0].
+        Some(path)
     }
-    if let Ok(custom) = std::env::var(env_var) {
-        let p = crate::worktree::expand_tilde(&custom);
-        if p.is_file() {
-            return Some(p);
-        }
+    let env = std::env::var(env_var).ok();
+    if let Some(custom) = override_bin
+        .filter(|s| !s.trim().is_empty())
+        .or(env.as_deref())
+    {
+        return executable(crate::worktree::expand_tilde(custom));
     }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs =
+        ["~/.opencode/bin", "~/.local/bin", "~/.npm-global/bin"].map(crate::worktree::expand_tilde);
     for name in names {
-        for user_prefix in ["~/.opencode/bin", "~/.local/bin", "~/.npm-global/bin"] {
-            let candidate = crate::worktree::expand_tilde(&format!("{user_prefix}/{name}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        if let Ok(path_env) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_env) {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        for prefix in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            let candidate = PathBuf::from(prefix).join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+        for dir in dirs
+            .iter()
+            .cloned()
+            .chain(std::env::split_paths(&path))
+            .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
+        {
+            if let Some(bin) = executable(dir.join(name)) {
+                return Some(bin);
             }
         }
     }

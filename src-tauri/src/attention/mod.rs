@@ -1,4 +1,4 @@
-use crate::protocol::{BlockedKind, EventKind, HarnessEvent, Task, ToastAlert, new_id};
+use crate::protocol::{new_id, BlockedKind, EventKind, HarnessEvent, Task, ToastAlert};
 
 /// Strictly enforces PRD Section 5 attention discipline:
 /// ONLY `blocked` (`decision_required`) and `failed` (`error`) transitions
@@ -57,7 +57,7 @@ pub fn evaluate_toast(event: &HarnessEvent, task: Option<&Task>) -> Option<Toast
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{EventSource, TaskState, now_rfc3339};
+    use crate::protocol::{now_rfc3339, EventSource, TaskState};
     use serde_json::json;
 
     fn sample_task(muted: bool) -> Task {
@@ -113,7 +113,10 @@ mod tests {
         let toast = evaluate_toast(&dec, Some(&unmuted)).expect("decision should trigger toast");
         assert_eq!(toast.tag, "BLOCKED // QUOTA");
         assert_eq!(toast.kind, BlockedKind::Quota);
-        assert!(evaluate_toast(&dec, Some(&muted)).is_none(), "muted task must stay silent");
+        assert!(
+            evaluate_toast(&dec, Some(&muted)).is_none(),
+            "muted task must stay silent"
+        );
 
         // Error triggers toast when unmuted
         let err = sample_event(

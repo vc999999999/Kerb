@@ -37,7 +37,7 @@ fn ensure_column(
     Ok(())
 }
 
-fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+pub(super) fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
         [table],
@@ -115,7 +115,12 @@ pub fn run_migrations_with_backup(
             "default_adapter",
             "TEXT NOT NULL DEFAULT 'opencode'",
         )?;
-        ensure_column(&tx, "tasks", "template_kind", "TEXT NOT NULL DEFAULT 'feat'")?;
+        ensure_column(
+            &tx,
+            "tasks",
+            "template_kind",
+            "TEXT NOT NULL DEFAULT 'feat'",
+        )?;
         ensure_column(&tx, "tasks", "last_error_summary", "TEXT")?;
         tx.execute_batch(V004_GRANTS)?;
         version = 4;

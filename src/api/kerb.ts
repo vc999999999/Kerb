@@ -115,7 +115,7 @@ export const kerbApi = {
   retryTask(taskId: string): Promise<HubEnvelope> {
     return invoke<HubEnvelope>("retry_task", { taskId });
   },
-  archiveTask(taskId: string, force = true): Promise<HubEnvelope[]> {
+  archiveTask(taskId: string, force = false): Promise<HubEnvelope[]> {
     return invoke<HubEnvelope[]>("archive_task", { taskId, force });
   },
   diffCheckpoint(taskId: string, checkpointId: string): Promise<DiffFileSnapshot[]> {

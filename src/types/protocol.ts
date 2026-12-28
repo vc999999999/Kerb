@@ -236,6 +236,7 @@ export interface CompactionReport {
 }
 
 export interface BootstrapState {
+  mode: "live" | "demo";
   projects: Project[];
   tasks: Task[];
   coordinator_events: HarnessEvent[];

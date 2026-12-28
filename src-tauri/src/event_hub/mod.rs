@@ -9,7 +9,7 @@ pub const FOCUS_TASK_CHANNEL: &str = "kerb://focus-task";
 
 pub struct EventHub {
     tx: broadcast::Sender<HubEnvelope>,
-    app: Mutex<Option<tauri::AppHandle>>,
+    app: Mutex<Option<(tauri::AppHandle, bool)>>,
 }
 
 impl EventHub {
@@ -21,9 +21,9 @@ impl EventHub {
         }
     }
 
-    pub fn attach_app(&self, handle: tauri::AppHandle) {
+    pub fn attach_app(&self, handle: tauri::AppHandle, notify: bool) {
         if let Ok(mut guard) = self.app.lock() {
-            *guard = Some(handle);
+            *guard = Some((handle, notify));
         }
     }
 
@@ -33,7 +33,7 @@ impl EventHub {
 
     pub fn emit_focus_task(&self, task_id: &str) {
         if let Ok(guard) = self.app.lock() {
-            if let Some(app) = guard.as_ref() {
+            if let Some((app, _)) = guard.as_ref() {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.unminimize();
                     let _ = win.show();
@@ -47,7 +47,7 @@ impl EventHub {
     pub fn publish(&self, envelope: HubEnvelope) {
         let _ = self.tx.send(envelope.clone());
         if let Ok(guard) = self.app.lock() {
-            if let Some(app) = guard.as_ref() {
+            if let Some((app, notify)) = guard.as_ref() {
                 let _ = app.emit(HARNESS_EVENT_CHANNEL, &envelope);
 
                 // Strictly enforces M4.1 OS notification discipline:
@@ -58,7 +58,7 @@ impl EventHub {
                         .get_webview_window("main")
                         .and_then(|w| w.is_focused().ok())
                         .unwrap_or(false);
-                    if !is_focused {
+                    if *notify && !is_focused {
                         let _ = app
                             .notification()
                             .builder()
@@ -75,7 +75,7 @@ impl EventHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{EventKind, EventSource, HarnessEvent, new_id, now_rfc3339};
+    use crate::protocol::{new_id, now_rfc3339, EventKind, EventSource, HarnessEvent};
     use serde_json::json;
 
     #[test]

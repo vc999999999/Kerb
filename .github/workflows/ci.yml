@@ -4,33 +4,57 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  frontend:
+  verify:
     runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      KERB_DISABLE_LLM_PLANNER: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
-          version: 11
+          version: 10.33.2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-
-  rust:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - run: pnpm install --frozen-lockfile && pnpm build
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Solid UI for Tauri
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Check Rust formatting and lint all targets
+        working-directory: src-tauri
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Compile the desktop binary and run Rust suites
+        working-directory: src-tauri
+        run: |
+          export KERB_WORKTREE_ROOT="$RUNNER_TEMP/worktrees"
+          export KERB_BLOBS_DIR="$RUNNER_TEMP/blobs"
+          cargo build --locked --bins
+          cargo test --locked --no-fail-fast
+      - name: Exercise UI and Rust IPC in Chromium
+        run: |
+          python3 -m pip install -r tests/requirements.txt
+          python3 -m playwright install --only-shell chromium
+          pnpm test:e2e

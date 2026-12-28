@@ -3,15 +3,15 @@ pub mod migrations;
 mod seed;
 
 use crate::protocol::{
-    BlockedKind, BootstrapState, Checkpoint, CompactionReport, EventKind, EventSource,
-    GlobalSettings, HarnessEvent, NewEvent, PermissionGrant, Project, ReviewComment,
-    ReviewCommentEntry, Task, TaskDetail, TaskState, new_id, now_rfc3339,
+    new_id, now_rfc3339, AppMode, BlockedKind, BootstrapState, Checkpoint, CompactionReport,
+    EventKind, EventSource, GlobalSettings, HarnessEvent, NewEvent, PermissionGrant, Project,
+    ReviewComment, ReviewCommentEntry, Task, TaskDetail, TaskState,
 };
 use crate::quota::{
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_DISK_LIMIT_BYTES, DEFAULT_MAX_CONSECUTIVE_ERRORS,
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde_json::{Value, json};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
@@ -20,6 +20,8 @@ const GLOBAL_SETTINGS_KEY: &str = "global_settings_v1";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("{0}")]
+    Mode(&'static str),
     #[error("SQLite error: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("JSON error: {0}")]
@@ -32,12 +34,40 @@ pub enum StoreError {
     LockPoisoned,
 }
 
+type DispatchedTask = (Task, Vec<(HarnessEvent, Option<Task>)>);
+
 pub struct EventStore {
+    mode: AppMode,
     conn: Mutex<Connection>,
     blobs_dir: PathBuf,
 }
 
 impl EventStore {
+    pub fn demo() -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        migrations::run_migrations(&mut conn)?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            mode: AppMode::Demo,
+            blobs_dir: PathBuf::new(),
+        };
+        store.seed_demo_if_first_run()?;
+        Ok(store)
+    }
+
+    pub fn is_demo(&self) -> bool {
+        matches!(self.mode, AppMode::Demo)
+    }
+
+    pub fn require_live(&self) -> Result<(), String> {
+        if self.is_demo() {
+            Err("Demo 模式禁止操作本地仓库和进程".into())
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Self::open_with_blobs(path, blobs::default_blobs_dir())
     }
@@ -49,6 +79,17 @@ impl EventStore {
             }
         }
         let mut conn = Connection::open(path)?;
+        if migrations::table_exists(&conn, "meta")?
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='seeded_v1')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::Mode(
+                "旧数据库包含演示数据，请保留备份并使用新的 Live 数据库",
+            ));
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -59,6 +100,7 @@ impl EventStore {
         Ok(Self {
             conn: Mutex::new(conn),
             blobs_dir,
+            mode: AppMode::Live,
         })
     }
 
@@ -119,9 +161,7 @@ impl EventStore {
         project_id: &str,
         adapter_override: Option<&str>,
     ) -> Result<Project, StoreError> {
-        let val = adapter_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let val = adapter_override.map(str::trim).filter(|s| !s.is_empty());
         let conn = self.conn();
         conn.execute(
             "UPDATE projects SET adapter_override = ?2 WHERE id = ?1",
@@ -238,14 +278,18 @@ impl EventStore {
     /// Atomically appends an event to the append-only `events` table and updates
     /// the materialized `tasks` / `checkpoints` / `review_comments` projections.
     /// Automatically spills payloads larger than 64 KB to `~/.kerb/blobs/<event_id>.log`.
-    pub fn append_event(&self, input: NewEvent) -> Result<(HarnessEvent, Option<Task>), StoreError> {
+    pub fn append_event(
+        &self,
+        input: NewEvent,
+    ) -> Result<(HarnessEvent, Option<Task>), StoreError> {
         let event_id = new_id();
         let ts = now_rfc3339();
-        let (stored_payload, spill_meta) = if input.kind == EventKind::BlobOffloaded {
-            (input.payload.clone(), None)
-        } else {
-            blobs::maybe_spill_payload_with_meta(&event_id, &input.payload, &self.blobs_dir)
-        };
+        let (stored_payload, spill_meta) =
+            if self.is_demo() || input.kind == EventKind::BlobOffloaded {
+                (input.payload.clone(), None)
+            } else {
+                blobs::maybe_spill_payload_with_meta(&event_id, &input.payload, &self.blobs_dir)
+            };
         let payload_json = serde_json::to_string(&stored_payload)?;
 
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
@@ -283,7 +327,14 @@ impl EventStore {
         }
 
         let updated_task = if let Some(task_id) = input.task_id.as_deref() {
-            apply_projection(&tx, task_id, input.kind, &stored_payload, &ts)?;
+            apply_projection(
+                &tx,
+                task_id,
+                input.kind,
+                &stored_payload,
+                &ts,
+                self.is_demo(),
+            )?;
             Some(Self::get_task_with_conn(&tx, task_id)?)
         } else {
             None
@@ -307,6 +358,9 @@ impl EventStore {
     /// Scans tasks left in `running`/`reviewing`/`queued` after an app restart or crash
     /// and emits `crash_recovered` events transitioning them to `failed` ("应用重启中断 · 待恢复").
     pub fn reconcile_interrupted_tasks(&self) -> Result<usize, StoreError> {
+        if self.is_demo() {
+            return Ok(0);
+        }
         let interrupted: Vec<(String, String, String, Option<String>, String)> = {
             let conn = self.conn();
             let mut stmt = conn.prepare(
@@ -429,7 +483,8 @@ impl EventStore {
     /// Trims verbose `tool_call_batch.items` arrays on merged/archived tasks older than
     /// `retention_days`, while strictly preserving state changes, decisions, acceptances, and checkpoints.
     pub fn compact_cold_events(&self, retention_days: i64) -> Result<CompactionReport, StoreError> {
-        let cutoff = (chrono::Utc::now() - chrono::Duration::days(retention_days.max(0))).to_rfc3339();
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(retention_days.clamp(0, 36500)))
+            .to_rfc3339();
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
 
         let candidates: Vec<(i64, String)> = {
@@ -502,9 +557,6 @@ impl EventStore {
         let projects = proj_stmt
             .query_map([], row_to_project)?
             .collect::<Result<Vec<_>, _>>()?;
-        if projects.is_empty() {
-            return Err(StoreError::NotFound("no project initialized".to_string()));
-        }
 
         let mut task_stmt = conn.prepare(
             "SELECT id, project_id, title, state, blocked_kind, stage,
@@ -528,6 +580,7 @@ impl EventStore {
         let global_settings = self.get_global_settings_with_conn(&conn);
 
         Ok(BootstrapState {
+            mode: self.mode.clone(),
             projects,
             tasks,
             coordinator_events,
@@ -568,8 +621,14 @@ impl EventStore {
             "DELETE FROM checkpoints WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?1)",
             params![project_id],
         )?;
-        tx.execute("DELETE FROM events WHERE project_id = ?1", params![project_id])?;
-        tx.execute("DELETE FROM tasks WHERE project_id = ?1", params![project_id])?;
+        tx.execute(
+            "DELETE FROM events WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM tasks WHERE project_id = ?1",
+            params![project_id],
+        )?;
         let affected = tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
         if affected == 0 {
             return Err(StoreError::NotFound(format!("project {project_id}")));
@@ -813,14 +872,17 @@ impl EventStore {
         title: &str,
         prompt: &str,
         real_worktree: Option<(&str, &str)>,
-        is_live: bool,
-    ) -> Result<(Task, Vec<(HarnessEvent, Option<Task>)>), StoreError> {
+    ) -> Result<DispatchedTask, StoreError> {
+        let is_live = !self.is_demo();
+        if real_worktree.is_some() != is_live {
+            return Err(StoreError::Mode("任务工作区与运行模式不匹配"));
+        }
         let (worktree, branch) = match real_worktree {
             Some((wt, br)) => (wt.to_string(), br.to_string()),
             None => {
                 let short_slug = slugify_short(title);
                 (
-                    format!("~/.kerb/wt/{}", short_slug),
+                    format!("demo://{}", short_slug),
                     format!("kerb/{}", short_slug),
                 )
             }
@@ -865,12 +927,12 @@ impl EventStore {
         })?);
         let bot_text = if is_live {
             format!(
-                "已为「{}」创建真实独立 Worktree（{}）并启动 {} 后台执行。平时静默，仅在 Blocked / Failed / Done 时汇报。",
+                "已为「{}」准备工作区（{}），正在启动 {}。平时静默，仅在 Blocked / Failed / Done 时汇报。",
                 title, branch, adapter_kind
             )
         } else {
             format!(
-                "已为「{}」创建演示任务（{}）。点击顶栏仓库名绑定本地真实 Git 仓库后，新任务将启动真实 {} 执行。",
+                "已为「{}」创建演示任务（{}）。仅模拟 {} 执行，不访问本地仓库。",
                 title, branch, adapter_kind
             )
         };
@@ -885,22 +947,12 @@ impl EventStore {
                 "dispatched_task_id": task.id
             }),
         })?);
-        // Initial task bootstrap noise event
         emitted.push(self.append_event(NewEvent {
             task_id: Some(task.id.clone()),
             project_id: project_id.to_string(),
             source: EventSource::Harness,
-            kind: EventKind::ToolCallBatch,
-            payload: json!({
-                "count": 2,
-                "label": "02 TOOLS · 0.6s",
-                "duration_ms": 620,
-                "summary": if is_live { format!("git worktree add · {adapter_kind}") } else { "demo dispatch".to_string() },
-                "items": [
-                    { "tool": "git", "summary": format!("worktree add {} -b {}", worktree, branch), "status": "ok", "duration_ms": 340 },
-                    { "tool": adapter_kind, "summary": if is_live { format!("spawn {adapter_kind}") } else { "demo mode (no repo bound)".to_string() }, "status": "ok", "duration_ms": 280 }
-                ]
-            }),
+            kind: EventKind::StateChanged,
+            payload: json!({"to":"running", "stage":initial_stage}),
         })?);
 
         let fresh_task = self.get_task(&task.id)?;
@@ -944,7 +996,10 @@ impl EventStore {
 
     pub fn delete_review_comment(&self, comment_id: &str) -> Result<(), StoreError> {
         let conn = self.conn();
-        conn.execute("DELETE FROM review_comments WHERE id = ?1", params![comment_id])?;
+        conn.execute(
+            "DELETE FROM review_comments WHERE id = ?1",
+            params![comment_id],
+        )?;
         Ok(())
     }
 
@@ -991,7 +1046,26 @@ impl EventStore {
         task_id: &str,
     ) -> Result<Vec<(HarnessEvent, Option<Task>)>, StoreError> {
         let task = self.get_task(task_id)?;
-        let released_mb = (task.disk_usage_bytes / (1024 * 1024)).max(0);
+        let project = self.get_project(&task.project_id)?;
+        let (stage, summary) = if self.is_demo() {
+            (
+                "模拟合并完成",
+                format!("已模拟合并「{}」，未修改本地文件。", task.title),
+            )
+        } else if project.repo_path == task.worktree_path {
+            (
+                "已标记合入",
+                format!("主目录任务「{}」已标记为合入。", task.title),
+            )
+        } else {
+            (
+                "已合入并安全回收",
+                format!(
+                    "已将「{}」合入 {} 并回收 Worktree。",
+                    task.title, project.default_branch
+                ),
+            )
+        };
         let mut emitted = Vec::new();
 
         emitted.push(self.append_event(NewEvent {
@@ -1002,7 +1076,7 @@ impl EventStore {
             payload: json!({
                 "from": task.state.as_str(),
                 "to": "merged",
-                "stage": "已合入并安全回收",
+                "stage": stage,
                 "disk_usage_bytes": 0,
                 "released_bytes": task.disk_usage_bytes
             }),
@@ -1014,7 +1088,7 @@ impl EventStore {
             kind: EventKind::Message,
             payload: json!({
                 "role": "bot",
-                "text": format!("已将「{}」合入 main 并按 5 条件安全回收 Worktree，释放 {} MB 磁盘。", task.title, released_mb)
+                "text": summary
             }),
         })?);
         Ok(emitted)
@@ -1025,7 +1099,6 @@ impl EventStore {
         task_id: &str,
     ) -> Result<Vec<(HarnessEvent, Option<Task>)>, StoreError> {
         let task = self.get_task(task_id)?;
-        let released_mb = (task.disk_usage_bytes / (1024 * 1024)).max(0);
         let mut emitted = Vec::new();
         emitted.push(self.append_event(NewEvent {
             task_id: Some(task.id.clone()),
@@ -1047,7 +1120,7 @@ impl EventStore {
             kind: EventKind::Message,
             payload: json!({
                 "role": "bot",
-                "text": format!("已归档任务「{}」，事件流已保留供回溯（释放 {} MB）。", task.title, released_mb)
+                "text": format!("已归档任务「{}」，事件流已保留供回溯。", task.title)
             }),
         })?);
         Ok(emitted)
@@ -1058,6 +1131,9 @@ impl EventStore {
         kind: &str,
         task_id: Option<&str>,
     ) -> Result<(HarnessEvent, Option<Task>), StoreError> {
+        if !self.is_demo() {
+            return Err(StoreError::Mode("Live 模式禁止模拟事件"));
+        }
         let boot = self.get_bootstrap_state()?;
         let target_task = if let Some(tid) = task_id {
             boot.tasks.into_iter().find(|t| t.id == tid)
@@ -1175,14 +1251,12 @@ fn apply_projection(
     kind: EventKind,
     payload: &Value,
     ts: &str,
+    is_demo: bool,
 ) -> Result<(), StoreError> {
     match kind {
         EventKind::StateChanged => {
             if let Some(to) = payload.get("to").and_then(|v| v.as_str()) {
-                let stage = payload
-                    .get("stage")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(to);
+                let stage = payload.get("stage").and_then(|v| v.as_str()).unwrap_or(to);
                 let disk = payload.get("disk_usage_bytes").and_then(|v| v.as_i64());
                 let clear_blocked = to != "blocked" && to != "failed";
                 if let Some(disk_bytes) = disk {
@@ -1281,7 +1355,7 @@ fn apply_projection(
             let new_disk: Option<i64> = payload
                 .get("disk_usage_bytes")
                 .and_then(|v| v.as_i64())
-                .or(if action_id == "clean" {
+                .or(if is_demo && action_id == "clean" {
                     Some(240 * 1024 * 1024)
                 } else {
                     None
@@ -1513,8 +1587,17 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
-        for expected in ["projects", "tasks", "events", "checkpoints", "review_comments"] {
-            assert!(tables.contains(&expected.to_string()), "missing table {expected}");
+        for expected in [
+            "projects",
+            "tasks",
+            "events",
+            "checkpoints",
+            "review_comments",
+        ] {
+            assert!(
+                tables.contains(&expected.to_string()),
+                "missing table {expected}"
+            );
         }
 
         drop(store);
@@ -1558,7 +1641,12 @@ mod tests {
                 })
                 .unwrap();
             first_event_id = ev1.event_id.clone();
-            assert_eq!(uuid::Uuid::parse_str(&first_event_id).unwrap().get_version_num(), 7);
+            assert_eq!(
+                uuid::Uuid::parse_str(&first_event_id)
+                    .unwrap()
+                    .get_version_num(),
+                7
+            );
 
             let (ev2, _) = store
                 .append_event(NewEvent {
@@ -1645,7 +1733,10 @@ mod tests {
         let reopened = EventStore::open(&path).expect("reopen db after restart");
         let detail = reopened.get_task_detail(&task_id).unwrap();
         assert_eq!(detail.task.state, TaskState::Reviewing);
-        assert_eq!(detail.task.quota_disk_limit_bytes, DEFAULT_DISK_LIMIT_BYTES * 2);
+        assert_eq!(
+            detail.task.quota_disk_limit_bytes,
+            DEFAULT_DISK_LIMIT_BYTES * 2
+        );
         assert_eq!(detail.events.len(), 6);
         assert_eq!(detail.events[0].event_id, first_event_id);
         for w in detail.events.windows(2) {
@@ -1665,17 +1756,28 @@ mod tests {
 
     #[test]
     fn seed_demo_runs_once_only() {
-        let path = temp_db_path("seed");
-        let store = EventStore::open(&path).unwrap();
-        assert!(store.seed_demo_if_first_run().unwrap());
+        let store = EventStore::demo().unwrap();
         assert!(!store.seed_demo_if_first_run().unwrap());
         let boot = store.get_bootstrap_state().unwrap();
         assert_eq!(boot.tasks.len(), 4);
 
-        drop(store);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        assert_eq!(store.reconcile_interrupted_tasks().unwrap(), 0);
+        assert_eq!(store.journal_mode().unwrap(), "memory");
+    }
+
+    #[test]
+    fn live_does_not_seed_or_open_legacy_mixed_data() {
+        let path = temp_db_path("legacy");
+        let live = EventStore::open(&path).unwrap();
+        assert!(live.get_bootstrap_state().unwrap().projects.is_empty());
+        assert!(live.seed_demo_if_first_run().is_err());
+        assert!(live.simulate_event("done", None).is_err());
+        live.conn()
+            .execute("INSERT INTO meta(key,value) VALUES('seeded_v1','old')", [])
+            .unwrap();
+        drop(live);
+        assert!(matches!(EventStore::open(&path), Err(StoreError::Mode(_))));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1694,7 +1796,10 @@ mod tests {
             let updated_proj = store
                 .update_coordinator_instructions(&project_id, "先拆分再并行，汇报限 3 句")
                 .unwrap();
-            assert_eq!(updated_proj.coordinator_instructions, "先拆分再并行，汇报限 3 句");
+            assert_eq!(
+                updated_proj.coordinator_instructions,
+                "先拆分再并行，汇报限 3 句"
+            );
 
             let custom = GlobalSettings {
                 model_label: "claude-sonnet-4".to_string(),
@@ -1710,12 +1815,18 @@ mod tests {
                 macos_sandbox_enabled: true,
                 custom_vault_patterns: vec!["kubectl delete".to_string()],
                 default_workspace_mode: "direct".to_string(),
-                worktree_setup_command: "cp \"$KERB_ROOT_PATH/.env\" . 2>/dev/null || true".to_string(),
+                worktree_setup_command: "cp \"$KERB_ROOT_PATH/.env\" . 2>/dev/null || true"
+                    .to_string(),
             };
             store.save_global_settings(&custom).unwrap();
 
             let (task, _) = store
-                .create_task_with_dispatch(&project_id, "Archive Me", "do something", None, false)
+                .create_task_with_dispatch(
+                    &project_id,
+                    "Archive Me",
+                    "do something",
+                    Some(("/tmp/test", "main")),
+                )
                 .unwrap();
             task_id = task.id.clone();
             assert_eq!(task.quota_disk_limit_bytes, 2048 * 1024 * 1024);
@@ -1727,7 +1838,10 @@ mod tests {
 
         let reopened = EventStore::open(&path).unwrap();
         let boot = reopened.get_bootstrap_state().unwrap();
-        assert_eq!(boot.projects[0].coordinator_instructions, "先拆分再并行，汇报限 3 句");
+        assert_eq!(
+            boot.projects[0].coordinator_instructions,
+            "先拆分再并行，汇报限 3 句"
+        );
         assert_eq!(boot.global_settings.model_label, "claude-sonnet-4");
         assert_eq!(boot.global_settings.default_disk_limit_mb, 2048);
         assert_eq!(boot.global_settings.default_timeout_secs, 300);
@@ -1749,7 +1863,11 @@ mod tests {
         for _ in 0..64 {
             let slug = slugify_short("修复登录态刷新竞态");
             assert!(slug.starts_with("task-"), "unexpected slug: {slug}");
-            assert_eq!(slug.len(), "task-".len() + 8, "expected 8-char random hex suffix: {slug}");
+            assert_eq!(
+                slug.len(),
+                "task-".len() + 8,
+                "expected 8-char random hex suffix: {slug}"
+            );
             assert!(seen.insert(slug), "collision detected in slugify_short");
         }
     }
@@ -1758,11 +1876,19 @@ mod tests {
     fn multi_project_bootstrap_and_delete() {
         let path = temp_db_path("multiproj");
         let store = EventStore::open(&path).unwrap();
-        let p1 = store.create_project("kerb", "/tmp/kerb", "main", "stay silent").unwrap();
-        let p2 = store.create_project("api-server", "/tmp/api", "main", "check tests").unwrap();
+        let p1 = store
+            .create_project("kerb", "/tmp/kerb", "main", "stay silent")
+            .unwrap();
+        let p2 = store
+            .create_project("api-server", "/tmp/api", "main", "check tests")
+            .unwrap();
 
-        store.create_task_with_dispatch(&p1.id, "Task A", "do A", None, false).unwrap();
-        store.create_task_with_dispatch(&p2.id, "Task B", "do B", None, false).unwrap();
+        store
+            .create_task_with_dispatch(&p1.id, "Task A", "do A", Some(("/tmp/test", "main")))
+            .unwrap();
+        store
+            .create_task_with_dispatch(&p2.id, "Task B", "do B", Some(("/tmp/test", "main")))
+            .unwrap();
 
         let boot = store.get_bootstrap_state().unwrap();
         assert_eq!(boot.projects.len(), 2);
@@ -1775,7 +1901,10 @@ mod tests {
         assert_eq!(after.projects[0].id, p1.id);
         assert_eq!(after.tasks.len(), 1);
 
-        assert!(store.delete_project(&p1.id).is_err(), "cannot delete last project");
+        assert!(
+            store.delete_project(&p1.id).is_err(),
+            "cannot delete last project"
+        );
 
         drop(store);
         let _ = std::fs::remove_file(&path);
@@ -1798,12 +1927,18 @@ mod tests {
                 .unwrap();
         }
         let upgraded = EventStore::open(&path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), migrations::LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            upgraded.schema_version().unwrap(),
+            migrations::LATEST_SCHEMA_VERSION
+        );
         let backup_path = path.parent().unwrap().join(format!(
             "{}.bak-v0",
             path.file_name().unwrap().to_string_lossy()
         ));
-        assert!(backup_path.is_file(), "migration must create .bak-v0 backup before upgrading");
+        assert!(
+            backup_path.is_file(),
+            "migration must create .bak-v0 backup before upgrading"
+        );
         let proj = upgraded.get_project("p-old").unwrap();
         assert_eq!(proj.name, "legacy-repo");
         assert!(proj.adapter_override.is_none());
@@ -1831,11 +1966,25 @@ mod tests {
                 payload: json!({ "role": "bot", "context_preview": big }),
             })
             .unwrap();
-        assert_eq!(ev.payload.get("spilled_to_blob").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            ev.payload.get("spilled_to_blob").and_then(Value::as_bool),
+            Some(true)
+        );
         let raw_ref = ev.payload.get("raw_ref").and_then(Value::as_str).unwrap();
         let full = blobs::read_blob_confined(raw_ref, &blobs_dir).unwrap();
         assert!(full.len() > 80 * 1024);
         assert!(blobs::read_blob_confined("../escape.txt", &blobs_dir).is_err());
+        assert!(blobs::read_blob_confined("not-a-log.txt", &blobs_dir).is_err());
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("kerb-secret-{}.log", new_id()));
+            std::fs::write(&outside, "secret").unwrap();
+            let link = blobs_dir.join("evil.log");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(blobs::read_blob_confined("evil.log", &blobs_dir).is_err());
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_file(&outside);
+        }
 
         // Companion blob_offloaded event must be persisted
         let offloaded_count: i64 = {
@@ -1862,10 +2011,28 @@ mod tests {
         let store = EventStore::open(&path).unwrap();
         let proj = store.create_project("c", "/tmp/c", "main", "").unwrap();
         let old_task = store
-            .insert_task_row(&proj.id, "Old Archived", TaskState::Archived, "archived", "/tmp/o", "kerb/o", DEFAULT_DISK_LIMIT_BYTES, 0)
+            .insert_task_row(
+                &proj.id,
+                "Old Archived",
+                TaskState::Archived,
+                "archived",
+                "/tmp/o",
+                "kerb/o",
+                DEFAULT_DISK_LIMIT_BYTES,
+                0,
+            )
             .unwrap();
         let active_task = store
-            .insert_task_row(&proj.id, "Active", TaskState::Running, "run", "/tmp/a", "kerb/a", DEFAULT_DISK_LIMIT_BYTES, 0)
+            .insert_task_row(
+                &proj.id,
+                "Active",
+                TaskState::Running,
+                "run",
+                "/tmp/a",
+                "kerb/a",
+                DEFAULT_DISK_LIMIT_BYTES,
+                0,
+            )
             .unwrap();
 
         let items = json!([
@@ -1903,7 +2070,13 @@ mod tests {
         assert!(report.saved_bytes > 0);
 
         let old_detail = store.get_task_detail(&old_task.id).unwrap();
-        assert_eq!(old_detail.events[0].payload.get("compacted").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            old_detail.events[0]
+                .payload
+                .get("compacted")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
         let active_detail = store.get_task_detail(&active_task.id).unwrap();
         assert!(active_detail.events[0].payload.get("compacted").is_none());
 
@@ -1919,10 +2092,28 @@ mod tests {
         let store = EventStore::open(&path).unwrap();
         let proj = store.create_project("r", "/tmp/r", "main", "").unwrap();
         let t_run = store
-            .insert_task_row(&proj.id, "Running Task", TaskState::Running, "run", "/tmp/r1", "kerb/r1", DEFAULT_DISK_LIMIT_BYTES, 0)
+            .insert_task_row(
+                &proj.id,
+                "Running Task",
+                TaskState::Running,
+                "run",
+                "/tmp/r1",
+                "kerb/r1",
+                DEFAULT_DISK_LIMIT_BYTES,
+                0,
+            )
             .unwrap();
         let t_done = store
-            .insert_task_row(&proj.id, "Done Task", TaskState::Done, "done", "/tmp/r2", "kerb/r2", DEFAULT_DISK_LIMIT_BYTES, 0)
+            .insert_task_row(
+                &proj.id,
+                "Done Task",
+                TaskState::Done,
+                "done",
+                "/tmp/r2",
+                "kerb/r2",
+                DEFAULT_DISK_LIMIT_BYTES,
+                0,
+            )
             .unwrap();
 
         let count = store.reconcile_interrupted_tasks().unwrap();
@@ -1930,9 +2121,15 @@ mod tests {
         let after_run = store.get_task(&t_run.id).unwrap();
         assert_eq!(after_run.state, TaskState::Failed);
         assert!(after_run.stage.contains("重启中断"));
-        assert_eq!(after_run.last_error_summary.as_deref(), Some("应用重启中断 · 待恢复"));
+        assert_eq!(
+            after_run.last_error_summary.as_deref(),
+            Some("应用重启中断 · 待恢复")
+        );
         let detail = store.get_task_detail(&t_run.id).unwrap();
-        assert!(detail.events.iter().any(|e| e.kind == EventKind::CrashRecovered));
+        assert!(detail
+            .events
+            .iter()
+            .any(|e| e.kind == EventKind::CrashRecovered));
         assert_eq!(store.get_task(&t_done.id).unwrap().state, TaskState::Done);
 
         drop(store);
@@ -1946,11 +2143,13 @@ mod tests {
         let path = temp_db_path("once-grant");
         let store = EventStore::open(&path).unwrap();
         let proj = store.create_project("g", "/tmp/g", "main", "").unwrap();
-        store.update_project_adapter(&proj.id, Some("codex")).unwrap();
+        store
+            .update_project_adapter(&proj.id, Some("codex"))
+            .unwrap();
 
         // create_task_with_dispatch must inherit project effective adapter (`codex`), not hardcode `opencode`
         let (task, _) = store
-            .create_task_with_dispatch(&proj.id, "Codex Task", "run", None, false)
+            .create_task_with_dispatch(&proj.id, "Codex Task", "run", Some(("/tmp/test", "main")))
             .unwrap();
         assert_eq!(task.adapter_kind, "codex");
 

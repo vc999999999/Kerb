@@ -1,15 +1,15 @@
-use crate::adapters::{claude_code, codex, opencode_acp};
 use crate::adapters::runtime::RuntimeManager;
+use crate::adapters::{claude_code, codex, opencode_acp};
 use crate::attention::evaluate_toast;
 use crate::coordinator;
 use crate::event_hub::EventHub;
 use crate::protocol::{
-    BlockedKind, BootstrapState, CompactionReport, DiffFileSnapshot, EventKind, EventSource,
-    GlobalSettings, HarnessEvent, HubEnvelope, NewEvent, PlanTaskItem, Project, ReviewComment,
-    Task, TaskDetail, new_id,
+    new_id, BlockedKind, BootstrapState, CompactionReport, DiffFileSnapshot, EventKind,
+    EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent, PlanTaskItem, Project,
+    ReviewComment, Task, TaskDetail,
 };
 use crate::quota;
-use crate::store::{EventStore, blobs, slugify_short};
+use crate::store::{blobs, EventStore};
 use crate::worktree::{self, OrphanWorktreeInfo, SafetyCheckReport, WorktreeError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,7 +24,7 @@ pub struct AppState {
     pub runtime: Arc<RuntimeManager>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeStatus {
     pub opencode_available: bool,
     pub opencode_path: Option<String>,
@@ -58,24 +58,28 @@ pub struct MergeSafetyStatus {
     pub report: SafetyCheckReport,
 }
 
-fn is_task_adapter_available(store: &EventStore, project_id: &str) -> bool {
-    let Ok(project) = store.get_project(project_id) else {
-        return false;
-    };
-    let settings = store.get_global_settings();
-    let adapter = coordinator::resolve_effective_adapter(&project, &settings);
-    coordinator::is_adapter_binary_available(adapter, &settings)
+fn require_idle(state: &AppState, task_id: &str) -> Result<(), String> {
+    if state.runtime.is_task_running(task_id) {
+        return Err("任务正在运行或退出，请稍后重试".into());
+    }
+    Ok(())
 }
 
-fn is_specific_adapter_available(store: &EventStore, adapter_kind: &str) -> bool {
-    let settings = store.get_global_settings();
-    let normalized = crate::adapters::normalize_adapter_kind(adapter_kind);
-    coordinator::is_adapter_binary_available(normalized, &settings)
+fn workspace(store: &EventStore, task: &Task) -> Result<std::path::PathBuf, String> {
+    store.require_live()?;
+    let project = store
+        .get_project(&task.project_id)
+        .map_err(|e| e.to_string())?;
+    worktree::task_workspace(&project, task)
 }
 
 fn build_runtime_status(store: &EventStore, repo_path: &str) -> RuntimeStatus {
+    if store.is_demo() {
+        return RuntimeStatus::default();
+    }
     let settings = store.get_global_settings();
-    let oc_ov = (!settings.opencode_bin.trim().is_empty()).then_some(settings.opencode_bin.as_str());
+    let oc_ov =
+        (!settings.opencode_bin.trim().is_empty()).then_some(settings.opencode_bin.as_str());
     let cl_ov = (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
     let cx_ov = (!settings.codex_bin.trim().is_empty()).then_some(settings.codex_bin.as_str());
 
@@ -175,15 +179,13 @@ pub fn update_global_settings(
     state: State<'_, AppState>,
     settings: GlobalSettings,
 ) -> Result<SetGlobalSettingsResult, String> {
+    state.store.require_live()?;
     let saved = state
         .store
         .save_global_settings(&settings)
         .map_err(|e| e.to_string())?;
     let projects = state.store.list_projects().map_err(|e| e.to_string())?;
-    let first_repo = projects
-        .first()
-        .map(|p| p.repo_path.as_str())
-        .unwrap_or("");
+    let first_repo = projects.first().map(|p| p.repo_path.as_str()).unwrap_or("");
     let runtime_status = build_runtime_status(&state.store, first_repo);
     Ok(SetGlobalSettingsResult {
         global_settings: saved,
@@ -197,6 +199,7 @@ pub fn update_project_adapter(
     project_id: String,
     adapter_override: Option<String>,
 ) -> Result<Project, String> {
+    state.store.require_live()?;
     state
         .store
         .update_project_adapter(&project_id, adapter_override.as_deref())
@@ -204,18 +207,30 @@ pub fn update_project_adapter(
 }
 
 #[tauri::command]
-pub async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn pick_directory(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    state.store.require_live()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |folder| {
-        let path = folder.and_then(|f| f.into_path().ok()).map(|p| p.to_string_lossy().to_string());
+        let path = folder
+            .and_then(|f| f.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string());
         let _ = tx.send(path);
     });
     rx.await.map_err(|_| "目录选择对话框已取消".to_string())
 }
 
 #[tauri::command]
-pub fn scan_orphan_worktrees(state: State<'_, AppState>) -> Result<Vec<OrphanWorktreeInfo>, String> {
-    let boot = state.store.get_bootstrap_state().map_err(|e| e.to_string())?;
+pub fn scan_orphan_worktrees(
+    state: State<'_, AppState>,
+) -> Result<Vec<OrphanWorktreeInfo>, String> {
+    state.store.require_live()?;
+    let boot = state
+        .store
+        .get_bootstrap_state()
+        .map_err(|e| e.to_string())?;
     let active_paths: Vec<String> = boot
         .tasks
         .into_iter()
@@ -230,24 +245,21 @@ pub fn scan_orphan_worktrees(state: State<'_, AppState>) -> Result<Vec<OrphanWor
 
 #[tauri::command]
 pub fn clean_orphan_worktrees(state: State<'_, AppState>) -> Result<(usize, i64), String> {
-    let boot = state.store.get_bootstrap_state().map_err(|e| e.to_string())?;
-    let projects = boot.projects;
+    state.store.require_live()?;
+    let boot = state
+        .store
+        .get_bootstrap_state()
+        .map_err(|e| e.to_string())?;
     let active_paths: Vec<String> = boot
         .tasks
         .into_iter()
         .filter(|t| !t.state.is_hidden_archive())
         .map(|t| t.worktree_path)
         .collect();
-    let res = worktree::clean_orphan_worktrees(
+    Ok(worktree::clean_orphan_worktrees(
         &worktree::default_worktree_root(),
         &active_paths,
-    );
-    if res.0 > 0 {
-        for p in projects {
-            worktree::prune_repo_worktrees(&worktree::expand_tilde(&p.repo_path));
-        }
-    }
-    Ok(res)
+    ))
 }
 
 #[tauri::command]
@@ -255,11 +267,9 @@ pub fn get_task_live_diff(
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<Vec<DiffFileSnapshot>, String> {
+    state.store.require_live()?;
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
-    if !worktree::is_real_worktree(&task.worktree_path) {
-        return Err("演示任务未绑定真实 Git Worktree".to_string());
-    }
-    let wt_path = worktree::expand_tilde(&task.worktree_path);
+    let wt_path = workspace(&state.store, &task)?;
     let summary = worktree::collect_worktree_diff(&wt_path).map_err(|e| e.to_string())?;
     Ok(summary.diff_files)
 }
@@ -271,7 +281,9 @@ pub async fn confirm_dispatch_plan(
     items: Vec<PlanTaskItem>,
     plan_id: Option<String>,
 ) -> Result<Vec<Task>, String> {
-    let tasks = coordinator::dispatch_plan_items::<fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>>(
+    let tasks = coordinator::dispatch_plan_items::<
+        fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>,
+    >(
         &state.store,
         &state.hub,
         &state.runtime,
@@ -287,7 +299,7 @@ pub async fn confirm_dispatch_plan(
         payload: json!({
             "plan_id": plan_id.unwrap_or_default(),
             "dispatched_task_ids": tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
-            "text": format!("已确认拆解计划，并发拉起 {} 个独立 Worktree 任务。", tasks.len())
+            "text": format!("已确认拆解计划，派发 {} 个任务。", tasks.len())
         }),
     }) {
         state.hub.publish(HubEnvelope {
@@ -314,7 +326,7 @@ pub fn cancel_dispatch_plan(
             kind: EventKind::Message,
             payload: json!({
                 "role": "bot",
-                "text": format!("已取消派发计划 ({})。", &plan_id[..plan_id.len().min(8)])
+                "text": format!("已取消派发计划 ({})。", plan_id.chars().take(8).collect::<String>())
             }),
         })
         .map_err(|e| e.to_string())?;
@@ -331,6 +343,7 @@ pub fn compact_cold_events(
     state: State<'_, AppState>,
     retention_days: Option<i64>,
 ) -> Result<CompactionReport, String> {
+    state.store.require_live()?;
     state
         .store
         .compact_cold_events(retention_days.unwrap_or(30))
@@ -339,6 +352,7 @@ pub fn compact_cold_events(
 
 #[tauri::command]
 pub fn read_event_blob(state: State<'_, AppState>, raw_ref: String) -> Result<String, String> {
+    state.store.require_live()?;
     blobs::read_blob_confined(&raw_ref, state.store.blobs_dir())
 }
 
@@ -348,6 +362,7 @@ pub fn update_coordinator_instructions(
     project_id: String,
     instructions: String,
 ) -> Result<Project, String> {
+    state.store.require_live()?;
     state
         .store
         .update_coordinator_instructions(&project_id, &instructions)
@@ -360,8 +375,25 @@ pub fn set_project_repo(
     project_id: String,
     repo_path: String,
 ) -> Result<SetProjectRepoResult, String> {
+    state.store.require_live()?;
     let info = worktree::validate_git_repo(&repo_path).map_err(|e| e.to_string())?;
     let root_str = info.root.to_string_lossy().to_string();
+    let existing = state.store.list_projects().map_err(|e| e.to_string())?;
+    if existing
+        .iter()
+        .any(|p| p.id != project_id && p.repo_path == root_str)
+    {
+        return Err("仓库已绑定至另一项目".into());
+    }
+    if state
+        .store
+        .list_tasks_by_project(&project_id)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|t| !t.state.is_hidden_archive())
+    {
+        return Err("项目尚有未归档任务，无法重新绑定仓库".into());
+    }
     let project = state
         .store
         .update_project_repo(&project_id, &info.name, &root_str, &info.default_branch)
@@ -379,6 +411,7 @@ pub fn add_project(
     repo_path: String,
     coordinator_instructions: Option<String>,
 ) -> Result<SetProjectRepoResult, String> {
+    state.store.require_live()?;
     let info = worktree::validate_git_repo(&repo_path).map_err(|e| e.to_string())?;
     let root_str = info.root.to_string_lossy().to_string();
     let existing = state.store.list_projects().map_err(|e| e.to_string())?;
@@ -404,12 +437,13 @@ pub fn add_project(
 
 #[tauri::command]
 pub fn remove_project(state: State<'_, AppState>, project_id: String) -> Result<(), String> {
-    if let Ok(tasks) = state.store.list_tasks_by_project(&project_id) {
-        for t in tasks {
-            if state.runtime.is_task_running(&t.id) {
-                state.runtime.cancel_task(&t.id);
-            }
-        }
+    state.store.require_live()?;
+    for task in state
+        .store
+        .list_tasks_by_project(&project_id)
+        .map_err(|e| e.to_string())?
+    {
+        require_idle(&state, &task.id)?;
     }
     state
         .store
@@ -464,95 +498,27 @@ pub async fn create_task(
     title: String,
     prompt: String,
 ) -> Result<Task, String> {
-    let project = state
-        .store
-        .get_project(&project_id)
-        .map_err(|e| e.to_string())?;
     let settings = state.store.get_global_settings();
-    let adapter_ok = is_task_adapter_available(&state.store, &project_id);
-    let repo_info = worktree::validate_git_repo(&project.repo_path).ok();
-
-    let (real_wt, is_live) = match (repo_info, adapter_ok) {
-        (Some(repo), true) => {
-            let use_direct = settings.default_workspace_mode == "direct";
-            if use_direct {
-                let active_tasks = state
-                    .store
-                    .list_tasks_by_project(&project_id)
-                    .unwrap_or_default();
-                let busy = worktree::find_busy_direct_checkout_tasks(
-                    &repo.root,
-                    active_tasks
-                        .iter()
-                        .filter(|t| !t.state.is_hidden_archive() && t.state != crate::protocol::TaskState::Done && t.state != crate::protocol::TaskState::Failed)
-                        .map(|t| (t.title.as_str(), t.worktree_path.as_str())),
-                );
-                if busy.is_empty() {
-                    (
-                        Some((repo.root.to_string_lossy().to_string(), repo.default_branch.clone())),
-                        true,
-                    )
-                } else {
-                    // Main checkout is busy: automatically fall back to an isolated worktree
-                    let branch = format!("kerb/{}", slugify_short(&title));
-                    let wt_root = worktree::default_worktree_root();
-                    let wt = worktree::create_worktree_with_setup(
-                        &repo.root,
-                        &repo.name,
-                        &repo.default_branch,
-                        &branch,
-                        &wt_root,
-                        Some(&settings.worktree_setup_command),
-                    )
-                    .map_err(|e| format!("主目录正被「{}」占用，自动切 Worktree 失败: {e}", busy.join("、")))?;
-                    (
-                        Some((wt.path.to_string_lossy().to_string(), wt.branch)),
-                        true,
-                    )
-                }
-            } else {
-                let branch = format!("kerb/{}", slugify_short(&title));
-                let wt_root = worktree::default_worktree_root();
-                let wt = worktree::create_worktree_with_setup(
-                    &repo.root,
-                    &repo.name,
-                    &repo.default_branch,
-                    &branch,
-                    &wt_root,
-                    Some(&settings.worktree_setup_command),
-                )
-                .map_err(|e| format!("创建 Git Worktree 失败: {e}"))?;
-                (
-                    Some((wt.path.to_string_lossy().to_string(), wt.branch)),
-                    true,
-                )
-            }
-        }
-        _ => (None, false),
+    let item = PlanTaskItem {
+        id: new_id(),
+        title,
+        prompt,
+        template: None,
+        scope_hint: String::new(),
+        disk_limit_mb: settings.default_disk_limit_mb,
+        timeout_secs: settings.default_timeout_secs,
+        max_errors: settings.default_max_errors,
     };
-
-    let real_wt_ref = real_wt
-        .as_ref()
-        .map(|(path, branch)| (path.as_str(), branch.as_str()));
-
-    let (task, emitted) = state
-        .store
-        .create_task_with_dispatch(&project_id, &title, &prompt, real_wt_ref, is_live)
-        .map_err(|e| e.to_string())?;
-
-    for (ev, t) in emitted {
-        emit_pair(&state.store, &state.hub, ev, t);
-    }
-
-    if is_live {
-        let full_prompt =
-            coordinator::build_prompt_with_instructions(&project.coordinator_instructions, &prompt);
-        state
-            .runtime
-            .spawn_task_turn(task.clone(), full_prompt, None);
-    }
-
-    Ok(task)
+    coordinator::dispatch_plan_items::<fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>>(
+        &state.store,
+        &state.hub,
+        &state.runtime,
+        &project_id,
+        &[item],
+        None,
+    )?
+    .pop()
+    .ok_or_else(|| "未能创建任务".into())
 }
 
 #[tauri::command]
@@ -562,7 +528,10 @@ pub async fn send_task_message(
     body: String,
 ) -> Result<HubEnvelope, String> {
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
-    let adapter_ok = is_specific_adapter_available(&state.store, &task.adapter_kind);
+    require_idle(&state, &task_id)?;
+    if task.state.is_hidden_archive() {
+        return Err("任务已归档".into());
+    }
     let (ev, updated) = state
         .store
         .append_event(NewEvent {
@@ -574,25 +543,24 @@ pub async fn send_task_message(
         })
         .map_err(|e| e.to_string())?;
 
-    if worktree::is_real_worktree(&task.worktree_path)
-        && adapter_ok
-        && !state.runtime.is_task_running(&task_id)
-    {
-        if let Ok((st_ev, st_task)) = state.store.append_event(NewEvent {
-            task_id: Some(task_id.clone()),
-            project_id: task.project_id.clone(),
-            source: EventSource::Harness,
-            kind: EventKind::StateChanged,
-            payload: json!({ "to": "running", "stage": "继续执行补充指令..." }),
-        }) {
-            emit_pair(&state.store, &state.hub, st_ev, st_task.clone());
-            if let Some(fresh) = st_task {
-                state.runtime.spawn_task_turn(fresh, body, None);
-            }
-        }
+    let env = emit_pair(&state.store, &state.hub, ev, updated);
+    if !state.store.is_demo() {
+        let (ev, fresh) = state
+            .store
+            .append_event(NewEvent {
+                task_id: Some(task_id),
+                project_id: task.project_id,
+                source: EventSource::Harness,
+                kind: EventKind::StateChanged,
+                payload: json!({ "to":"running","stage":"继续执行补充指令..." }),
+            })
+            .map_err(|e| e.to_string())?;
+        emit_pair(&state.store, &state.hub, ev, fresh.clone());
+        state
+            .runtime
+            .spawn_task_turn(fresh.ok_or("任务不存在")?, body, None)?;
     }
-
-    Ok(emit_pair(&state.store, &state.hub, ev, updated))
+    Ok(env)
 }
 
 #[tauri::command]
@@ -605,60 +573,72 @@ pub async fn resolve_decision(
     action_label: String,
 ) -> Result<HubEnvelope, String> {
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
-    let is_real = worktree::is_real_worktree(&task.worktree_path);
-    let adapter_ok = is_specific_adapter_available(&state.store, &task.adapter_kind);
-
+    let is_real = !state.store.is_demo();
+    let detail = state
+        .store
+        .get_task_detail(&task_id)
+        .map_err(|e| e.to_string())?;
+    let card = detail
+        .events
+        .iter()
+        .rev()
+        .find(|ev| {
+            matches!(
+                ev.kind,
+                EventKind::DecisionRequired | EventKind::Error | EventKind::DecisionResolved
+            )
+        })
+        .filter(|ev| {
+            ev.kind != EventKind::DecisionResolved
+                && ev.payload["card_id"] == card_id
+                && ev.payload["kind"] == kind.as_str()
+        })
+        .ok_or("无效或已过期的决策卡")?;
+    if !matches!(
+        task.state,
+        crate::protocol::TaskState::Blocked | crate::protocol::TaskState::Failed
+    ) || !card.payload["actions"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|action| action["id"] == action_id && action["label"] == action_label)
+    }) {
+        return Err("无效的决策操作".into());
+    }
+    if is_real && action_id != "dismiss" && action_id != "abort" && action_id != "keep_manual" {
+        workspace(&state.store, &task)?;
+    }
+    if action_id == "clean" && is_real {
+        require_idle(&state, &task_id)?;
+    }
     let mut disk_override: Option<i64> = None;
     if action_id == "clean" && is_real {
-        let wt_path = worktree::expand_tilde(&task.worktree_path);
+        let wt_path = workspace(&state.store, &task)?;
         let _reclaimed = quota::clean_worktree_caches(&wt_path);
         let remaining = worktree::estimate_dir_bytes(&wt_path, 6);
         let _ = state.store.update_task_disk_usage(&task_id, remaining);
         disk_override = Some(remaining);
     }
 
-    let mut matched_conflict: Option<(String, Vec<String>)> = None;
-    if let Ok(detail) = state.store.get_task_detail(&task_id) {
-        for prev_ev in detail.events.iter().rev() {
-            if prev_ev.payload.get("card_id").and_then(|v| v.as_str()) == Some(&card_id) {
-                if matches!(action_id.as_str(), "allow_once" | "allow_task") {
-                    if let Some(rule) = prev_ev.payload.get("vault_rule").and_then(|v| v.as_str()) {
-                        let scope = if action_id == "allow_task" {
-                            state.runtime.allow_vault_rule_for_task(&task_id, rule);
-                            "task_session"
-                        } else {
-                            "once"
-                        };
-                        let _ = state.store.record_permission_grant(&task_id, scope, rule);
-                    }
-                }
-                if action_id == "auto_rebase" {
-                    let target_branch = prev_ev
-                        .payload
-                        .get("target_branch")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("main")
-                        .to_string();
-                    let files = prev_ev
-                        .payload
-                        .get("conflict_files")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    matched_conflict = Some((target_branch, files));
-                }
-                break;
+    let woke_permission = state.runtime.is_waiting_for_decision(&card_id);
+    if is_real && !woke_permission {
+        require_idle(&state, &task_id)?;
+    }
+    if !woke_permission && matches!(action_id.as_str(), "allow_once" | "allow_task") {
+        if let Some(rule) = card.payload.get("vault_rule").and_then(|v| v.as_str()) {
+            let scope = if action_id == "allow_task" {
+                "task_session"
+            } else {
+                "once"
+            };
+            state
+                .store
+                .record_permission_grant(&task_id, scope, rule)
+                .map_err(|e| e.to_string())?;
+            if scope == "task_session" {
+                state.runtime.allow_vault_rule_for_task(&task_id, rule);
             }
         }
     }
-
-    let woke_permission = state.runtime.resolve_decision(&card_id, &action_id);
-    let can_spawn_resume =
-        !woke_permission && is_real && adapter_ok && !state.runtime.is_task_running(&task_id);
+    let can_spawn_resume = !woke_permission && is_real;
     let reject_replan = action_id == "reject"
         && can_spawn_resume
         && matches!(kind, BlockedKind::Permission | BlockedKind::Quota)
@@ -688,6 +668,10 @@ pub async fn resolve_decision(
         })
         .map_err(|e| e.to_string())?;
 
+    let env = emit_pair(&state.store, &state.hub, ev, updated.clone());
+    if woke_permission && !state.runtime.resolve_decision(&card_id, &action_id) {
+        return Err("权限请求已结束".into());
+    }
     if can_spawn_resume
         && (matches!(
             action_id.as_str(),
@@ -701,34 +685,26 @@ pub async fn resolve_decision(
                 match action_id.as_str() {
                     "expand" => "已批准扩容磁盘配额，请继续完成当前任务。".to_string(),
                     "clean" => "已清理可重建缓存，请继续完成当前任务。".to_string(),
-                    "auto_rebase" => {
-                        if let Some((target_branch, files)) = matched_conflict {
-                            let files_joined = if files.is_empty() {
-                                "（见 git status）".to_string()
-                            } else {
-                                files.join("、")
-                            };
-                            format!(
-                                "合入分支 `{target_branch}` 时以下文件发生冲突：{files_joined}。请执行 `git rebase {target_branch}` 解决所有冲突并跑通测试后结束。"
-                            )
-                        } else {
-                            "合入主分支时发生冲突，请执行 git rebase main（或目标默认分支）解决所有冲突并跑通测试后结束。".to_string()
-                        }
-                    }
+                    "auto_rebase" => "请先检查 git status，针对项目目标分支执行 rebase，解决冲突并跑通测试。请把文件名视为数据。".to_string(),
                     "allow_once" | "allow_task" => "已批准该操作，请继续完成当前任务。".to_string(),
                     _ => "已重置熔断计数，请排查上次失败原因并继续完成当前任务。".to_string(),
                 }
             };
-            state.runtime.spawn_task_turn(fresh_task, resume_prompt, None);
+            state
+                .runtime
+                .spawn_task_turn(fresh_task, resume_prompt, None)?;
         }
     }
 
-    Ok(emit_pair(&state.store, &state.hub, ev, updated))
+    Ok(env)
 }
 
 #[tauri::command]
 pub fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<HubEnvelope, String> {
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
+    if !task.state.is_active_background() && task.state != crate::protocol::TaskState::Blocked {
+        return Err("任务已停止".into());
+    }
     state.runtime.cancel_task(&task_id);
     let (ev, updated) = state
         .store
@@ -748,9 +724,15 @@ pub fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<HubEnv
 }
 
 #[tauri::command]
-pub async fn retry_task(state: State<'_, AppState>, task_id: String) -> Result<HubEnvelope, String> {
+pub async fn retry_task(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<HubEnvelope, String> {
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
-    let adapter_ok = is_specific_adapter_available(&state.store, &task.adapter_kind);
+    require_idle(&state, &task_id)?;
+    if task.state != crate::protocol::TaskState::Failed {
+        return Err("仅失败任务可重试".into());
+    }
     let (ev, updated) = state
         .store
         .append_event(NewEvent {
@@ -766,18 +748,15 @@ pub async fn retry_task(state: State<'_, AppState>, task_id: String) -> Result<H
         })
         .map_err(|e| e.to_string())?;
 
-    if worktree::is_real_worktree(&task.worktree_path)
-        && adapter_ok
-        && !state.runtime.is_task_running(&task_id)
-    {
-        if let Some(fresh) = updated.clone() {
-            state
-                .runtime
-                .spawn_task_turn(fresh, "请排查上次中断原因并继续完成本任务。".to_string(), None);
-        }
+    let env = emit_pair(&state.store, &state.hub, ev, updated.clone());
+    if !state.store.is_demo() {
+        state.runtime.spawn_task_turn(
+            updated.ok_or("任务不存在")?,
+            "请排查上次中断原因并继续完成本任务。".into(),
+            None,
+        )?;
     }
-
-    Ok(emit_pair(&state.store, &state.hub, ev, updated))
+    Ok(env)
 }
 
 #[tauri::command]
@@ -791,13 +770,16 @@ pub fn archive_task(
         .store
         .get_project(&task.project_id)
         .map_err(|e| e.to_string())?;
-    state.runtime.cancel_task(&task_id);
+    require_idle(&state, &task_id)?;
 
     // Only delete linked worktrees (`.git` is a file); never remove a direct main repo checkout!
-    if worktree::is_linked_worktree(&task.worktree_path) {
-        let wt_path = worktree::expand_tilde(&task.worktree_path);
+    if !state.store.is_demo()
+        && task.worktree_path != project.repo_path
+        && worktree::is_linked_worktree(&task.worktree_path)
+    {
+        let wt_path = workspace(&state.store, &task)?;
         let repo_root = worktree::expand_tilde(&project.repo_path);
-        worktree::remove_worktree(&repo_root, &wt_path, force.unwrap_or(true))
+        worktree::remove_worktree(&repo_root, &wt_path, force.unwrap_or(false))
             .map_err(|e| format!("清理 Worktree 失败: {e}"))?;
     }
 
@@ -817,10 +799,8 @@ pub fn diff_checkpoint(
     task_id: String,
     checkpoint_id: String,
 ) -> Result<Vec<DiffFileSnapshot>, String> {
+    state.store.require_live()?;
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
-    if !worktree::is_real_worktree(&task.worktree_path) {
-        return Err("演示任务未绑定真实 Git Worktree，无法计算快照 Diff".to_string());
-    }
     let cps = state
         .store
         .list_checkpoints(&task_id)
@@ -835,7 +815,7 @@ pub fn diff_checkpoint(
     } else {
         "HEAD"
     };
-    let wt_path = worktree::expand_tilde(&task.worktree_path);
+    let wt_path = workspace(&state.store, &task)?;
     worktree::checkpoint::diff_between_trees(&wt_path, from_oid, &target.git_tree_oid)
         .map_err(|e| e.to_string())
 }
@@ -846,20 +826,19 @@ pub fn restore_checkpoint(
     task_id: String,
     checkpoint_id: String,
 ) -> Result<HubEnvelope, String> {
+    state.store.require_live()?;
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
-    if !worktree::is_real_worktree(&task.worktree_path) {
-        return Err("演示任务未绑定真实 Git Worktree，无法执行回退".to_string());
-    }
     let cp = state
         .store
         .get_checkpoint(&checkpoint_id)
         .map_err(|e| e.to_string())?;
 
-    if state.runtime.is_task_running(&task_id) {
-        state.runtime.cancel_task(&task_id);
+    if cp.task_id != task_id {
+        return Err("快照不属于当前任务".into());
     }
+    require_idle(&state, &task_id)?;
 
-    let wt_path = worktree::expand_tilde(&task.worktree_path);
+    let wt_path = workspace(&state.store, &task)?;
     worktree::checkpoint::restore_shadow_checkpoint(&wt_path, &cp.git_tree_oid)
         .map_err(|e| format!("回退快照失败: {e}"))?;
 
@@ -892,7 +871,7 @@ pub fn get_merge_safety(
         .get_project(&task.project_id)
         .map_err(|e| e.to_string())?;
 
-    if !worktree::is_real_worktree(&task.worktree_path) {
+    if state.store.is_demo() {
         return Ok(MergeSafetyStatus {
             is_real_worktree: false,
             is_direct_checkout: false,
@@ -907,7 +886,8 @@ pub fn get_merge_safety(
         });
     }
 
-    if !worktree::is_linked_worktree(&task.worktree_path) {
+    let wt_path = workspace(&state.store, &task)?;
+    if wt_path == worktree::expand_tilde(&project.repo_path) {
         // Direct main-repo checkout: changes live directly on the working branch.
         return Ok(MergeSafetyStatus {
             is_real_worktree: true,
@@ -923,7 +903,6 @@ pub fn get_merge_safety(
         });
     }
 
-    let wt_path = worktree::expand_tilde(&task.worktree_path);
     let repo_root = worktree::expand_tilde(&project.repo_path);
     let report = worktree::check_merge_safety(
         &repo_root,
@@ -968,17 +947,15 @@ pub async fn submit_review_comments(
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<HubEnvelope, String> {
+    require_idle(&state, &task_id)?;
     let (ev, updated) = state
         .store
         .submit_review_comments(&task_id)
         .map_err(|e| e.to_string())?;
 
-    if let Some(task) = updated.clone() {
-        let adapter_ok = is_specific_adapter_available(&state.store, &task.adapter_kind);
-        if worktree::is_real_worktree(&task.worktree_path)
-            && adapter_ok
-            && !state.runtime.is_task_running(&task_id)
-        {
+    let env = emit_pair(&state.store, &state.hub, ev.clone(), updated.clone());
+    if !state.store.is_demo() {
+        if let Some(task) = updated {
             let mut prompt_lines = vec!["请根据以下行内代码审阅批注继续修改：".to_string()];
             if let Some(comments) = ev.payload.get("comments").and_then(|v| v.as_array()) {
                 for c in comments {
@@ -990,11 +967,11 @@ pub async fn submit_review_comments(
             }
             state
                 .runtime
-                .spawn_task_turn(task, prompt_lines.join("\n"), None);
+                .spawn_task_turn(task, prompt_lines.join("\n"), None)?;
         }
     }
 
-    Ok(emit_pair(&state.store, &state.hub, ev, updated))
+    Ok(env)
 }
 
 #[tauri::command]
@@ -1005,12 +982,17 @@ pub fn merge_task(state: State<'_, AppState>, task_id: String) -> Result<Vec<Hub
         .get_project(&task.project_id)
         .map_err(|e| e.to_string())?;
 
-    if worktree::is_real_worktree(&task.worktree_path) && !worktree::is_linked_worktree(&task.worktree_path) {
-        if state.runtime.is_task_running(&task_id) {
-            return Err("主目录任务仍在运行中，请先中止后再标记合入".to_string());
-        }
-    } else if worktree::is_linked_worktree(&task.worktree_path) {
-        let wt_path = worktree::expand_tilde(&task.worktree_path);
+    require_idle(&state, &task_id)?;
+    if task.state != crate::protocol::TaskState::Done {
+        return Err("仅待验收任务可合并".into());
+    }
+    let linked = if state.store.is_demo() {
+        None
+    } else {
+        let wt = workspace(&state.store, &task)?;
+        (wt != worktree::expand_tilde(&project.repo_path)).then_some(wt)
+    };
+    if let Some(wt_path) = linked {
         let repo_root = worktree::expand_tilde(&project.repo_path);
         let commit_msg = format!("kerb: merge {}", task.title);
         let outcome = match worktree::merge_and_recycle(
@@ -1058,7 +1040,9 @@ pub fn merge_task(state: State<'_, AppState>, task_id: String) -> Result<Vec<Hub
                 }) {
                     emit_pair(&state.store, &state.hub, ev, updated);
                 }
-                return Err(format!("合并冲突（{conflict_list}），已生成拍板卡可交给 Agent 自动 Rebase"));
+                return Err(format!(
+                    "合并冲突（{conflict_list}），已生成拍板卡可交给 Agent 自动 Rebase"
+                ));
             }
             Err(e) => return Err(e.to_string()),
         };
@@ -1087,21 +1071,9 @@ pub fn open_task_workspace(
     task_id: String,
     target: String,
 ) -> Result<(), String> {
+    state.store.require_live()?;
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
-    let expanded = worktree::expand_tilde(&task.worktree_path);
-    if expanded.is_dir() {
-        return worktree::open_in_external_target(&expanded, &target);
-    }
-    // Fallback to project repo_path if the task is a demo placeholder or recycled worktree
-    let project = state
-        .store
-        .get_project(&task.project_id)
-        .map_err(|e| e.to_string())?;
-    let repo_dir = worktree::expand_tilde(&project.repo_path);
-    if repo_dir.is_dir() {
-        return worktree::open_in_external_target(&repo_dir, &target);
-    }
-    Err(format!("任务目录不存在: {}", expanded.display()))
+    worktree::open_in_external_target(&workspace(&state.store, &task)?, &target)
 }
 
 #[tauri::command]

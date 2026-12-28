@@ -7,15 +7,15 @@
 pub mod summarizer;
 pub mod templates;
 
-use crate::adapters::{claude_code, codex, normalize_adapter_kind};
 use crate::adapters::opencode_acp::{self, AcpSpawnConfig};
 use crate::adapters::runtime::RuntimeManager;
+use crate::adapters::{claude_code, codex, normalize_adapter_kind};
 use crate::event_hub::EventHub;
 use crate::protocol::{
-    EventKind, EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent, PlanPreviewPayload,
-    PlanTaskItem, Project, Task, TaskState, new_id,
+    new_id, EventKind, EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent,
+    PlanPreviewPayload, PlanTaskItem, Project, Task, TaskState,
 };
-use crate::store::{EventStore, slugify_short};
+use crate::store::{slugify_short, EventStore};
 use crate::worktree;
 use serde_json::json;
 use std::path::Path;
@@ -47,7 +47,7 @@ fn scan_repo_scopes(repo_root: &Path) -> Vec<String> {
                 continue;
             }
             let path = entry.path();
-            if path.is_dir() {
+            if path.is_dir() && !path.is_symlink() {
                 let rel = if prefix.is_empty() {
                     format!("{name}/")
                 } else {
@@ -64,9 +64,7 @@ fn scan_repo_scopes(repo_root: &Path) -> Vec<String> {
 }
 
 fn recent_commit_titles(repo_root: &Path, limit: usize) -> Vec<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let out = worktree::git_command(repo_root)
         .args(["log", "-n", &limit.to_string(), "--pretty=format:%s"])
         .output();
     match out {
@@ -80,7 +78,13 @@ fn recent_commit_titles(repo_root: &Path, limit: usize) -> Vec<String> {
     }
 }
 
-fn collect_active_modified_files(store: &EventStore, project_id: &str) -> Vec<(String, Vec<String>)> {
+fn collect_active_modified_files(
+    store: &EventStore,
+    project_id: &str,
+) -> Vec<(String, Vec<String>)> {
+    let Ok(project) = store.get_project(project_id) else {
+        return Vec::new();
+    };
     let Ok(tasks) = store.list_tasks_by_project(project_id) else {
         return Vec::new();
     };
@@ -92,10 +96,9 @@ fn collect_active_modified_files(store: &EventStore, project_id: &str) -> Vec<(S
         ) {
             continue;
         }
-        if !worktree::is_real_worktree(&t.worktree_path) {
+        let Ok(wt) = worktree::task_workspace(&project, &t) else {
             continue;
-        }
-        let wt = worktree::expand_tilde(&t.worktree_path);
+        };
         if let Ok(diff) = worktree::collect_worktree_diff(&wt) {
             let paths: Vec<String> = diff.changed_files.into_iter().map(|c| c.path).collect();
             if !paths.is_empty() {
@@ -120,9 +123,13 @@ fn build_plan_preview(
         .or_else(|| raw_prompt.trim().strip_prefix("/plan:"))
         .unwrap_or(raw_prompt.trim());
 
-    let scopes = scan_repo_scopes(repo_root);
+    let scopes = if store.is_some_and(EventStore::is_demo) {
+        Vec::new()
+    } else {
+        scan_repo_scopes(repo_root)
+    };
     let active_mods = match (store, project_id) {
-        (Some(st), Some(pid)) => collect_active_modified_files(st, pid),
+        (Some(st), Some(pid)) if !st.is_demo() => collect_active_modified_files(st, pid),
         _ => Vec::new(),
     };
     let mut raw_parts: Vec<String> = Vec::new();
@@ -156,7 +163,10 @@ fn build_plan_preview(
                 .iter()
                 .find(|s| {
                     let key = s.trim_end_matches('/').split('/').next_back().unwrap_or("");
-                    !key.is_empty() && body.to_ascii_lowercase().contains(&key.to_ascii_lowercase())
+                    !key.is_empty()
+                        && body
+                            .to_ascii_lowercase()
+                            .contains(&key.to_ascii_lowercase())
                 })
                 .cloned()
                 .or_else(|| scopes.get(idx).cloned())
@@ -191,7 +201,8 @@ fn build_plan_preview(
         }
     }
     if conflict_notes.is_empty() && !active_mods.is_empty() {
-        conflict_notes.push("已与当前活跃 Worktree 改动范围做交叉校验，无明显路径重叠。".to_string());
+        conflict_notes
+            .push("已与当前活跃 Worktree 改动范围做交叉校验，无明显路径重叠。".to_string());
     }
 
     PlanPreviewPayload {
@@ -210,11 +221,14 @@ pub async fn try_llm_plan_preview(
     raw_prompt: &str,
     settings: &GlobalSettings,
 ) -> Option<PlanPreviewPayload> {
-    if std::env::var("KERB_DISABLE_LLM_PLANNER").is_ok() {
+    if store.is_demo() || std::env::var("KERB_DISABLE_LLM_PLANNER").is_ok() {
         return None;
     }
     let repo_root = worktree::expand_tilde(&project.repo_path);
-    if !repo_root.join(".git").exists() {
+    if repo_root.canonicalize().ok().as_ref() != Some(&repo_root)
+        || !repo_root.join(".git").is_dir()
+        || repo_root.join(".git").is_symlink()
+    {
         return None;
     }
     let adapter_kind = resolve_effective_adapter(project, settings);
@@ -223,7 +237,8 @@ pub async fn try_llm_plan_preview(
     }
     let bin = match adapter_kind {
         "claude_code" => {
-            let ov = (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
+            let ov =
+                (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
             claude_code::resolve_claude_binary(ov)?
         }
         "codex" => {
@@ -250,28 +265,61 @@ pub async fn try_llm_plan_preview(
     );
 
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.current_dir(&repo_root).kill_on_drop(true);
+    cmd.current_dir(&repo_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env_remove("BASH_ENV")
+        .env_remove("ENV")
+        .env_remove("CDPATH")
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     match adapter_kind {
         "claude_code" => {
-            cmd.args(["-p", "--output-format", "json", &prompt]);
+            cmd.args([
+                "-p",
+                "--output-format",
+                "json",
+                "--tools",
+                "",
+                "--",
+                &prompt,
+            ]);
         }
         "codex" => {
-            cmd.args(["exec", "--sandbox", "read-only", &prompt]);
+            cmd.args(["exec", "--sandbox", "read-only", "--", &prompt]);
         }
         _ => return None,
     }
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let output =
+        match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+            .await
+        {
+            Ok(res) => res.ok()?,
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    if pid > 1 {
+                        unsafe {
+                            libc::kill(-(pid as i32), libc::SIGKILL);
+                        }
+                    }
+                }
+                let _ = pid;
+                return None;
+            }
+        };
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let start = text.find('{')?;
     let end = text.rfind('}')?;
-    let parsed: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(text.get(start..=end)?).ok()?;
     let arr = parsed
         .get("tasks")
         .or_else(|| parsed.get("result").and_then(|r| r.get("tasks")))
@@ -337,7 +385,8 @@ pub fn resolve_effective_adapter(project: &Project, settings: &GlobalSettings) -
 pub fn is_adapter_binary_available(adapter_kind: &str, settings: &GlobalSettings) -> bool {
     match adapter_kind {
         "claude_code" => {
-            let ov = (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
+            let ov =
+                (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
             claude_code::resolve_claude_binary(ov).is_some()
         }
         "codex" => {
@@ -345,7 +394,8 @@ pub fn is_adapter_binary_available(adapter_kind: &str, settings: &GlobalSettings
             codex::resolve_codex_binary(ov).is_some()
         }
         _ => {
-            let ov = (!settings.opencode_bin.trim().is_empty()).then_some(settings.opencode_bin.as_str());
+            let ov = (!settings.opencode_bin.trim().is_empty())
+                .then_some(settings.opencode_bin.as_str());
             opencode_acp::resolve_opencode_binary_with_override(ov).is_some()
         }
     }
@@ -489,7 +539,10 @@ pub fn build_status_summary(store: &EventStore, project_id: &str) -> String {
             )
         })
         .collect();
-    let done: Vec<&Task> = tasks.iter().filter(|t| t.state == TaskState::Done).collect();
+    let done: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.state == TaskState::Done)
+        .collect();
     let total_mb: i64 = tasks
         .iter()
         .filter(|t| !t.state.is_hidden_archive())
@@ -565,7 +618,13 @@ pub fn report_task_transition(
                     .get("summary")
                     .and_then(|v| v.as_str())
                     .unwrap_or("任务卡住等待你拍板。");
-                ("blocked", Some(kind), text.to_string(), None, Some(task.disk_usage_bytes))
+                (
+                    "blocked",
+                    Some(kind),
+                    text.to_string(),
+                    None,
+                    Some(task.disk_usage_bytes),
+                )
             }
             EventKind::Error => {
                 let text = event
@@ -574,7 +633,13 @@ pub fn report_task_transition(
                     .or_else(|| event.payload.get("message"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("任务执行报错已暂停。");
-                ("failed", Some("error"), text.to_string(), None, Some(task.disk_usage_bytes))
+                (
+                    "failed",
+                    Some("error"),
+                    text.to_string(),
+                    None,
+                    Some(task.disk_usage_bytes),
+                )
             }
             EventKind::AcceptanceReady => {
                 let text = event
@@ -708,19 +773,20 @@ pub async fn handle_coordinator_chat_async(
         let repo_root = worktree::expand_tilde(&project.repo_path);
         let plan = match try_llm_plan_preview(&project, store, &raw_prompt, &settings).await {
             Some(p) => p,
-            None => build_plan_preview(Some(store), Some(project_id), &repo_root, &raw_prompt, &settings),
+            None => build_plan_preview(
+                Some(store),
+                Some(project_id),
+                &repo_root,
+                &raw_prompt,
+                &settings,
+            ),
         };
         publish_plan_proposed(store, hub, project_id, &plan);
         return Ok(Vec::new());
     }
 
     handle_coordinator_chat::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
-        store,
-        hub,
-        runtime,
-        project_id,
-        message,
-        None,
+        store, hub, runtime, project_id, message, None,
     )
 }
 
@@ -821,19 +887,39 @@ where
     let project = store.get_project(project_id).map_err(|e| e.to_string())?;
     let settings = store.get_global_settings();
     let adapter_kind = resolve_effective_adapter(&project, &settings);
-    let bin_ok = is_adapter_binary_available(adapter_kind, &settings);
-    let repo_info = worktree::validate_git_repo(&project.repo_path).ok();
-    let can_spawn_live = repo_info.is_some() && (bin_ok || spawn_factory.is_some());
+    if items.is_empty()
+        || items
+            .iter()
+            .any(|item| item.prompt.trim().is_empty() || item.title.trim().is_empty())
+    {
+        return Err("请填写任务名称和内容".into());
+    }
+    let repo_info = if store.is_demo() {
+        None
+    } else {
+        let repo = worktree::validate_git_repo(&project.repo_path).map_err(|e| e.to_string())?;
+        if repo.root != worktree::expand_tilde(&project.repo_path)
+            || repo.default_branch != project.default_branch
+        {
+            return Err("仓库路径或当前分支与项目绑定不一致".into());
+        }
+        if spawn_factory.is_none() && !is_adapter_binary_available(adapter_kind, &settings) {
+            return Err(format!("未找到可执行的 {adapter_kind} CLI，请检查全局设置"));
+        }
+        Some(repo)
+    };
+    let is_live = repo_info.is_some();
 
     let mut created = Vec::new();
     let allow_direct_mode = settings.default_workspace_mode == "direct" && items.len() == 1;
     for (idx, item) in items.iter().enumerate() {
         let title: String = item.title.trim().chars().take(28).collect();
         let branch = format!("kerb/{}", slugify_short(&title));
-        let (real_wt, is_live, is_direct) = if let (Some(repo), true) = (&repo_info, can_spawn_live) {
-            let mut used_direct = false;
+        let (wt_display, br_display) = if let Some(repo) = &repo_info {
             let direct_pair = if allow_direct_mode {
-                let active_tasks = store.list_tasks_by_project(project_id).unwrap_or_default();
+                let active_tasks = store
+                    .list_tasks_by_project(project_id)
+                    .map_err(|e| e.to_string())?;
                 let busy = worktree::find_busy_direct_checkout_tasks(
                     &repo.root,
                     active_tasks
@@ -846,7 +932,6 @@ where
                         .map(|t| (t.title.as_str(), t.worktree_path.as_str())),
                 );
                 if busy.is_empty() {
-                    used_direct = true;
                     Some((
                         repo.root.to_string_lossy().to_string(),
                         repo.default_branch.clone(),
@@ -859,7 +944,7 @@ where
             };
 
             if let Some(pair) = direct_pair {
-                (Some(pair), true, used_direct)
+                pair
             } else {
                 let wt_root = worktree::default_worktree_root();
                 let wt = worktree::create_worktree_with_setup(
@@ -871,23 +956,13 @@ where
                     Some(&settings.worktree_setup_command),
                 )
                 .map_err(|e| format!("创建 Git Worktree 失败 ({title}): {e}"))?;
-                (
-                    Some((wt.path.to_string_lossy().to_string(), wt.branch)),
-                    true,
-                    false,
-                )
+                (wt.path.to_string_lossy().to_string(), wt.branch)
             }
         } else {
-            (None, false, false)
-        };
-        let _ = is_direct;
-
-        let (wt_display, br_display) = match real_wt {
-            Some((p, b)) => (p, b),
-            None => (format!("~/.kerb/wt/{}", slugify_short(&title)), branch.clone()),
+            (format!("demo://{}", slugify_short(&title)), branch)
         };
 
-        let disk_limit_bytes = item.disk_limit_mb.max(64) * 1024 * 1024;
+        let disk_limit_bytes = item.disk_limit_mb.max(64).saturating_mul(1024 * 1024);
         let task = store
             .insert_task_row_full(
                 project_id,
@@ -909,28 +984,20 @@ where
             )
             .map_err(|e| e.to_string())?;
 
-        if let Ok((ev, fresh)) = store.append_event(NewEvent {
-            task_id: Some(task.id.clone()),
-            project_id: project_id.to_string(),
-            source: EventSource::Harness,
-            kind: EventKind::ToolCallBatch,
-            payload: json!({
-                "count": 2,
-                "label": "02 TOOLS · 0.6s",
-                "duration_ms": 620,
-                "summary": if is_live { format!("git worktree add · {adapter_kind}") } else { "demo dispatch".to_string() },
-                "items": [
-                    { "tool": "git", "summary": format!("worktree add {} -b {}", wt_display, br_display), "status": "ok", "duration_ms": 340 },
-                    { "tool": adapter_kind, "summary": if is_live { "spawn worker" } else { "demo mode" }, "status": "ok", "duration_ms": 280 }
-                ]
-            }),
-        }) {
-            hub.publish(HubEnvelope {
-                event: ev,
-                task: fresh,
-                toast: None,
-            });
-        }
+        let (ev, fresh) = store
+            .append_event(NewEvent {
+                task_id: Some(task.id.clone()),
+                project_id: project_id.to_string(),
+                source: EventSource::Harness,
+                kind: EventKind::StateChanged,
+                payload: json!({"to":"running","stage":task.stage}),
+            })
+            .map_err(|e| e.to_string())?;
+        hub.publish(HubEnvelope {
+            event: ev,
+            task: fresh,
+            toast: None,
+        });
 
         if is_live {
             let tpl_constraint = item
@@ -947,7 +1014,7 @@ where
             let full_prompt =
                 build_prompt_with_instructions(&project.coordinator_instructions, &combined);
             let override_cfg = spawn_factory.as_ref().and_then(|f| f(&task, idx));
-            runtime.spawn_task_turn(task.clone(), full_prompt, override_cfg);
+            runtime.spawn_task_turn(task.clone(), full_prompt, override_cfg)?;
         }
 
         created.push(task);
@@ -965,10 +1032,10 @@ where
         })
         .collect();
 
-    let reply_text = if can_spawn_live {
+    let reply_text = if is_live {
         if created.len() == 1 {
             format!(
-                "已为「{}」创建独立 Worktree（{} · {}）并在后台静音执行。平时静默，仅在 Blocked / Failed / Done 时汇报。",
+                "已为「{}」准备工作区（{} · {}）并在后台静音执行。平时静默，仅在 Blocked / Failed / Done 时汇报。",
                 created[0].title, created[0].branch_name, adapter_kind
             )
         } else {
@@ -980,7 +1047,7 @@ where
         }
     } else {
         format!(
-            "已创建 {} 个演示任务。点击顶栏项目管理绑定本地真实 Git 仓库后，将启动真实并行 Worktree + {} 执行。",
+            "已创建 {} 个演示任务。模拟 {} 执行，不访问本地仓库。",
             created.len(),
             adapter_kind
         )
@@ -1052,6 +1119,7 @@ mod tests {
         let wt_root = tmp.join("wt");
         let db_path = tmp.join("kerb.db");
         std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.canonicalize().unwrap();
         std::env::set_var("KERB_WORKTREE_ROOT", &wt_root);
 
         let git = |args: &[&str]| {
@@ -1245,8 +1313,15 @@ rl.on("line", (line) => {
             }
         }
 
-        assert!(approved_task2, "task 2 permission should have been approved");
-        assert!(transitions.len() >= 4, "expected done(t1), blocked(t2), done(t2), blocked(t3); got {}", transitions.len());
+        assert!(
+            approved_task2,
+            "task 2 permission should have been approved"
+        );
+        assert!(
+            transitions.len() >= 4,
+            "expected done(t1), blocked(t2), done(t2), blocked(t3); got {}",
+            transitions.len()
+        );
 
         // Strict coordinator silence check: no running/tool_call_batch in coordinator stream
         let boot = store.get_bootstrap_state().unwrap();
@@ -1257,10 +1332,18 @@ rl.on("line", (line) => {
         }
 
         // Verify worktree file isolation
-        assert!(PathBuf::from(&tasks[0].worktree_path).join("task1.txt").exists());
-        assert!(!PathBuf::from(&tasks[0].worktree_path).join("task2.txt").exists());
-        assert!(PathBuf::from(&tasks[1].worktree_path).join("task2.txt").exists());
-        assert!(!PathBuf::from(&tasks[1].worktree_path).join("task1.txt").exists());
+        assert!(PathBuf::from(&tasks[0].worktree_path)
+            .join("task1.txt")
+            .exists());
+        assert!(!PathBuf::from(&tasks[0].worktree_path)
+            .join("task2.txt")
+            .exists());
+        assert!(PathBuf::from(&tasks[1].worktree_path)
+            .join("task2.txt")
+            .exists());
+        assert!(!PathBuf::from(&tasks[1].worktree_path)
+            .join("task1.txt")
+            .exists());
 
         for t in &tasks {
             let _ = worktree::remove_worktree(&repo, &PathBuf::from(&t.worktree_path), true);
@@ -1279,9 +1362,12 @@ rl.on("line", (line) => {
         let store = Arc::new(EventStore::open(&db_path).unwrap());
         let hub = Arc::new(EventHub::new(32));
         let runtime = RuntimeManager::new(store.clone(), hub.clone());
-        let proj = store.create_project("repo", repo.to_str().unwrap(), "main", "").unwrap();
+        let proj = store
+            .create_project("repo", repo.to_str().unwrap(), "main", "")
+            .unwrap();
 
-        let action = classify_and_split_input("给 auth 模块加上登录刷新令牌，顺便修一下旧的单元测试");
+        let action =
+            classify_and_split_input("给 auth 模块加上登录刷新令牌，顺便修一下旧的单元测试");
         assert!(matches!(action, CoordinatorAction::PlanRequest(_)));
         let fast_tpl = classify_and_split_input("/bug 修复登录态判空");
         assert!(matches!(fast_tpl, CoordinatorAction::DispatchTasks(_)));
@@ -1295,7 +1381,10 @@ rl.on("line", (line) => {
             None,
         )
         .unwrap();
-        assert!(dispatched.is_empty(), "plan_preview must await human confirmation before dispatching");
+        assert!(
+            dispatched.is_empty(),
+            "plan_preview must await human confirmation before dispatching"
+        );
 
         let boot = store.get_bootstrap_state().unwrap();
         let preview_ev = boot
@@ -1307,6 +1396,21 @@ rl.on("line", (line) => {
             serde_json::from_value(preview_ev.payload.get("plan").cloned().unwrap()).unwrap();
         assert_eq!(plan.items.len(), 2);
 
+        assert!(
+            dispatch_plan_items::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
+                &store,
+                &hub,
+                &runtime,
+                &proj.id,
+                &plan.items,
+                None
+            )
+            .is_err()
+        );
+        assert!(store.list_tasks_by_project(&proj.id).unwrap().is_empty());
+        let store = Arc::new(EventStore::demo().unwrap());
+        let runtime = RuntimeManager::new(store.clone(), hub.clone());
+        let proj = store.list_projects().unwrap().remove(0);
         let created = dispatch_plan_items::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
             &store,
             &hub,

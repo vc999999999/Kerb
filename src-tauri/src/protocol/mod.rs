@@ -423,6 +423,13 @@ fn default_workspace_mode() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    Live,
+    Demo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalSettings {
     pub model_label: String,
     pub opencode_bin: String,
@@ -446,7 +453,7 @@ pub struct GlobalSettings {
     /// "worktree" (isolated per task) | "direct" (shared main checkout for single tasks, auto-worktree on parallel)
     #[serde(default = "default_workspace_mode")]
     pub default_workspace_mode: String,
-    /// Optional shell command executed inside a newly created worktree (receives KERB_ROOT_PATH / KERB_WORKTREE_PATH)
+    /// Trusted executable path run without a shell inside a newly created worktree (receives KERB_ROOT_PATH / KERB_WORKTREE_PATH)
     #[serde(default)]
     pub worktree_setup_command: String,
 }
@@ -515,6 +522,7 @@ pub struct CompactionReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapState {
+    pub mode: AppMode,
     pub projects: Vec<Project>,
     pub tasks: Vec<Task>,
     pub coordinator_events: Vec<HarnessEvent>,

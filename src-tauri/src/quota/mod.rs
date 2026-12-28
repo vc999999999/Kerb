@@ -182,6 +182,9 @@ pub fn top_disk_consumers(worktree_path: &Path, limit: usize) -> Vec<(String, i6
             continue;
         }
         let path = entry.path();
+        if path.is_symlink() {
+            continue;
+        }
         let bytes = if path.is_dir() {
             estimate_dir_bytes(&path, 5)
         } else {
@@ -191,7 +194,7 @@ pub fn top_disk_consumers(worktree_path: &Path, limit: usize) -> Vec<(String, i6
             items.push((name, bytes));
         }
     }
-    items.sort_by(|a, b| b.1.cmp(&a.1));
+    items.sort_by_key(|item| std::cmp::Reverse(item.1));
     items.truncate(limit);
     items
 }
@@ -202,7 +205,7 @@ pub fn clean_worktree_caches(worktree_path: &Path) -> i64 {
     let mut reclaimed = 0i64;
     for rel in REBUILDABLE_CACHE_DIRS {
         let dir = worktree_path.join(rel);
-        if dir.is_dir() {
+        if crate::worktree::safe_relative_path(worktree_path, Path::new(rel)) && dir.is_dir() {
             let bytes = estimate_dir_bytes(&dir, 6);
             if std::fs::remove_dir_all(&dir).is_ok() {
                 reclaimed += bytes;
@@ -229,8 +232,12 @@ mod tests {
             },
             0,
         );
-        assert!(tracker.on_tool_finish("c1", "cargo", true, "err1").is_none());
-        assert!(tracker.on_tool_finish("c2", "cargo", true, "err2").is_none());
+        assert!(tracker
+            .on_tool_finish("c1", "cargo", true, "err1")
+            .is_none());
+        assert!(tracker
+            .on_tool_finish("c2", "cargo", true, "err2")
+            .is_none());
         // Success resets counter
         assert!(tracker.on_tool_finish("c3", "cargo", false, "").is_none());
         assert!(tracker.on_tool_finish("c4", "cargo", true, "e1").is_none());
@@ -239,7 +246,9 @@ mod tests {
             .on_tool_finish("c6", "cargo", true, "e3")
             .expect("3rd consecutive error should trip circuit breaker");
         match breach {
-            QuotaBreach::ConsecutiveErrors { count, summaries, .. } => {
+            QuotaBreach::ConsecutiveErrors {
+                count, summaries, ..
+            } => {
                 assert_eq!(count, 3);
                 assert_eq!(summaries.len(), 3);
             }
@@ -275,8 +284,15 @@ mod tests {
             },
             0,
         );
-        match disk_tracker.check_disk_delta(&dir).expect("should exceed disk limit") {
-            QuotaBreach::DiskLimitExceeded { delta_bytes, top_dirs, .. } => {
+        match disk_tracker
+            .check_disk_delta(&dir)
+            .expect("should exceed disk limit")
+        {
+            QuotaBreach::DiskLimitExceeded {
+                delta_bytes,
+                top_dirs,
+                ..
+            } => {
                 assert!(delta_bytes >= 4096);
                 assert!(!top_dirs.is_empty());
             }

@@ -1,4 +1,4 @@
-use crate::protocol::{EventKind, EventSource, NewEvent, TaskState, new_id, now_rfc3339};
+use crate::protocol::{new_id, now_rfc3339, EventKind, EventSource, NewEvent, TaskState};
 use crate::store::{EventStore, StoreError};
 use rusqlite::params;
 use serde_json::json;
@@ -10,7 +10,10 @@ impl EventStore {
     /// Seeds a single realistic demo project aligned with `docs/prototype.html`
     /// only on the very first run. Once `seeded_v1` is written to `meta`,
     /// subsequent launches strictly reflect persisted SQLite state.
-    pub fn seed_demo_if_first_run(&self) -> Result<bool, StoreError> {
+    pub(super) fn seed_demo_if_first_run(&self) -> Result<bool, StoreError> {
+        if !self.is_demo() {
+            return Err(StoreError::Mode("Live 模式禁止演示数据"));
+        }
         {
             let conn = self.conn();
             let exists: Option<String> = conn
@@ -35,7 +38,7 @@ impl EventStore {
                 params![
                     project_id,
                     "acme-api",
-                    "~/code/acme-api",
+                    "demo://acme-api",
                     "main",
                     "先拆解成互不冲突的独立 Worktree 任务；平时静默运行，仅在 Blocked / Failed / Done 时汇报 3 句以内人话摘要。",
                     now
@@ -51,7 +54,7 @@ impl EventStore {
             kind: EventKind::Message,
             payload: json!({
                 "role": "bot",
-                "text": "主控已就绪（模型：全局统一配置 · OpenCode/ACP）。你可以连续派发多个独立需求，每个任务会在独立 Git Worktree 中后台并行执行。"
+                "text": "演示模式 · 任务和告警仅在内存中模拟，退出后清空。"
             }),
         })?;
         self.append_event(NewEvent {
@@ -81,7 +84,7 @@ impl EventStore {
             "重构 webhook 重试队列",
             TaskState::Running,
             "初始化 Worktree",
-            "~/.kerb/wt/webhook-retry",
+            "demo://webhook-retry",
             "kerb/webhook-retry",
             ONE_GB,
             1084 * 1024 * 1024,
@@ -143,7 +146,7 @@ impl EventStore {
             "修复 OAuth 刷新竞态 Bug",
             TaskState::Running,
             "编写事务锁逻辑",
-            "~/.kerb/wt/fix-oauth-race",
+            "demo://fix-oauth-race",
             "kerb/fix-oauth-race",
             ONE_GB,
             142 * 1024 * 1024,
@@ -187,7 +190,7 @@ impl EventStore {
             "补齐限流中间件单元测试",
             TaskState::Running,
             "运行 vitest (14/18)",
-            "~/.kerb/wt/rate-limit-tests",
+            "demo://rate-limit-tests",
             "kerb/rate-limit-tests",
             ONE_GB,
             210 * 1024 * 1024,
@@ -215,7 +218,7 @@ impl EventStore {
             "拆分日志脱敏模块与报错格式化",
             TaskState::Running,
             "收尾验证",
-            "~/.kerb/wt/log-redactor",
+            "demo://log-redactor",
             "kerb/log-redactor",
             ONE_GB,
             412 * 1024 * 1024,

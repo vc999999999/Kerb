@@ -27,7 +27,40 @@ fn resolve_db_path(app: &tauri::AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
-        .join("kerb.db")
+        .join("kerb-live.db")
+}
+
+// Keep the lock for the lifetime of the app. A second process must not mark live tasks as interrupted.
+#[cfg(unix)]
+struct LiveLock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for LiveLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(unix)]
+fn lock_live_db(path: &std::path::Path) -> std::io::Result<LiveLock> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // macOS file locks on the database itself conflict with SQLite's WAL locks.
+    let mut lock_path = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_owned())
+        .into_os_string();
+    lock_path.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.try_lock()
+        .map_err(|e| std::io::Error::other(format!("Live 数据库已被占用: {e}")))?;
+    Ok(LiveLock(file))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -36,16 +69,25 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let db_path = resolve_db_path(app.handle());
-            let store = Arc::new(EventStore::open(&db_path)?);
-            let seeded = store.seed_demo_if_first_run()?;
-            if !seeded {
-                // M4.2: reconcile any tasks left in running/reviewing/queued from a previous crash/restart
-                let _ = store.reconcile_interrupted_tasks();
-            }
+            let store = Arc::new(match std::env::var("KERB_MODE").as_deref() {
+                #[cfg(debug_assertions)]
+                Ok("demo") => EventStore::demo()?,
+                Ok("live") | Err(std::env::VarError::NotPresent) => {
+                    let path = resolve_db_path(app.handle());
+                    #[cfg(unix)]
+                    app.manage(lock_live_db(&path)?);
+                    let store = EventStore::open(&path)?;
+                    store.reconcile_interrupted_tasks()?;
+                    store
+                }
+                #[cfg(debug_assertions)]
+                _ => return Err("KERB_MODE 仅支持 live 或 demo".into()),
+                #[cfg(not(debug_assertions))]
+                _ => return Err("正式构建仅支持 Live 模式".into()),
+            });
 
             let hub = Arc::new(EventHub::new(256));
-            hub.attach_app(app.handle().clone());
+            hub.attach_app(app.handle().clone(), !store.is_demo());
 
             let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
 
@@ -97,4 +139,19 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kerb application");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn second_live_instance_cannot_reconcile_an_active_database() {
+    let dir = std::env::temp_dir().join(protocol::new_id());
+    let path = dir.join("kerb-live.db");
+    let first = lock_live_db(&path).unwrap();
+    let store = EventStore::open(&path).unwrap();
+    assert!(store.get_bootstrap_state().unwrap().projects.is_empty());
+    assert!(lock_live_db(&path).is_err());
+    drop(store);
+    drop(first);
+    drop(lock_live_db(&path).expect("released database lock"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

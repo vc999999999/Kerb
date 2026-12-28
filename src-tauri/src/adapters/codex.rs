@@ -4,18 +4,20 @@
 
 use crate::adapters::opencode_acp::AcpSpawnConfig;
 use crate::adapters::{
-    AdapterCapabilities, AdapterRunContext, AgentAdapter, TurnOutcome, emit_quota_breach_card,
-    resolve_named_binary, terminate_child_with_signal,
+    emit_quota_breach_card, resolve_named_binary, AdapterCapabilities, AdapterRunContext,
+    AgentAdapter, TurnOutcome,
 };
 use crate::attention::evaluate_toast;
 use crate::coordinator;
 use crate::event_hub::EventHub;
-use crate::protocol::{EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task, new_id};
+use crate::protocol::{
+    new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task,
+};
 use crate::quota::{QuotaBreach, QuotaLimits, QuotaTracker};
 use crate::security::{sandbox, vault_guard};
 use crate::store::EventStore;
 use crate::worktree;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -102,6 +104,7 @@ pub fn build_codex_spawn(
             "exec".to_string(),
             "resume".to_string(),
             "--json".to_string(),
+            "--".into(),
             sid.to_string(),
             prompt.to_string(),
         ],
@@ -110,6 +113,7 @@ pub fn build_codex_spawn(
             "--json".to_string(),
             "-s".to_string(),
             "workspace-write".to_string(),
+            "--".into(),
             prompt.to_string(),
         ],
     };
@@ -191,7 +195,7 @@ pub async fn run_codex_turn(
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = super::process::ManagedChild::spawn(&mut cmd).map_err(|e| {
         let msg = format!("启动 Codex 子进程失败 ({}): {e}", spawn.program.display());
         emit_event(
             &store,
@@ -213,8 +217,14 @@ pub async fn run_codex_turn(
         msg
     })?;
 
-    let stdout = child.stdout.take().ok_or("failed to capture codex stdout")?;
-    let stderr = child.stderr.take().ok_or("failed to capture codex stderr")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("failed to capture codex stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("failed to capture codex stderr")?;
 
     let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let stderr_bg = stderr_tail.clone();
@@ -231,6 +241,7 @@ pub async fn run_codex_turn(
     });
 
     let mut lines = BufReader::new(stdout).lines();
+    let mut saw_output = false;
     let custom_vault = store.get_global_settings().custom_vault_patterns;
     let baseline = worktree::estimate_dir_bytes(&spawn.cwd, 6);
     let mut quota = QuotaTracker::new(
@@ -297,14 +308,14 @@ pub async fn run_codex_turn(
             }
             _ = cancel_rx.recv() => {
                 #[cfg(unix)]
-                terminate_child_with_signal(&mut child, libc::SIGTERM).await;
+                child.terminate(libc::SIGTERM).await;
                 #[cfg(not(unix))]
                 let _ = child.kill().await;
                 flush_batch(&mut tool_items);
                 return Ok(());
             }
         };
-        let Ok(Some(raw)) = next else {
+        let Some(raw) = next.map_err(|e| format!("读取 CLI 输出失败: {e}"))? else {
             break;
         };
         let trimmed = raw.trim();
@@ -315,6 +326,21 @@ pub async fn run_codex_turn(
             continue;
         };
 
+        if matches!(msg["type"].as_str(), Some("turn.failed" | "error")) {
+            let _ = child.kill().await;
+            return Err(format!(
+                "Codex 执行失败: {}",
+                msg["error"]["message"]
+                    .as_str()
+                    .or_else(|| msg["message"].as_str())
+                    .unwrap_or("unknown")
+            ));
+        }
+        saw_output |= msg["item"]["type"] == "agent_message"
+            || matches!(
+                msg["type"].as_str(),
+                Some("item.completed" | "turn.completed")
+            );
         if let Some(tid) = msg
             .get("thread_id")
             .or_else(|| msg.get("session_id"))
@@ -374,7 +400,9 @@ pub async fn run_codex_turn(
                     let exit = item.get("exit_code").and_then(Value::as_i64).unwrap_or(0);
                     let call_id = item.get("id").and_then(Value::as_str).unwrap_or(cmd_text);
                     quota.on_tool_start(call_id, "codex_exec");
-                    if let Some(b) = quota.on_tool_finish(call_id, "codex_exec", exit != 0, cmd_text) {
+                    if let Some(b) =
+                        quota.on_tool_finish(call_id, "codex_exec", exit != 0, cmd_text)
+                    {
                         error_breach = Some(b);
                         tool_items.push(json!({
                             "tool": "exec",
@@ -469,7 +497,13 @@ pub async fn run_codex_turn(
         return Ok(());
     }
 
-    let ok = child.wait().await.map(|s| s.success()).unwrap_or(false);
+    let Some(status) = child.finish_after_eof(&mut cancel_rx).await? else {
+        return Ok(());
+    };
+    let ok = status.success();
+    if ok && !saw_output {
+        return Err("CLI 未返回可识别的执行结果".into());
+    }
     if ok {
         if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
             let existing = store.list_checkpoints(&task.id).unwrap_or_default();
@@ -509,13 +543,12 @@ pub async fn run_codex_turn(
                 }
             }
         }
-        let diff = worktree::collect_worktree_diff(&spawn.cwd).unwrap_or(
-            worktree::WorktreeDiffSummary {
+        let diff =
+            worktree::collect_worktree_diff(&spawn.cwd).unwrap_or(worktree::WorktreeDiffSummary {
                 changed_files: Vec::new(),
                 diff_files: Vec::new(),
                 disk_usage_bytes: task.disk_usage_bytes,
-            },
-        );
+            });
         let summary =
             coordinator::summarizer::summarize_acceptance(&diff, &assistant_text, "unknown");
         emit_event(
@@ -585,7 +618,12 @@ mod tests {
         let db_path = tmp.join("kerb.db");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            let out = StdCommand::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            let out = StdCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success());
         };
         git(&["init", "-b", "main"]);
@@ -594,7 +632,8 @@ mod tests {
         std::fs::write(repo.join("b.txt"), "old\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "init"]);
-        let wt = worktree::create_worktree(&repo, "repo", "main", "kerb/codex-e2e", &wt_root).unwrap();
+        let wt =
+            worktree::create_worktree(&repo, "repo", "main", "kerb/codex-e2e", &wt_root).unwrap();
 
         let mock = tmp.join("mock-codex.mjs");
         std::fs::write(
@@ -615,7 +654,9 @@ send({ type: "item.completed", item: { type: "agent_message", text: "已通过 C
         let hub = Arc::new(EventHub::new(32));
         let mut rx = hub.subscribe();
         let runtime = RuntimeManager::new(store.clone(), hub.clone());
-        let proj = store.create_project("repo", repo.to_str().unwrap(), "main", "").unwrap();
+        let proj = store
+            .create_project("repo", repo.to_str().unwrap(), "main", "")
+            .unwrap();
         let task = store
             .insert_task_row_full(
                 &proj.id,
@@ -633,16 +674,18 @@ send({ type: "item.completed", item: { type: "agent_message", text: "已通过 C
             )
             .unwrap();
 
-        runtime.spawn_task_turn(
-            task.clone(),
-            "update b.txt".to_string(),
-            Some(AcpSpawnConfig {
-                program: PathBuf::from("node"),
-                args: vec![mock.to_string_lossy().to_string()],
-                cwd: wt.path.clone(),
-                env: Vec::new(),
-            }),
-        );
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "update b.txt".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string()],
+                    cwd: wt.path.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
 
         let mut done = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -656,8 +699,14 @@ send({ type: "item.completed", item: { type: "agent_message", text: "已通过 C
             }
         }
         assert!(done, "expected acceptance_ready from Codex adapter");
-        assert_eq!(store.get_task(&task.id).unwrap().session_id.as_deref(), Some("codex-t1"));
-        assert_eq!(std::fs::read_to_string(wt.path.join("b.txt")).unwrap(), "new-codex\n");
+        assert_eq!(
+            store.get_task(&task.id).unwrap().session_id.as_deref(),
+            Some("codex-t1")
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("b.txt")).unwrap(),
+            "new-codex\n"
+        );
 
         let _ = worktree::remove_worktree(&repo, &wt.path, true);
         let _ = std::fs::remove_dir_all(&tmp);

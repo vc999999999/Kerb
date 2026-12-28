@@ -6,6 +6,7 @@ import type {
   GlobalSettings,
   HarnessEvent,
   HubEnvelope,
+  PlanPreviewPayload,
   Project,
   RuntimeStatus,
   Task,
@@ -18,6 +19,8 @@ export interface ToastItem extends ToastAlert {
 }
 
 export interface AppStoreState {
+  mode: "live" | "demo";
+  actionError: string | null;
   loading: boolean;
   error: string | null;
   theme: "carbon" | "paper";
@@ -25,14 +28,23 @@ export interface AppStoreState {
   activeProjectId: string; // "all" or project.id
   dispatchProjectId: string | null;
   globalSettings: GlobalSettings | null;
+  defaultRuntimeStatus: RuntimeStatus | null;
   runtimeStatuses: Record<string, RuntimeStatus>;
   tasks: Task[];
   coordinatorEvents: HarnessEvent[];
   taskDetails: Record<string, TaskDetail>;
-  activeId: string; // task.id or "coordinator"
+  activeId: string | null; // task.id or null (Agent Home / New Conversation)
   runningCollapsed: boolean;
   archiveCollapsed: boolean;
   paletteOpen: boolean;
+  homeTemplate: string | null;
+  homePlanMode: boolean;
+  activePlanSession: {
+    projectId: string;
+    plan: PlanPreviewPayload;
+    dispatchedTaskIds: string[] | null;
+  } | null;
+  queuedFollowUps: Record<string, string>;
   repoModalOpen: boolean;
   settingsModalOpen: boolean;
   drawerTaskId: string | null;
@@ -46,6 +58,7 @@ export interface AppStoreState {
 }
 
 const THEME_STORAGE_KEY = "kerb-theme";
+const AUTO_ADAPTER_KEY = "kerb-auto-adapter-done";
 
 function loadInitialTheme(): "carbon" | "paper" {
   try {
@@ -58,20 +71,27 @@ function loadInitialTheme(): "carbon" | "paper" {
 
 export const [appStore, setAppStore] = createStore<AppStoreState>({
   loading: true,
+  mode: "live",
+  actionError: null,
   error: null,
-  theme: loadInitialTheme(),
+  theme: "carbon",
   projects: [],
   activeProjectId: "all",
   dispatchProjectId: null,
   globalSettings: null,
+  defaultRuntimeStatus: null,
   runtimeStatuses: {},
   tasks: [],
   coordinatorEvents: [],
   taskDetails: {},
-  activeId: "coordinator",
+  activeId: null,
   runningCollapsed: false,
   archiveCollapsed: true,
   paletteOpen: false,
+  homeTemplate: null,
+  homePlanMode: false,
+  activePlanSession: null,
+  queuedFollowUps: {},
   repoModalOpen: false,
   settingsModalOpen: false,
   drawerTaskId: null,
@@ -123,6 +143,7 @@ export function effectiveProjectAdapter(
 }
 
 export function isProjectLive(projectId: string): boolean {
+  if (appStore.mode !== "live") return false;
   const st = appStore.runtimeStatuses[projectId];
   if (!st?.repo_valid) return false;
   const adapter = effectiveProjectAdapter(projectId);
@@ -172,31 +193,94 @@ export function setActiveProject(projectId: string): void {
   if (projectId !== "all") {
     setAppStore("dispatchProjectId", projectId);
   }
-  if (appStore.activeId !== "coordinator") {
+  if (appStore.activeId !== null) {
     const cur = appStore.tasks.find((t) => t.id === appStore.activeId);
     if (cur && projectId !== "all" && cur.project_id !== projectId) {
-      const nextList = appStore.tasks.filter(
-        (t) =>
-          t.project_id === projectId &&
-          t.state !== "merged" &&
-          t.state !== "archived",
-      );
-      const nextAttention = nextList.find(
-        (t) => t.state === "blocked" || t.state === "failed",
-      );
-      const next = nextAttention ?? nextList[0];
-      if (next) {
-        void selectTask(next.id, false);
-      } else {
-        setAppStore("activeId", "coordinator");
-      }
+      selectNextAttentionTask(cur.id, projectId);
     }
   }
+}
+
+export function selectNextAttentionTask(
+  excludeTaskId?: string,
+  scopeProjectId?: string,
+): void {
+  const scope = scopeProjectId ?? appStore.activeProjectId;
+  const candidates = appStore.tasks.filter(
+    (t) =>
+      t.id !== excludeTaskId &&
+      (scope === "all" || t.project_id === scope) &&
+      t.state !== "merged" &&
+      t.state !== "archived",
+  );
+  const next =
+    candidates.find((t) => t.state === "blocked" || t.state === "failed") ??
+    candidates.find((t) => t.state === "done") ??
+    null;
+  if (next) {
+    void selectTask(next.id, false);
+  } else {
+    setAppStore("activeId", null);
+  }
+}
+
+export function openNewConversation(opts?: {
+  template?: string | null;
+  planMode?: boolean;
+}): void {
+  setAppStore({
+    activeId: null,
+    homeTemplate: opts?.template ?? null,
+    homePlanMode: Boolean(opts?.planMode),
+    activePlanSession: null,
+  });
+  queueMicrotask(() => {
+    document.getElementById("agentComposer")?.focus();
+  });
+}
+
+export function openNewTaskModal(opts?: {
+  template?: string | null;
+  planMode?: boolean;
+}): void {
+  openNewConversation(opts);
+}
+
+export function queueTaskFollowUp(taskId: string, body: string): void {
+  setAppStore("queuedFollowUps", taskId, body);
+}
+
+export function clearQueuedFollowUp(taskId: string): void {
+  setAppStore(
+    produce((draft) => {
+      delete draft.queuedFollowUps[taskId];
+    }),
+  );
+}
+
+export async function replyCustomToDecision(
+  taskId: string,
+  body: string,
+): Promise<void> {
+  const clean = body.trim();
+  if (!clean) return;
+  const task = appStore.tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  if (
+    task.state === "running" ||
+    task.state === "queued" ||
+    task.state === "reviewing"
+  ) {
+    queueTaskFollowUp(taskId, clean);
+    return;
+  }
+  await sendMessageToTask(taskId, clean);
 }
 
 export function applyTheme(theme: "carbon" | "paper"): void {
   document.documentElement.dataset.theme = theme;
   setAppStore("theme", theme);
+  if (appStore.mode === "demo") return;
   try {
     localStorage.setItem(THEME_STORAGE_KEY, theme);
   } catch {
@@ -276,8 +360,18 @@ function upsertTask(task: Task): void {
   );
 }
 
+export function showActionError(err: unknown): void {
+  setAppStore("actionError", err instanceof Error ? err.message : String(err));
+}
+
+// IPC responses and event broadcasts can arrive in either order.
+const latestSequence = new Map<string, number>();
+
 export function applyEnvelope(env: HubEnvelope): void {
-  if (env.task) {
+  const key = env.event.task_id ?? "coordinator";
+  const latest = latestSequence.get(key) ?? -1;
+  if (env.event.seq > latest) latestSequence.set(key, env.event.seq);
+  if (env.task && env.event.seq > latest) {
     upsertTask(env.task);
   }
 
@@ -327,26 +421,47 @@ export function applyEnvelope(env: HubEnvelope): void {
     );
   }
 
-  if (env.toast) {
+  if (env.toast && env.event.seq > latest) {
     pushToast(env.toast);
+  }
+
+  // Drain any queued follow-up once an active task pauses or finishes
+  if (
+    env.task &&
+    (env.task.state === "done" ||
+      env.task.state === "blocked" ||
+      env.task.state === "failed")
+  ) {
+    const queued = appStore.queuedFollowUps[env.task.id];
+    if (queued) {
+      clearQueuedFollowUp(env.task.id);
+      void sendMessageToTask(env.task.id, queued).catch(showActionError);
+    }
   }
 }
 
 export async function refreshAllRuntimeStatuses(): Promise<void> {
+  if (appStore.mode !== "live") return;
   try {
-    const map = await kerbApi.getAllRuntimeStatuses();
-    setAppStore("runtimeStatuses", map);
+    const [map, fallback] = await Promise.all([
+      kerbApi.getAllRuntimeStatuses(),
+      kerbApi.getRuntimeStatus(),
+    ]);
+    setAppStore({
+      runtimeStatuses: map,
+      defaultRuntimeStatus: fallback,
+    });
   } catch {
     // ignore runtime probe failures
   }
 }
 
 export async function bootstrapApp(): Promise<void> {
-  applyTheme(appStore.theme);
   try {
     const boot = await kerbApi.getBootstrapState();
     setAppStore(
       produce((draft) => {
+        draft.mode = boot.mode;
         draft.projects = boot.projects;
         draft.activeProjectId = "all";
         draft.dispatchProjectId = boot.projects[0]?.id ?? null;
@@ -357,19 +472,55 @@ export async function bootstrapApp(): Promise<void> {
       }),
     );
 
+    applyTheme(boot.mode === "demo" ? "carbon" : loadInitialTheme());
     await refreshAllRuntimeStatuses();
 
-    const firstAttention = boot.tasks.find(
+    // Auto-select an installed CLI on first Live boot when default `opencode` is absent
+    if (boot.mode === "live") {
+      try {
+        const alreadyAuto = localStorage.getItem(AUTO_ADAPTER_KEY);
+        const rt = appStore.defaultRuntimeStatus;
+        if (
+          !alreadyAuto &&
+          rt &&
+          boot.global_settings.default_adapter === "opencode" &&
+          !boot.global_settings.opencode_bin.trim() &&
+          !rt.opencode_available &&
+          (rt.claude_available || rt.codex_available)
+        ) {
+          const picked = rt.claude_available ? "claude_code" : "codex";
+          const res = await kerbApi.updateGlobalSettings({
+            ...boot.global_settings,
+            default_adapter: picked,
+            model_label: picked === "codex" ? "Codex CLI 默认" : "Claude Code 默认",
+          });
+          setAppStore({
+            globalSettings: res.global_settings,
+            defaultRuntimeStatus: res.runtime_status,
+          });
+          localStorage.setItem(AUTO_ADAPTER_KEY, "1");
+        }
+      } catch {
+        // ignore auto-detect failures
+      }
+    }
+
+    // Always land on Agent Home if there are multiple Needs You blockers (for Ask Deck),
+    // otherwise open the single active task or stay on clean Agent Home.
+    const attention = boot.tasks.filter(
       (t) => t.state === "blocked" || t.state === "failed",
     );
-    const firstVisible =
-      firstAttention ??
-      boot.tasks.find((t) => t.state !== "merged" && t.state !== "archived");
-
-    if (firstVisible) {
-      await selectTask(firstVisible.id, false);
+    if (attention.length >= 2) {
+      setAppStore("activeId", null);
+    } else if (attention.length === 1) {
+      await selectTask(attention[0].id, false);
     } else {
-      setAppStore("activeId", "coordinator");
+      const firstDone = boot.tasks.find((t) => t.state === "done");
+      if (firstDone) {
+        await selectTask(firstDone.id, false);
+      } else {
+        setAppStore("activeId", null);
+      }
     }
   } catch (err) {
     setAppStore({
@@ -416,14 +567,18 @@ export async function selectTask(taskId: string, autoAck = true): Promise<void> 
 }
 
 export function selectCoordinator(): void {
-  setAppStore("activeId", "coordinator");
+  setAppStore("activeId", null);
 }
 
 export function prefillCoordinatorComposer(prefix: string): void {
-  setAppStore({
-    activeId: "coordinator",
-    composerPrefill: prefix,
-  });
+  const cleaned = prefix.trim();
+  if (cleaned === "/plan") {
+    openNewTaskModal({ planMode: true });
+  } else if (cleaned.startsWith("/")) {
+    openNewTaskModal({ template: cleaned.slice(1) });
+  } else {
+    openNewTaskModal();
+  }
 }
 
 export async function toggleMute(taskId: string): Promise<void> {
@@ -434,11 +589,11 @@ export async function toggleMute(taskId: string): Promise<void> {
 export async function dispatchNewTask(
   prompt: string,
   explicitProjectId?: string,
-): Promise<void> {
+): Promise<Task[]> {
   let targetProjectId = explicitProjectId ?? effectiveDispatchProject()?.id;
   let cleanPrompt = prompt.trim();
 
-  // Support "@projectName <prompt>" quick routing when dispatching from ALL view
+  // Support "@projectName <prompt>" quick routing
   if (!explicitProjectId && cleanPrompt.startsWith("@")) {
     const match = cleanPrompt.match(/^@([^\s]+)\s+([\s\S]+)$/);
     if (match) {
@@ -454,16 +609,58 @@ export async function dispatchNewTask(
     }
   }
 
-  if (!targetProjectId || !cleanPrompt) return;
+  if (!targetProjectId) throw new Error("请先添加本地 Git 仓库");
+  if (!cleanPrompt) return [];
   const created = await kerbApi.sendCoordinatorMessage(targetProjectId, cleanPrompt);
   for (const task of created) {
-    upsertTask(task);
+    if (!latestSequence.has(task.id)) upsertTask(task);
     await ensureTaskDetail(task.id);
   }
+  return created;
+}
+
+export async function requestPlanPreview(
+  projectId: string,
+  prompt: string,
+): Promise<PlanPreviewPayload | null> {
+  const clean = prompt.trim();
+  if (!clean) return null;
+  const knownIds = new Set(
+    appStore.coordinatorEvents
+      .filter((e) => e.kind === "plan_proposed")
+      .map((e) => e.event_id),
+  );
+  const cmd = clean.startsWith("/plan") ? clean : `/plan ${clean}`;
+  await kerbApi.sendCoordinatorMessage(projectId, cmd);
+
+  // Pull from live events first (broadcast arrives asynchronously), fallback to bootstrap snapshot
+  const findLatest = (events: HarnessEvent[]): PlanPreviewPayload | null => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.kind === "plan_proposed" && !knownIds.has(ev.event_id) && ev.payload.plan) {
+        return ev.payload.plan as unknown as PlanPreviewPayload;
+      }
+    }
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.kind === "plan_proposed" && ev.payload.plan) {
+        return ev.payload.plan as unknown as PlanPreviewPayload;
+      }
+    }
+    return null;
+  };
+
+  let found = findLatest(appStore.coordinatorEvents);
+  if (!found) {
+    const boot = await kerbApi.getBootstrapState();
+    setAppStore("coordinatorEvents", boot.coordinator_events);
+    found = findLatest(boot.coordinator_events);
+  }
+  return found;
 }
 
 export async function ackActiveIfFocused(): Promise<void> {
-  if (!document.hasFocus() || appStore.activeId === "coordinator") return;
+  if (!document.hasFocus() || !appStore.activeId) return;
   const task = appStore.tasks.find((t) => t.id === appStore.activeId);
   if (task?.unread_alert) {
     const updated = await kerbApi.ackTaskAlert(task.id);
@@ -472,20 +669,22 @@ export async function ackActiveIfFocused(): Promise<void> {
 }
 
 export async function saveProjectAndGlobalSettings(
-  projectId: string,
+  projectId: string | null,
   instructions: string,
   settings: GlobalSettings,
 ): Promise<void> {
-  const updatedProj = await kerbApi.updateCoordinatorInstructions(
-    projectId,
-    instructions,
-  );
+  const updatedProj = projectId
+    ? await kerbApi.updateCoordinatorInstructions(projectId, instructions)
+    : null;
   const res = await kerbApi.updateGlobalSettings(settings);
   setAppStore(
     produce((draft) => {
-      const idx = draft.projects.findIndex((p) => p.id === updatedProj.id);
-      if (idx !== -1) draft.projects[idx] = updatedProj;
+      if (updatedProj) {
+        const idx = draft.projects.findIndex((p) => p.id === updatedProj.id);
+        if (idx !== -1) draft.projects[idx] = updatedProj;
+      }
       draft.globalSettings = res.global_settings;
+      draft.defaultRuntimeStatus = res.runtime_status;
       draft.settingsModalOpen = false;
     }),
   );
@@ -493,15 +692,23 @@ export async function saveProjectAndGlobalSettings(
 }
 
 export async function retryFailedTask(taskId: string): Promise<void> {
-  const env = await kerbApi.retryTask(taskId);
-  applyEnvelope(env);
+  try {
+    const env = await kerbApi.retryTask(taskId);
+    applyEnvelope(env);
+  } catch (err) {
+    showActionError(err);
+  }
 }
 
 export async function archiveCurrentTask(taskId: string): Promise<void> {
-  const envs = await kerbApi.archiveTask(taskId, true);
-  for (const env of envs) applyEnvelope(env);
-  if (appStore.activeId === taskId) {
-    selectCoordinator();
+  try {
+    const envs = await kerbApi.archiveTask(taskId);
+    for (const env of envs) applyEnvelope(env);
+    if (appStore.activeId === taskId) {
+      selectNextAttentionTask(taskId);
+    }
+  } catch (err) {
+    showActionError(err);
   }
 }
 
@@ -517,8 +724,12 @@ export async function resolveDecision(
   actionId: string,
   actionLabel: string,
 ): Promise<void> {
-  const env = await kerbApi.resolveDecision(taskId, cardId, kind, actionId, actionLabel);
-  applyEnvelope(env);
+  try {
+    const env = await kerbApi.resolveDecision(taskId, cardId, kind, actionId, actionLabel);
+    applyEnvelope(env);
+  } catch (err) {
+    showActionError(err);
+  }
 }
 
 export function getTaskDiffFiles(taskId: string): DiffFileSnapshot[] {
@@ -544,12 +755,12 @@ export async function openDiffDrawer(taskId: string, fileIdx = 0): Promise<void>
     drawerCheckpoint: null,
     draftCommentLine: null,
   });
-  if (existing.length === 0) {
+  if (appStore.mode === "live" && existing.length === 0) {
     try {
       const live = await kerbApi.getTaskLiveDiff(taskId);
       setAppStore("drawerLiveFiles", live);
-    } catch {
-      // Demo task without real worktree
+    } catch (err) {
+      showActionError(err);
     }
   }
 }
@@ -567,12 +778,13 @@ export async function confirmPlanItems(
   projectId: string,
   items: import("../types/protocol").PlanTaskItem[],
   planId?: string,
-): Promise<void> {
+): Promise<Task[]> {
   const created = await kerbApi.confirmDispatchPlan(projectId, items, planId);
   for (const t of created) {
     upsertTask(t);
     await ensureTaskDetail(t.id);
   }
+  return created;
 }
 
 export async function cancelPlan(
@@ -657,9 +869,13 @@ export async function removeReviewComment(taskId: string, commentId: string): Pr
 }
 
 export async function submitAllReviewComments(taskId: string): Promise<void> {
-  const env = await kerbApi.submitReviewComments(taskId);
-  applyEnvelope(env);
-  closeDiffDrawer();
+  try {
+    const env = await kerbApi.submitReviewComments(taskId);
+    applyEnvelope(env);
+    closeDiffDrawer();
+  } catch (err) {
+    showActionError(err);
+  }
 }
 
 export function openMergeModal(taskId: string): void {
@@ -674,7 +890,7 @@ export async function confirmMergeTask(taskId: string): Promise<void> {
   const envs = await kerbApi.mergeTask(taskId);
   for (const env of envs) applyEnvelope(env);
   closeMergeModal();
-  selectCoordinator();
+  selectNextAttentionTask(taskId);
 }
 
 export async function addNewProject(repoPath: string): Promise<Project> {
@@ -727,19 +943,24 @@ export async function deleteProjectById(projectId: string): Promise<void> {
       if (draft.dispatchProjectId === projectId) {
         draft.dispatchProjectId = draft.projects[0]?.id ?? null;
       }
-      if (removedTaskIds.has(draft.activeId)) {
-        draft.activeId = "coordinator";
+      if (removedTaskIds.has(draft.activeId ?? "")) {
+        draft.activeId = null;
       }
     }),
   );
 }
 
 export async function cancelActiveTask(taskId: string): Promise<void> {
-  const env = await kerbApi.cancelTask(taskId);
-  applyEnvelope(env);
+  try {
+    const env = await kerbApi.cancelTask(taskId);
+    applyEnvelope(env);
+  } catch (err) {
+    showActionError(err);
+  }
 }
 
 export async function simulateAlert(kind = "blocked_quota", taskId?: string): Promise<void> {
+  if (appStore.mode !== "demo") return;
   const fallbackTaskId =
     taskId ??
     visibleTasks().find((t) => t.state === "blocked" || t.state === "running")?.id ??

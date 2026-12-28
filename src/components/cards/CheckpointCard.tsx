@@ -1,18 +1,17 @@
 import { createSignal, Show } from "solid-js";
-import { openCheckpointDiff, rollbackToCheckpoint } from "../../store/appStore";
-import { formatMB, type CheckpointCreatedPayload } from "../../types/protocol";
+import { appStore, openCheckpointDiff, rollbackToCheckpoint } from "../../store/appStore";
+import type { CheckpointCreatedPayload } from "../../types/protocol";
+import { HoldConfirmButton } from "../ui/HoldConfirmButton";
 
 export function CheckpointCard(props: {
   taskId: string;
   index: number;
   payload: CheckpointCreatedPayload;
 }) {
-  const [confirming, setConfirming] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [notice, setNotice] = createSignal<string | null>(null);
 
   const num = () => props.payload.sequence_num ?? props.index;
-  const shortOid = () => props.payload.git_tree_oid.slice(0, 11);
 
   const handleDiff = async () => {
     setBusy(true);
@@ -21,7 +20,7 @@ export function CheckpointCard(props: {
       await openCheckpointDiff(
         props.taskId,
         props.payload.checkpoint_id,
-        `CP #${num()} · ${props.payload.label}`,
+        `快照 #${num()} · ${props.payload.label}`,
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
@@ -35,7 +34,6 @@ export function CheckpointCard(props: {
     setNotice(null);
     try {
       await rollbackToCheckpoint(props.taskId, props.payload.checkpoint_id);
-      setConfirming(false);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -47,63 +45,32 @@ export function CheckpointCard(props: {
     <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
       <div class="checkpoint">
         <div class="cp-left">
-          <span class="cp-tag">◈ CP #{num()}</span>
-          <strong>{props.payload.label}</strong>
-          <span style={{ color: "var(--text-secondary)" }}>
-            {shortOid()} · {props.payload.changed_files_count} files · +
-            {formatMB(props.payload.disk_delta_bytes)}
+          <span class="cp-tag">快照 #{num()}</span>
+          <span style={{ color: "var(--text-primary)", "font-weight": "500" }}>
+            {props.payload.label}
+          </span>
+          <span style={{ color: "var(--text-muted)", "font-size": "11px" }}>
+            {props.payload.changed_files_count} 个文件
           </span>
         </div>
-        <div style={{ display: "flex", gap: "6px" }}>
+        <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
           <button
-            class="btn ghost"
-            disabled={busy()}
+            class="btn ghost sm"
+            disabled={busy() || appStore.mode === "demo"}
             onClick={() => void handleDiff()}
-            title="查看与上个快照节点的 Diff"
           >
-            Diff
+            差异
           </button>
-          <Show
-            when={confirming()}
-            fallback={
-              <button
-                class="btn ghost"
-                disabled={busy()}
-                onClick={() => {
-                  setNotice(null);
-                  setConfirming(true);
-                }}
-              >
-                回退
-              </button>
-            }
-          >
-            <button
-              class="btn danger"
-              disabled={busy()}
-              onClick={() => void handleRollback()}
-            >
-              确认回退
-            </button>
-            <button
-              class="btn ghost"
-              disabled={busy()}
-              onClick={() => setConfirming(false)}
-            >
-              取消
-            </button>
-          </Show>
+          <HoldConfirmButton
+            label="长按回退"
+            holdingLabel="松开取消…"
+            disabled={busy() || appStore.mode === "demo"}
+            onConfirm={() => handleRollback()}
+          />
         </div>
       </div>
       <Show when={notice()}>
-        <div
-          class="mono"
-          style={{
-            "font-size": "11px",
-            color: "var(--sig-quota)",
-            "padding-left": "4px",
-          }}
-        >
+        <div style={{ "font-size": "11.5px", color: "var(--sig-quota)", "padding-left": "4px" }}>
           {notice()}
         </div>
       </Show>

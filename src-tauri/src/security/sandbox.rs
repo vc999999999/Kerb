@@ -6,7 +6,13 @@ use std::path::{Path, PathBuf};
 fn sanitize_cache_key(raw: &str) -> String {
     let key: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .take(40)
         .collect();
     if key.is_empty() {
@@ -80,16 +86,25 @@ pub fn build_cache_env(worktree_path: &Path, enabled: bool) -> Vec<(String, Stri
 /// under `/Users` (and general paths) except the task's Worktree, caches, and temp dirs.
 pub fn build_macos_seatbelt_profile(worktree_path: &Path) -> String {
     let wt = std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
-    let wt_esc = wt.to_string_lossy().replace('"', "\\\"");
-    let kerb_home = expand_tilde("~/.kerb");
-    let kerb_esc = kerb_home.to_string_lossy().replace('"', "\\\"");
+    let wt_esc = wt
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let kerb_home = expand_tilde("~/.kerb/caches");
+    let kerb_esc = kerb_home
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let opencode_home = expand_tilde("~/.opencode");
-    let oc_esc = opencode_home.to_string_lossy().replace('"', "\\\"");
+    let oc_esc = opencode_home
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
 
     format!(
         "(version 1)\n\
          (allow default)\n\
-         (deny file-write* (subpath \"/Users\"))\n\
+         (deny file-write*)\n\
          (allow file-write*\n\
            (subpath \"{wt_esc}\")\n\
            (subpath \"{kerb_esc}\")\n\
@@ -114,9 +129,6 @@ pub fn wrap_with_macos_sandbox(
         return (program, args);
     }
     let sandbox_bin = PathBuf::from("/usr/bin/sandbox-exec");
-    if !sandbox_bin.is_file() {
-        return (program, args);
-    }
     let profile = build_macos_seatbelt_profile(worktree_path);
     let mut wrapped = vec![
         "-p".to_string(),
@@ -150,14 +162,16 @@ mod tests {
         assert!(env.iter().any(|(k, _)| k == "PNPM_STORE_DIR"));
         assert!(env.iter().any(|(k, _)| k == "pnpm_config_store_dir"));
         assert!(env.iter().any(|(k, _)| k == "UV_CACHE_DIR"));
-        assert!(env.iter().any(|(k, v)| k == "UV_LINK_MODE" && v == "hardlink"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "UV_LINK_MODE" && v == "hardlink"));
 
         let isolated = build_cache_env_for_project(&dir, "proj-alpha", true, "isolated");
         assert!(!isolated.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"));
         assert!(build_cache_env(&dir, false).is_empty());
 
         let profile = build_macos_seatbelt_profile(&dir);
-        assert!(profile.contains("(deny file-write* (subpath \"/Users\"))"));
+        assert!(profile.contains("(deny file-write*)"));
         assert!(profile.contains(&dir.file_name().unwrap().to_string_lossy().to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);

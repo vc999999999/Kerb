@@ -7,10 +7,14 @@ import {
   saveProjectAdapterOverride,
   saveProjectAndGlobalSettings,
   setAppStore,
+  toggleTheme,
 } from "../store/appStore";
 import { formatMB } from "../types/protocol";
 
+type SettingsTab = "general" | "safety" | "project";
+
 export function SettingsModal() {
+  const [tab, setTab] = createSignal<SettingsTab>("general");
   const [selectedProjectId, setSelectedProjectId] = createSignal("");
   const [instructions, setInstructions] = createSignal("");
   const [adapterOverride, setAdapterOverride] = createSignal("");
@@ -19,6 +23,7 @@ export function SettingsModal() {
   const [opencodeBin, setOpencodeBin] = createSignal("");
   const [claudeBin, setClaudeBin] = createSignal("");
   const [codexBin, setCodexBin] = createSignal("");
+  const [showBinOverrides, setShowBinOverrides] = createSignal(false);
   const [shareCaches, setShareCaches] = createSignal(true);
   const [cargoStrategy, setCargoStrategy] = createSignal<"shared" | "isolated">("shared");
   const [macosSandbox, setMacosSandbox] = createSignal(false);
@@ -35,17 +40,24 @@ export function SettingsModal() {
   createEffect(() => {
     if (appStore.settingsModalOpen) {
       const proj = effectiveDispatchProject() ?? appStore.projects[0];
+      setTab("general");
       setSelectedProjectId(proj?.id ?? "");
       setInstructions(proj?.coordinator_instructions ?? "");
       setAdapterOverride(proj?.adapter_override ?? "");
       setModelLabel(
-        appStore.globalSettings?.model_label ??
-          "全局统一配置 (OpenCode CLI 默认)",
+        appStore.globalSettings?.model_label ?? "全局默认配置",
       );
       setDefaultAdapter(appStore.globalSettings?.default_adapter ?? "opencode");
       setOpencodeBin(appStore.globalSettings?.opencode_bin ?? "");
       setClaudeBin(appStore.globalSettings?.claude_bin ?? "");
       setCodexBin(appStore.globalSettings?.codex_bin ?? "");
+      setShowBinOverrides(
+        Boolean(
+          appStore.globalSettings?.opencode_bin ||
+            appStore.globalSettings?.claude_bin ||
+            appStore.globalSettings?.codex_bin,
+        ),
+      );
       setShareCaches(appStore.globalSettings?.share_package_caches ?? true);
       setCargoStrategy(appStore.globalSettings?.cargo_target_strategy ?? "shared");
       setMacosSandbox(appStore.globalSettings?.macos_sandbox_enabled ?? false);
@@ -68,15 +80,16 @@ export function SettingsModal() {
   };
 
   const handleSave = async () => {
-    const pid = selectedProjectId() || appStore.projects[0]?.id;
-    if (!pid) return;
+    const pid = selectedProjectId() || appStore.projects[0]?.id || null;
     setSaving(true);
     setErrorMsg(null);
     try {
-      await saveProjectAdapterOverride(
-        pid,
-        adapterOverride().trim() ? adapterOverride().trim() : null,
-      );
+      if (pid) {
+        await saveProjectAdapterOverride(
+          pid,
+          adapterOverride().trim() ? adapterOverride().trim() : null,
+        );
+      }
       await saveProjectAndGlobalSettings(pid, instructions(), {
         model_label: modelLabel(),
         opencode_bin: opencodeBin(),
@@ -121,34 +134,20 @@ export function SettingsModal() {
     try {
       const report = await kerbApi.compactColdEvents(30);
       setMaintNotice(
-        `冷数据压缩完成：裁剪 ${report.compacted_events} 条旧工具批明细，节约 ${Math.round(report.saved_bytes / 1024)} KB。`,
+        `已压缩 ${report.compacted_events} 条旧工具记录，节约 ${Math.round(report.saved_bytes / 1024)} KB。`,
       );
     } catch (err) {
       setMaintNotice(`压缩失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
-  const fieldStyle = {
-    width: "100%",
-    padding: "6px 9px",
-    background: "var(--bg-canvas)",
-    border: "1px solid var(--border-strong)",
-    color: "var(--text-primary)",
-    "font-family": "var(--font-mono)",
-    "font-size": "12px",
-    outline: "none",
-  };
-
-  const labelStyle = {
-    "font-family": "var(--font-mono)",
-    "font-size": "10.5px",
-    color: "var(--text-secondary)",
-    "text-transform": "uppercase" as const,
-  };
-
   const firstRt = () => {
     const p = projectById(selectedProjectId()) ?? appStore.projects[0];
-    return p ? appStore.runtimeStatuses[p.id] : undefined;
+    return (
+      (p ? appStore.runtimeStatuses[p.id] : undefined) ??
+      appStore.defaultRuntimeStatus ??
+      undefined
+    );
   };
 
   return (
@@ -159,275 +158,351 @@ export function SettingsModal() {
           if (e.target === e.currentTarget) setAppStore("settingsModalOpen", false);
         }}
       >
-        <div
-          class="modal"
-          style={{
-            "border-color": "var(--border-focus)",
-            width: "min(620px, 94vw)",
-            "max-height": "90vh",
-            "overflow-y": "auto",
-          }}
-        >
-          <div class="mono" style={{ "font-weight": "700" }}>
-            [COORDINATOR // ADAPTERS // SECURITY // MAINTENANCE]
+        <div class="modal" style={{ width: "min(580px, 94vw)" }}>
+          <div class="modal-header">
+            <h2 class="modal-title">设置</h2>
+            <button
+              class="btn ghost sm"
+              onClick={() => setAppStore("settingsModalOpen", false)}
+            >
+              关闭 <span class="kbd">ESC</span>
+            </button>
           </div>
 
-          <Show when={appStore.projects.length > 0}>
-            <div style={{ display: "grid", "grid-template-columns": "1fr 180px", gap: "8px" }}>
-              <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-                <span style={labelStyle}>目标项目（按项目独立保存主控指令）</span>
-                <select
-                  value={selectedProjectId()}
-                  onChange={(e) => handleProjectChange(e.currentTarget.value)}
-                  style={fieldStyle}
-                >
-                  <For each={appStore.projects}>
-                    {(p) => <option value={p.id}>{p.name} ({p.repo_path})</option>}
-                  </For>
-                </select>
+          <div class="settings-tabs" role="tablist">
+            <button
+              class={`settings-tab ${tab() === "general" ? "active" : ""}`}
+              onClick={() => setTab("general")}
+            >
+              常规与 CLI
+            </button>
+            <button
+              class={`settings-tab ${tab() === "safety" ? "active" : ""}`}
+              onClick={() => setTab("safety")}
+            >
+              配额与安全
+            </button>
+            <button
+              class={`settings-tab ${tab() === "project" ? "active" : ""}`}
+              onClick={() => setTab("project")}
+            >
+              项目与维护
+            </button>
+          </div>
+
+          <Show when={tab() === "general"}>
+            <div class="settings-pane">
+              <div style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "10px" }}>
+                <div class="field">
+                  <label class="field-label">默认 Agent CLI</label>
+                  <select
+                    class="field-select"
+                    value={defaultAdapter()}
+                    onChange={(e) =>
+                      setDefaultAdapter(
+                        e.currentTarget.value as "opencode" | "claude_code" | "codex",
+                      )
+                    }
+                  >
+                    <option value="opencode">
+                      OpenCode ACP {firstRt()?.opencode_available ? "（已就绪）" : "（未检测到）"}
+                    </option>
+                    <option value="claude_code">
+                      Claude Code {firstRt()?.claude_available ? "（已就绪）" : "（未检测到）"}
+                    </option>
+                    <option value="codex">
+                      Codex CLI {firstRt()?.codex_available ? "（已就绪）" : "（未检测到）"}
+                    </option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label class="field-label">界面外观</label>
+                  <button
+                    type="button"
+                    class="btn"
+                    style={{ "justify-content": "space-between", padding: "7px 10px" }}
+                    onClick={toggleTheme}
+                  >
+                    <span>{appStore.theme === "carbon" ? "深色（Carbon）" : "浅色（Paper）"}</span>
+                    <span style={{ color: "var(--text-muted)", "font-size": "11px" }}>切换</span>
+                  </button>
+                </div>
               </div>
-              <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-                <span style={labelStyle}>项目 Adapter 覆盖</span>
-                <select
-                  value={adapterOverride()}
-                  onChange={(e) => setAdapterOverride(e.currentTarget.value)}
-                  style={fieldStyle}
+
+              <div class="field">
+                <label class="field-label">模型配置备注</label>
+                <input
+                  class="field-input"
+                  type="text"
+                  value={modelLabel()}
+                  onInput={(e) => setModelLabel(e.currentTarget.value)}
+                  placeholder="沿用 CLI 自身配置"
+                />
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  class="timeline-toggle"
+                  onClick={() => setShowBinOverrides((v) => !v)}
                 >
-                  <option value="">跟随全局默认</option>
-                  <option value="opencode">OpenCode ACP</option>
-                  <option value="claude_code">Claude Code</option>
-                  <option value="codex">Codex CLI</option>
-                </select>
+                  <span>{showBinOverrides() ? "▾" : "▸"}</span>
+                  <span>自定义 CLI 可执行文件路径（可选）</span>
+                </button>
+                <Show when={showBinOverrides()}>
+                  <div
+                    style={{
+                      display: "grid",
+                      "grid-template-columns": "1fr",
+                      gap: "8px",
+                      "margin-top": "8px",
+                    }}
+                  >
+                    <div class="field">
+                      <label class="field-label">OpenCode 绝对路径</label>
+                      <input
+                        class="field-input mono"
+                        type="text"
+                        value={opencodeBin()}
+                        onInput={(e) => setOpencodeBin(e.currentTarget.value)}
+                        placeholder="留空则自动探测"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">Claude CLI 绝对路径</label>
+                      <input
+                        class="field-input mono"
+                        type="text"
+                        value={claudeBin()}
+                        onInput={(e) => setClaudeBin(e.currentTarget.value)}
+                        placeholder="留空则自动探测"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">Codex CLI 绝对路径</label>
+                      <input
+                        class="field-input mono"
+                        type="text"
+                        value={codexBin()}
+                        onInput={(e) => setCodexBin(e.currentTarget.value)}
+                        placeholder="留空则自动探测"
+                      />
+                    </div>
+                  </div>
+                </Show>
               </div>
             </div>
           </Show>
 
-          <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-            <span style={labelStyle}>项目主控指令（自动注入新派发的 Worker 任务）</span>
-            <textarea
-              rows={2}
-              value={instructions()}
-              onInput={(e) => setInstructions(e.currentTarget.value)}
-              style={{
-                ...fieldStyle,
-                "font-family": "var(--font-sans)",
-                resize: "vertical",
-              }}
-              placeholder="例如：优先复用已有 helper；保持改动最小；汇报限 3 句以内。"
-            />
-          </div>
-
-          <div style={{ display: "grid", "grid-template-columns": "180px 1fr", gap: "8px" }}>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-              <span style={labelStyle}>全局默认 Adapter</span>
-              <select
-                value={defaultAdapter()}
-                onChange={(e) =>
-                  setDefaultAdapter(e.currentTarget.value as "opencode" | "claude_code" | "codex")
-                }
-                style={fieldStyle}
-              >
-                <option value="opencode">
-                  OpenCode ACP {firstRt()?.opencode_available ? "✓" : "✗"}
-                </option>
-                <option value="claude_code">
-                  Claude Code {firstRt()?.claude_available ? "✓" : "✗"}
-                </option>
-                <option value="codex">
-                  Codex CLI {firstRt()?.codex_available ? "✓" : "✗"}
-                </option>
-              </select>
-            </div>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-              <span style={labelStyle}>全局统一模型标签</span>
-              <input
-                type="text"
-                value={modelLabel()}
-                onInput={(e) => setModelLabel(e.currentTarget.value)}
-                style={fieldStyle}
-              />
-            </div>
-          </div>
-
-          <div style={{ display: "grid", "grid-template-columns": "repeat(3, 1fr)", gap: "8px" }}>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-              <span style={labelStyle}>OpenCode 路径覆盖</span>
-              <input
-                type="text"
-                value={opencodeBin()}
-                onInput={(e) => setOpencodeBin(e.currentTarget.value)}
-                style={fieldStyle}
-                placeholder="自动探测"
-              />
-            </div>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-              <span style={labelStyle}>Claude CLI 路径覆盖</span>
-              <input
-                type="text"
-                value={claudeBin()}
-                onInput={(e) => setClaudeBin(e.currentTarget.value)}
-                style={fieldStyle}
-                placeholder="自动探测"
-              />
-            </div>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-              <span style={labelStyle}>Codex CLI 路径覆盖</span>
-              <input
-                type="text"
-                value={codexBin()}
-                onInput={(e) => setCodexBin(e.currentTarget.value)}
-                style={fieldStyle}
-                placeholder="自动探测"
-              />
-            </div>
-          </div>
-
-          <div style={{ display: "grid", "grid-template-columns": "repeat(3, 1fr)", gap: "8px" }}>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-              <span style={labelStyle}>磁盘软配额 (MB)</span>
-              <input
-                type="number"
-                min={64}
-                value={diskMB()}
-                onInput={(e) => setDiskMB(Number(e.currentTarget.value))}
-                style={fieldStyle}
-              />
-            </div>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-              <span style={labelStyle}>命令超时 (秒)</span>
-              <input
-                type="number"
-                min={10}
-                value={timeoutSecs()}
-                onInput={(e) => setTimeoutSecs(Number(e.currentTarget.value))}
-                style={fieldStyle}
-              />
-            </div>
-            <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-              <span style={labelStyle}>连续报错熔断 (次)</span>
-              <input
-                type="number"
-                min={1}
-                value={maxErrors()}
-                onInput={(e) => setMaxErrors(Number(e.currentTarget.value))}
-                style={fieldStyle}
-              />
-            </div>
-          </div>
-
-          <div
-            class="code-box"
-            style={{
-              display: "flex",
-              "flex-direction": "column",
-              gap: "8px",
-              "font-size": "11.5px",
-            }}
-          >
-            <label style={{ display: "flex", gap: "8px", "align-items": "center", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={shareCaches()}
-                onChange={(e) => setShareCaches(e.currentTarget.checked)}
-              />
-              <span>启用依赖缓存复用（共享 CARGO_TARGET_DIR / pnpm store / UV_CACHE_DIR）</span>
-            </label>
-            <label style={{ display: "flex", gap: "8px", "align-items": "center", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={macosSandbox()}
-                onChange={(e) => setMacosSandbox(e.currentTarget.checked)}
-              />
-              <span>实验性：启用 macOS sandbox-exec 写权限隔离（仅限 Worktree / tmp）</span>
-            </label>
-            <div style={{ display: "grid", "grid-template-columns": "220px 1fr", gap: "8px", "margin-top": "4px" }}>
-              <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-                <span style={labelStyle}>CARGO_TARGET_DIR 策略</span>
-                <select
-                  value={cargoStrategy()}
-                  onChange={(e) =>
-                    setCargoStrategy(e.currentTarget.value as "shared" | "isolated")
-                  }
-                  style={fieldStyle}
-                >
-                  <option value="shared">按项目共享 target 缓存（省 80% 磁盘）</option>
-                  <option value="isolated">独立目录（隔离最稳）</option>
-                </select>
+          <Show when={tab() === "safety"}>
+            <div class="settings-pane">
+              <div style={{ display: "grid", "grid-template-columns": "repeat(3, 1fr)", gap: "10px" }}>
+                <div class="field">
+                  <label class="field-label">磁盘软上限 (MB)</label>
+                  <input
+                    class="field-input mono"
+                    type="number"
+                    min={64}
+                    value={diskMB()}
+                    onInput={(e) => setDiskMB(Number(e.currentTarget.value))}
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label">单命令超时 (秒)</label>
+                  <input
+                    class="field-input mono"
+                    type="number"
+                    min={10}
+                    value={timeoutSecs()}
+                    onInput={(e) => setTimeoutSecs(Number(e.currentTarget.value))}
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label">连续报错熔断 (次)</label>
+                  <input
+                    class="field-input mono"
+                    type="number"
+                    min={1}
+                    value={maxErrors()}
+                    onInput={(e) => setMaxErrors(Number(e.currentTarget.value))}
+                  />
+                </div>
               </div>
-              <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-                <span style={labelStyle}>自定义 Vault Guard 拦截规则（逗号分隔）</span>
-                <input
-                  type="text"
-                  value={customVault()}
-                  onInput={(e) => setCustomVault(e.currentTarget.value)}
-                  style={fieldStyle}
-                  placeholder="例如：kubectl delete, terraform destroy"
-                />
-              </div>
-            </div>
-            <div style={{ display: "grid", "grid-template-columns": "220px 1fr", gap: "8px", "margin-top": "4px" }}>
-              <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-                <span style={labelStyle}>工作区隔离模式</span>
+
+              <div class="field">
+                <label class="field-label">工作区隔离模式</label>
                 <select
+                  class="field-select"
                   value={workspaceMode()}
                   onChange={(e) =>
                     setWorkspaceMode(e.currentTarget.value as "worktree" | "direct")
                   }
-                  style={fieldStyle}
                 >
-                  <option value="worktree">默认独立 Worktree 隔离</option>
-                  <option value="direct">单任务直连主目录（并行自动切 Worktree）</option>
+                  <option value="worktree">始终为任务创建独立 Worktree（推荐）</option>
+                  <option value="direct">单任务直连主目录（并行时自动切 Worktree）</option>
                 </select>
               </div>
-              <div style={{ display: "flex", "flex-direction": "column", gap: "4px" }}>
-                <span style={labelStyle}>Worktree 初始化 Setup Hook（失败自动回滚）</span>
+
+              <div class="field">
+                <label class="field-label">自定义高危拦截关键词（逗号分隔）</label>
                 <input
+                  class="field-input mono"
                   type="text"
-                  value={setupCommand()}
-                  onInput={(e) => setSetupCommand(e.currentTarget.value)}
-                  style={fieldStyle}
-                  placeholder='例如：cp "$KERB_ROOT_PATH/.env" . 2>/dev/null || true'
+                  value={customVault()}
+                  onInput={(e) => setCustomVault(e.currentTarget.value)}
+                  placeholder="例如：kubectl delete, terraform destroy"
                 />
               </div>
-            </div>
-          </div>
 
-          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
-            <button class="btn ghost" onClick={() => void handleCleanOrphans()}>
-              扫描并清理孤儿 Worktree
-            </button>
-            <button class="btn ghost" onClick={() => void handleCompactCold()}>
-              压缩 30 天冷事件明细
-            </button>
-            <Show when={maintNotice()}>
-              <span class="mono" style={{ "font-size": "11px", color: "var(--sig-done)" }}>
-                {maintNotice()}
-              </span>
-            </Show>
-          </div>
-
-          <Show when={errorMsg()}>
-            <div
-              class="mono"
-              style={{ "font-size": "11px", color: "var(--sig-blocked)" }}
-            >
-              ERR: {errorMsg()}
+              <label
+                style={{
+                  display: "flex",
+                  gap: "8px",
+                  "align-items": "center",
+                  cursor: "pointer",
+                  "font-size": "12.5px",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={macosSandbox()}
+                  onChange={(e) => setMacosSandbox(e.currentTarget.checked)}
+                />
+                <span>实验性：启用 macOS sandbox-exec 写隔离（仅允许写当前 Worktree 与 /tmp）</span>
+              </label>
             </div>
           </Show>
 
-          <div style={{ display: "flex", "justify-content": "flex-end", gap: "8px" }}>
+          <Show when={tab() === "project"}>
+            <div class="settings-pane">
+              <Show
+                when={appStore.projects.length > 0}
+                fallback={
+                  <div style={{ "font-size": "12.5px", color: "var(--text-muted)" }}>
+                    尚未添加仓库。添加本地 Git 仓库后可单独配置项目指令与覆盖 Adapter。
+                  </div>
+                }
+              >
+                <div style={{ display: "grid", "grid-template-columns": "1fr 160px", gap: "10px" }}>
+                  <div class="field">
+                    <label class="field-label">选择仓库</label>
+                    <select
+                      class="field-select"
+                      value={selectedProjectId()}
+                      onChange={(e) => handleProjectChange(e.currentTarget.value)}
+                    >
+                      <For each={appStore.projects}>
+                        {(p) => <option value={p.id}>{p.name}</option>}
+                      </For>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label">覆盖默认 CLI</label>
+                    <select
+                      class="field-select"
+                      value={adapterOverride()}
+                      onChange={(e) => setAdapterOverride(e.currentTarget.value)}
+                    >
+                      <option value="">跟随全局</option>
+                      <option value="opencode">OpenCode</option>
+                      <option value="claude_code">Claude Code</option>
+                      <option value="codex">Codex CLI</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field-label">仓库附加约束（自动附带给该仓库的新任务）</label>
+                  <textarea
+                    class="field-textarea"
+                    rows={2}
+                    value={instructions()}
+                    onInput={(e) => setInstructions(e.currentTarget.value)}
+                    placeholder="例如：优先复用已有工具函数，保持改动最小并附带测试结果。"
+                  />
+                </div>
+              </Show>
+
+              <div class="field">
+                <label class="field-label">Worktree 依赖缓存策略</label>
+                <label
+                  style={{
+                    display: "flex",
+                    gap: "8px",
+                    "align-items": "center",
+                    cursor: "pointer",
+                    "font-size": "12.5px",
+                    color: "var(--text-secondary)",
+                    "margin-bottom": "4px",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={shareCaches()}
+                    onChange={(e) => setShareCaches(e.currentTarget.checked)}
+                  />
+                  <span>复用宿主机 pnpm store / UV_CACHE_DIR / Cargo target</span>
+                </label>
+                <select
+                  class="field-select"
+                  value={cargoStrategy()}
+                  onChange={(e) =>
+                    setCargoStrategy(e.currentTarget.value as "shared" | "isolated")
+                  }
+                >
+                  <option value="shared">Cargo 按项目共享 target 缓存（节省磁盘）</option>
+                  <option value="isolated">Cargo 独立目录（完全隔离）</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label class="field-label">可信初始化程序（仓库外绝对路径，可选）</label>
+                <input
+                  class="field-input mono"
+                  type="text"
+                  value={setupCommand()}
+                  onInput={(e) => setSetupCommand(e.currentTarget.value)}
+                  placeholder="例如：~/.local/bin/kerb-setup"
+                />
+              </div>
+
+              <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap", "align-items": "center" }}>
+                <button class="btn sm" onClick={() => void handleCleanOrphans()}>
+                  清理孤儿 Worktree
+                </button>
+                <button class="btn sm" onClick={() => void handleCompactCold()}>
+                  压缩 30 天冷记录
+                </button>
+                <Show when={maintNotice()}>
+                  <span style={{ "font-size": "12px", color: "var(--sig-done)" }}>
+                    {maintNotice()}
+                  </span>
+                </Show>
+              </div>
+            </div>
+          </Show>
+
+          <Show when={errorMsg()}>
+            <div class="inline-error-box" role="alert">
+              {errorMsg()}
+            </div>
+          </Show>
+
+          <div class="modal-footer">
             <button
               class="btn ghost"
               onClick={() => setAppStore("settingsModalOpen", false)}
             >
-              取消 <span class="kbd">ESC</span>
+              取消
             </button>
             <button
               class="btn primary"
               disabled={saving()}
               onClick={() => void handleSave()}
             >
-              {saving() ? "保存中..." : "保存并持久化"}
+              {saving() ? "保存中..." : "保存设置"}
             </button>
           </div>
         </div>

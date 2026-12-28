@@ -63,7 +63,9 @@ pub fn summarize_acceptance(
     let s3 = format!("占盘 {}。", format_bytes_short(diff.disk_usage_bytes));
 
     let reserved = s2.chars().count() + s3.chars().count() + 2;
-    let s1_budget = MAX_ACCEPTANCE_SUMMARY_CHARS.saturating_sub(reserved).max(20);
+    let s1_budget = MAX_ACCEPTANCE_SUMMARY_CHARS
+        .saturating_sub(reserved)
+        .max(20);
 
     let s1 = {
         let compressed = first_sentences(assistant_text, 1, s1_budget);
@@ -98,10 +100,9 @@ pub async fn summarize_acceptance_async(
     test_status: &str,
 ) -> String {
     let fallback = summarize_acceptance(diff, assistant_text, test_status);
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        async { fallback.clone() },
-    )
+    match tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        fallback.clone()
+    })
     .await
     {
         Ok(res) => res,
@@ -188,8 +189,11 @@ mod tests {
         assert!(capped.chars().count() <= MAX_ACCEPTANCE_SUMMARY_CHARS);
 
         let stderr = "info: compiling kerb\nerror[E0308]: mismatched types in token.rs\ninfo: done";
-        let (fail_sum, excerpt) =
-            summarize_failure("任务执行中断。", stderr, &["cargo test: exit 101".to_string()]);
+        let (fail_sum, excerpt) = summarize_failure(
+            "任务执行中断。",
+            stderr,
+            &["cargo test: exit 101".to_string()],
+        );
         assert!(fail_sum.contains("mismatched types"));
         assert!(excerpt.contains("cargo test: exit 101"));
     }

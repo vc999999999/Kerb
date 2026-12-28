@@ -1,215 +1,156 @@
 import { For, Show } from "solid-js";
 import {
-  activeProject,
   appStore,
+  openNewConversation,
   projectName,
   scopedTasks,
-  selectCoordinator,
   selectTask,
   setAppStore,
 } from "../store/appStore";
 import { formatMB, type Task } from "../types/protocol";
 
+function reasonText(task: Task): string {
+  if (task.blocked_kind === "quota") return "占盘超限";
+  if (task.blocked_kind === "permission") return "请求授权";
+  if (task.blocked_kind === "question") return "等待确认";
+  if (task.stage.includes("重启中断")) return "重启中断";
+  if (task.stage.includes("冲突")) return "合并冲突";
+  if (task.state === "failed") return "执行失败";
+  if (task.state === "done") return "待审阅";
+  if (task.state === "reviewing") return "按批注修改";
+  if (task.state === "queued") return "排队中";
+  if (task.state === "merged") return "已合并";
+  if (task.state === "archived") return "已归档";
+  return task.stage || "运行中";
+}
+
 export function Sidebar() {
   const showProjectTag = () =>
     appStore.activeProjectId === "all" && appStore.projects.length > 1;
 
-  const needDecision = () =>
+  const needYou = () =>
     scopedTasks().filter((t) => t.state === "blocked" || t.state === "failed");
+  const ready = () => scopedTasks().filter((t) => t.state === "done");
   const running = () =>
     scopedTasks().filter(
       (t) =>
         t.state === "queued" || t.state === "running" || t.state === "reviewing",
     );
-  const readyAccept = () => scopedTasks().filter((t) => t.state === "done");
   const archived = () =>
     scopedTasks().filter((t) => t.state === "merged" || t.state === "archived");
 
-  const decisionPillClass = (t: Task) => {
+  const dotClass = (t: Task) => {
     if (t.blocked_kind === "quota") return "quota";
     if (t.state === "failed") return "failed";
-    return t.blocked_kind ?? "blocked";
+    if (t.state === "blocked") return t.blocked_kind ?? "blocked";
+    if (t.state === "done") return "done";
+    return "running dot-pulse";
   };
-
-  const decisionPillText = (t: Task) => t.blocked_kind ?? t.state;
 
   return (
     <aside class="sidebar">
       <div class="sidebar-scroll">
-        {/* 01 // NEED DECISION */}
-        <div class="group-header alert">
-          <span>01 // NEED DECISION</span>
-          <span class="group-count">{needDecision().length}</span>
-        </div>
-        <Show
-          when={needDecision().length > 0}
-          fallback={<div class="group-empty">暂无阻塞或报错任务</div>}
+        <button
+          class={`new-chat-btn ${appStore.activeId === null ? "active" : ""}`}
+          disabled={appStore.projects.length === 0 && appStore.mode === "demo"}
+          onClick={() => openNewConversation()}
         >
-          <For each={needDecision()}>
+          <span>+ 新会话</span>
+          <span class="kbd">⌘N</span>
+        </button>
+
+        {/* 需要你 (Needs You, first) */}
+        <Show when={needYou().length > 0}>
+          <div class="group-header alert">
+            <span>需要你</span>
+            <span class="group-count">{needYou().length}</span>
+          </div>
+          <For each={needYou()}>
             {(task) => (
               <div
-                class={`task-item ${appStore.activeId === task.id ? "active" : ""} ${task.unread_alert ? "unread" : ""}`}
+                class={`task-item-compact ${appStore.activeId === task.id ? "active" : ""}`}
                 onClick={() => void selectTask(task.id)}
               >
-                <div class="task-row-top">
-                  <span class="task-title">
-                    {task.unread_alert ? "● " : ""}
-                    {task.title}
-                  </span>
-                  <span class={`pill ${decisionPillClass(task)}`}>
-                    {decisionPillText(task)}
-                  </span>
+                <div class="task-row-line">
+                  <span class={`status-dot ${dotClass(task)}`} />
+                  <span class="task-title">{task.title}</span>
                 </div>
-                <div class="task-meta">
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      "align-items": "center",
-                      overflow: "hidden",
-                      "text-overflow": "ellipsis",
-                      "white-space": "nowrap",
-                    }}
-                  >
+                <div class="task-row-sub">
+                  <span class="task-row-reason">
                     <Show when={showProjectTag()}>
                       <span class="proj-tag">{projectName(task.project_id)}</span>
                     </Show>
-                    {task.muted ? "[MUTED] " : ""}
-                    {task.stage}
+                    {task.muted ? "已静音 · " : ""}
+                    {reasonText(task)}
                   </span>
-                  <span>{formatMB(task.disk_usage_bytes)}</span>
                 </div>
               </div>
             )}
           </For>
         </Show>
 
-        {/* 02 // RUNNING (MUTED) */}
+        {/* 待验收 (Ready) */}
+        <Show when={ready().length > 0}>
+          <div class="group-header accept">
+            <span>待验收</span>
+            <span class="group-count">{ready().length}</span>
+          </div>
+          <For each={ready()}>
+            {(task) => (
+              <div
+                class={`task-item-compact ${appStore.activeId === task.id ? "active" : ""}`}
+                onClick={() => void selectTask(task.id)}
+              >
+                <div class="task-row-line">
+                  <span class="status-dot done" />
+                  <span class="task-title">{task.title}</span>
+                </div>
+                <div class="task-row-sub">
+                  <span class="task-row-reason">
+                    <Show when={showProjectTag()}>
+                      <span class="proj-tag">{projectName(task.project_id)}</span>
+                    </Show>
+                    {reasonText(task)}
+                  </span>
+                  <span class="task-row-meta">{formatMB(task.disk_usage_bytes)}</span>
+                </div>
+              </div>
+            )}
+          </For>
+        </Show>
+
+        {/* 运行中 (Visibly alive at low contrast) */}
         <div
           class="group-header"
           onClick={() => setAppStore("runningCollapsed", (v) => !v)}
         >
           <span>
-            {appStore.runningCollapsed ? "▶" : "▼"} 02 // RUNNING (MUTED)
+            {appStore.runningCollapsed ? "▸" : "▾"} 运行中
           </span>
           <span class="group-count">{running().length}</span>
         </div>
         <Show when={!appStore.runningCollapsed}>
           <Show
             when={running().length > 0}
-            fallback={<div class="group-empty">无后台运行任务</div>}
+            fallback={<div class="group-empty">暂无后台运行分身</div>}
           >
             <For each={running()}>
               {(task) => (
                 <div
-                  class={`task-item ${appStore.activeId === task.id ? "active" : ""}`}
+                  class={`task-item-compact ${appStore.activeId === task.id ? "active" : ""}`}
                   onClick={() => void selectTask(task.id)}
                 >
-                  <div class="task-row-top">
+                  <div class="task-row-line">
+                    <span class={`status-dot ${dotClass(task)}`} />
                     <span class="task-title muted-text">{task.title}</span>
-                    <span class={`pill ${task.state}`}>{task.state}</span>
                   </div>
-                  <div class="task-meta">
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        "align-items": "center",
-                        overflow: "hidden",
-                        "text-overflow": "ellipsis",
-                        "white-space": "nowrap",
-                      }}
-                    >
+                  <div class="task-row-sub">
+                    <span class="task-row-reason">
                       <Show when={showProjectTag()}>
                         <span class="proj-tag">{projectName(task.project_id)}</span>
                       </Show>
-                      {task.stage}
+                      {reasonText(task)}
                     </span>
-                    <span>{formatMB(task.disk_usage_bytes)}</span>
-                  </div>
-                </div>
-              )}
-            </For>
-          </Show>
-        </Show>
-
-        {/* 03 // READY TO ACCEPT */}
-        <div class="group-header accept">
-          <span>03 // READY TO ACCEPT</span>
-          <span class="group-count">{readyAccept().length}</span>
-        </div>
-        <Show
-          when={readyAccept().length > 0}
-          fallback={<div class="group-empty">暂无待验收任务</div>}
-        >
-          <For each={readyAccept()}>
-            {(task) => (
-              <div
-                class={`task-item done-item ${appStore.activeId === task.id ? "active" : ""}`}
-                onClick={() => void selectTask(task.id)}
-              >
-                <div class="task-row-top">
-                  <span class="task-title">{task.title}</span>
-                  <span class={`pill done`}>DONE</span>
-                </div>
-                <div class="task-meta">
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      "align-items": "center",
-                      overflow: "hidden",
-                      "text-overflow": "ellipsis",
-                      "white-space": "nowrap",
-                    }}
-                  >
-                    <Show when={showProjectTag()}>
-                      <span class="proj-tag">{projectName(task.project_id)}</span>
-                    </Show>
-                    {task.stage}
-                  </span>
-                  <span>{formatMB(task.disk_usage_bytes)}</span>
-                </div>
-              </div>
-            )}
-          </For>
-        </Show>
-
-        {/* 04 // ARCHIVE (Collapsed by default) */}
-        <Show when={archived().length > 0}>
-          <div
-            class="group-header"
-            onClick={() => setAppStore("archiveCollapsed", (v) => !v)}
-          >
-            <span>
-              {appStore.archiveCollapsed ? "▶" : "▼"} 04 // ARCHIVE
-            </span>
-            <span class="group-count">{archived().length}</span>
-          </div>
-          <Show when={!appStore.archiveCollapsed}>
-            <For each={archived()}>
-              {(task) => (
-                <div
-                  class={`task-item ${appStore.activeId === task.id ? "active" : ""}`}
-                  onClick={() => void selectTask(task.id)}
-                >
-                  <div class="task-row-top">
-                    <span class="task-title muted-text">{task.title}</span>
-                    <span class="pill running">{task.state}</span>
-                  </div>
-                  <div class="task-meta">
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        "align-items": "center",
-                        overflow: "hidden",
-                        "text-overflow": "ellipsis",
-                        "white-space": "nowrap",
-                      }}
-                    >
-                      <Show when={showProjectTag()}>
-                        <span class="proj-tag">{projectName(task.project_id)}</span>
-                      </Show>
-                      {task.stage}
-                    </span>
-                    <span>{formatMB(task.disk_usage_bytes)}</span>
                   </div>
                 </div>
               )}
@@ -218,26 +159,48 @@ export function Sidebar() {
         </Show>
       </div>
 
-      <div class="sidebar-footer">
-        <button
-          class={`coord-btn ${appStore.activeId === "coordinator" ? "active" : ""}`}
-          onClick={selectCoordinator}
-        >
-          <div>
-            <div class="mono" style={{ "font-size": "11.5px", "font-weight": "700" }}>
-              ★ COORDINATOR // 主控对话
-            </div>
-            <div
-              class="mono"
-              style={{ "font-size": "10.5px", color: "var(--text-secondary)" }}
-            >
-              {activeProject()
-                ? `聚焦: ${activeProject()!.name}`
-                : `跨项目调度 · ${appStore.projects.length} 个项目`}
-            </div>
-          </div>
-          <span class="kbd">0</span>
-        </button>
+      <div class="sidebar-bottom-bar">
+        <Show when={archived().length > 0}>
+          <button
+            class="sidebar-link-btn"
+            onClick={() => setAppStore("archiveCollapsed", (v) => !v)}
+          >
+            <span>
+              {appStore.archiveCollapsed ? "▸" : "▾"} 已归档
+            </span>
+            <span class="group-count">{archived().length}</span>
+          </button>
+          <Show when={!appStore.archiveCollapsed}>
+            <For each={archived()}>
+              {(task) => (
+                <div
+                  class={`task-item-compact ${appStore.activeId === task.id ? "active" : ""}`}
+                  onClick={() => void selectTask(task.id)}
+                >
+                  <div class="task-row-line">
+                    <span class="status-dot" style={{ opacity: "0.4" }} />
+                    <span class="task-title muted-text">{task.title}</span>
+                  </div>
+                  <div class="task-row-sub">
+                    <span class="task-row-reason">{reasonText(task)}</span>
+                  </div>
+                </div>
+              )}
+            </For>
+          </Show>
+        </Show>
+
+        <Show when={appStore.mode === "live"}>
+          <button
+            class="sidebar-link-btn"
+            onClick={() => setAppStore("repoModalOpen", true)}
+          >
+            <span>管理仓库</span>
+            <span style={{ color: "var(--text-muted)" }}>
+              {appStore.projects.length}
+            </span>
+          </button>
+        </Show>
       </div>
     </aside>
   );

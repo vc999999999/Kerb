@@ -21,13 +21,13 @@ export function ToastStack() {
             }}
           >
             <div class="toast-head">
-              <span>{toast.tag}</span>
-              <span>点击跳转 →</span>
+              <span>{toast.kind === "quota" ? "配额超限" : toast.kind === "permission" ? "需要授权" : "需要处理"}</span>
+              <span style={{ color: "var(--text-muted)" }}>查看 →</span>
             </div>
-            <div style={{ "font-size": "12.5px", "font-weight": "600" }}>
+            <div style={{ "font-size": "13px", "font-weight": "600" }}>
               {toast.title}
             </div>
-            <div style={{ "font-size": "11.5px", color: "var(--text-secondary)" }}>
+            <div style={{ "font-size": "12px", color: "var(--text-secondary)" }}>
               {toast.summary}
             </div>
           </div>

@@ -12,3 +12,7 @@ refs/t3code/
 *.db-wal
 *.db-shm
 .DS_Store
+
+*.db.lock
+*.db.bak-v*
+__pycache__/

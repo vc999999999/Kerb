@@ -1,0 +1,127 @@
+//! Ordered SQLite schema migration runner driven by `PRAGMA user_version`.
+//! Enforces atomic transaction upgrades and automatic `kerb.db.bak-v<N>` backup
+//! before upgrading any existing database.
+
+use rusqlite::Connection;
+use std::path::Path;
+
+const V001_INIT: &str = include_str!("v001_init.sql");
+const V003_COLD_INDEX: &str = include_str!("v003_cold_archive_index.sql");
+const V004_GRANTS: &str = include_str!("v004_protocol_v2_grants.sql");
+
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let sql = format!("PRAGMA table_info({table});");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    if !column_exists(conn, table, column)? {
+        let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition};");
+        conn.execute(&sql, [])?;
+    }
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn backup_db_file(conn: &Connection, db_path: &Path, current_version: i64) {
+    if !db_path.is_file() {
+        return;
+    }
+    let non_empty = db_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+    if !non_empty {
+        return;
+    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    let Some(file_name) = db_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let backup_name = format!("{file_name}.bak-v{current_version}");
+    let backup_path = db_path
+        .parent()
+        .map(|p| p.join(&backup_name))
+        .unwrap_or_else(|| std::path::PathBuf::from(&backup_name));
+    let _ = std::fs::copy(db_path, backup_path);
+}
+
+pub fn run_migrations(conn: &mut Connection) -> rusqlite::Result<i64> {
+    run_migrations_with_backup(conn, None)
+}
+
+pub fn run_migrations_with_backup(
+    conn: &mut Connection,
+    db_path: Option<&Path>,
+) -> rusqlite::Result<i64> {
+    let current_version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if current_version >= LATEST_SCHEMA_VERSION {
+        return Ok(current_version);
+    }
+
+    let has_tasks_table = table_exists(conn, "tasks")?;
+    if current_version > 0 || has_tasks_table {
+        if let Some(path) = db_path {
+            backup_db_file(conn, path, current_version);
+        }
+    }
+
+    let mut version = current_version;
+    let tx = conn.transaction()?;
+
+    if version < 1 {
+        tx.execute_batch(V001_INIT)?;
+        version = 1;
+        tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+    }
+
+    if version < 2 {
+        ensure_column(&tx, "projects", "adapter_override", "TEXT")?;
+        ensure_column(&tx, "tasks", "task_template", "TEXT")?;
+        version = 2;
+        tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+    }
+
+    if version < 3 {
+        tx.execute_batch(V003_COLD_INDEX)?;
+        version = 3;
+        tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+    }
+
+    if version < 4 {
+        ensure_column(
+            &tx,
+            "projects",
+            "default_adapter",
+            "TEXT NOT NULL DEFAULT 'opencode'",
+        )?;
+        ensure_column(&tx, "tasks", "template_kind", "TEXT NOT NULL DEFAULT 'feat'")?;
+        ensure_column(&tx, "tasks", "last_error_summary", "TEXT")?;
+        tx.execute_batch(V004_GRANTS)?;
+        version = 4;
+        tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+    }
+
+    tx.commit()?;
+    Ok(version)
+}

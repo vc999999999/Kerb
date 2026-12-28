@@ -1,0 +1,250 @@
+//! Shadow Git Tree checkpoints (`GIT_INDEX_FILE` + `git write-tree` + `refs/kerb/checkpoints/...`).
+//! Never touches the user's `.git/index` or creates commits on `git log`.
+
+use crate::protocol::{DiffFileSnapshot, new_id};
+use crate::worktree::{WorktreeError, estimate_dir_bytes, parse_unified_diff};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct CapturedSnapshot {
+    pub git_tree_oid: String,
+    pub changed_files_count: i64,
+    pub disk_delta_bytes: i64,
+}
+
+struct TempIndexGuard(PathBuf);
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn run_git_with_env(
+    repo_dir: &Path,
+    args: &[&str],
+    index_file: Option<&Path>,
+) -> Result<String, WorktreeError> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_dir).args(args);
+    if let Some(idx) = index_file {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    let output = cmd.output()?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_string());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("exit code {:?}", output.status.code())
+    };
+    Err(WorktreeError::Git(detail))
+}
+
+/// Captures the full working tree (tracked + untracked non-ignored files) into a Git tree object
+/// using an isolated temporary `GIT_INDEX_FILE`. Never modifies `HEAD` or `.git/index`.
+pub fn capture_shadow_checkpoint(
+    worktree_path: &Path,
+    task_id: &str,
+    checkpoint_id: &str,
+    prev_oid: Option<&str>,
+) -> Result<CapturedSnapshot, WorktreeError> {
+    let tmp_idx = std::env::temp_dir().join(format!("kerb-idx-{}", new_id()));
+    let _guard = TempIndexGuard(tmp_idx.clone());
+
+    // Seed temporary index from HEAD if present (ignore unborn repo errors)
+    let _ = run_git_with_env(worktree_path, &["read-tree", "HEAD"], Some(&tmp_idx));
+    run_git_with_env(worktree_path, &["add", "-A"], Some(&tmp_idx))?;
+    let tree_oid = run_git_with_env(worktree_path, &["write-tree"], Some(&tmp_idx))?;
+
+    let ref_name = format!("refs/kerb/checkpoints/{task_id}/{checkpoint_id}");
+    run_git_with_env(worktree_path, &["update-ref", &ref_name, &tree_oid], None)?;
+
+    let compare_base = prev_oid.unwrap_or("HEAD");
+    let changed_files_count = run_git_with_env(
+        worktree_path,
+        &["diff-tree", "-r", "--numstat", compare_base, &tree_oid],
+        None,
+    )
+    .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count() as i64)
+    .unwrap_or(0);
+
+    let disk_delta_bytes = estimate_dir_bytes(worktree_path, 6);
+
+    Ok(CapturedSnapshot {
+        git_tree_oid: tree_oid,
+        changed_files_count,
+        disk_delta_bytes,
+    })
+}
+
+/// Computes unified diff (`HEAD` vs full working tree including untracked files) using an
+/// isolated temporary `GIT_INDEX_FILE`. Never modifies the Worktree's real `.git/index`.
+pub fn diff_working_tree_via_temp_index(worktree_path: &Path) -> Result<String, WorktreeError> {
+    let tmp_idx = std::env::temp_dir().join(format!("kerb-livediff-idx-{}", new_id()));
+    let _guard = TempIndexGuard(tmp_idx.clone());
+
+    run_git_with_env(worktree_path, &["read-tree", "HEAD"], Some(&tmp_idx))?;
+    run_git_with_env(worktree_path, &["add", "-A"], Some(&tmp_idx))?;
+    run_git_with_env(
+        worktree_path,
+        &["diff", "--cached", "--unified=3", "--no-color", "HEAD"],
+        Some(&tmp_idx),
+    )
+}
+
+/// Returns structured per-file diffs between two Git trees/refs (e.g. previous checkpoint or `HEAD`).
+pub fn diff_between_trees(
+    worktree_path: &Path,
+    from_oid: &str,
+    to_oid: &str,
+) -> Result<Vec<DiffFileSnapshot>, WorktreeError> {
+    let raw = run_git_with_env(
+        worktree_path,
+        &["diff", "--unified=3", "--no-color", from_oid, to_oid],
+        None,
+    )?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_unified_diff(&raw))
+}
+
+/// Restores all non-ignored files in `worktree_path` to match `tree_oid` exactly,
+/// removing files added after the snapshot without touching the user's real `.git/index`.
+pub fn restore_shadow_checkpoint(
+    worktree_path: &Path,
+    tree_oid: &str,
+) -> Result<(), WorktreeError> {
+    // 1. List files present in the target snapshot tree
+    let tree_files_raw =
+        run_git_with_env(worktree_path, &["ls-tree", "-r", "--name-only", tree_oid], None)?;
+    let tree_files: HashSet<String> = tree_files_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+
+    // 2. List current tracked + untracked (non-ignored) files in the worktree
+    let tracked = run_git_with_env(worktree_path, &["ls-files"], None).unwrap_or_default();
+    let untracked = run_git_with_env(
+        worktree_path,
+        &["ls-files", "--others", "--exclude-standard"],
+        None,
+    )
+    .unwrap_or_default();
+
+    for rel in tracked
+        .lines()
+        .chain(untracked.lines())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !tree_files.contains(rel) {
+            let full = worktree_path.join(rel);
+            if full.is_file() || full.is_symlink() {
+                let _ = std::fs::remove_file(&full);
+            }
+        }
+    }
+
+    // 3. Checkout snapshot contents via isolated temporary index
+    let tmp_idx = std::env::temp_dir().join(format!("kerb-restore-idx-{}", new_id()));
+    let _guard = TempIndexGuard(tmp_idx.clone());
+
+    run_git_with_env(worktree_path, &["read-tree", tree_oid], Some(&tmp_idx))?;
+    run_git_with_env(
+        worktree_path,
+        &["checkout-index", "-a", "-f"],
+        Some(&tmp_idx),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree::{create_worktree, remove_worktree};
+
+    fn init_repo() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kerb-cp-repo-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "kerb@test.local"]);
+        git(&["config", "user.name", "Kerb Test"]);
+        std::fs::write(dir.join("base.txt"), "v1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn shadow_checkpoint_diff_and_restore_without_polluting_git_log() {
+        let repo = init_repo();
+        let wt_root = std::env::temp_dir().join(format!("kerb-cp-wt-{}", new_id()));
+        let wt = create_worktree(&repo, "repo", "main", "kerb/cp-test", &wt_root).unwrap();
+
+        let count_commits = || -> i64 {
+            run_git_with_env(&wt.path, &["rev-list", "--count", "HEAD"], None)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+
+        assert_eq!(count_commits(), 1);
+
+        // Snapshot 1: initial clean state
+        let cp1 = capture_shadow_checkpoint(&wt.path, "task-1", "cp-1", None).unwrap();
+        assert_eq!(cp1.changed_files_count, 0);
+        assert_eq!(count_commits(), 1);
+
+        // Modify existing file + create new untracked file
+        std::fs::write(wt.path.join("base.txt"), "v2-modified\n").unwrap();
+        std::fs::write(wt.path.join("added.txt"), "brand new\n").unwrap();
+
+        // Snapshot 2: after edits
+        let cp2 = capture_shadow_checkpoint(&wt.path, "task-1", "cp-2", Some(&cp1.git_tree_oid))
+            .unwrap();
+        assert_eq!(cp2.changed_files_count, 2);
+        // CRITICAL: git log must remain untouched!
+        assert_eq!(count_commits(), 1);
+
+        // Diff between CP1 and CP2
+        let diffs = diff_between_trees(&wt.path, &cp1.git_tree_oid, &cp2.git_tree_oid).unwrap();
+        assert_eq!(diffs.len(), 2);
+        assert!(diffs.iter().any(|d| d.path == "base.txt" && d.added == 1 && d.deleted == 1));
+        assert!(diffs.iter().any(|d| d.path == "added.txt" && d.added == 1 && d.deleted == 0));
+
+        // Restore back to CP1 -> base.txt reverted & added.txt removed
+        restore_shadow_checkpoint(&wt.path, &cp1.git_tree_oid).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.path.join("base.txt")).unwrap(), "v1\n");
+        assert!(!wt.path.join("added.txt").exists());
+        assert_eq!(count_commits(), 1);
+
+        // User's real git index must remain clean (no staged files leaked)
+        let staged = run_git_with_env(&wt.path, &["diff", "--cached", "--name-only"], None).unwrap();
+        assert!(staged.is_empty(), "shadow checkpoint must never pollute .git/index");
+
+        let _ = remove_worktree(&repo, &wt.path, true);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&wt_root);
+    }
+}

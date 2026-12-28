@@ -1,0 +1,14 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+.pnpm-store/
+refs/alma/
+refs/herdr/
+refs/opencode/
+refs/orca/
+refs/t3code/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

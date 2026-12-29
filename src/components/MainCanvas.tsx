@@ -386,7 +386,7 @@ export function MainCanvas() {
         {(task) => (
           <>
             {/* Clean Thread Header */}
-            <div class="canvas-header" style={{ padding: "11px 24px" }}>
+            <div class="canvas-header">
               <div class="canvas-title-wrap">
                 <div class="canvas-title">
                   <span class="canvas-title-text">{task().title}</span>
@@ -416,6 +416,16 @@ export function MainCanvas() {
                       : "重试"}
                   </button>
                 </Show>
+
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  onClick={() => void openDiffDrawer(task().id, 0)}
+                  title="审阅改动 (D)"
+                >
+                  <span>改动</span>
+                  <span class="kbd">D</span>
+                </button>
 
                 <Show when={appStore.mode === "live"}>
                   <div class="more-menu-wrap">
@@ -601,8 +611,11 @@ export function MainCanvas() {
                         return (
                           <div class="card decision quota">
                             <div class="card-banner">
-                              <span>应用重启中断</span>
-                              <span>{formatHHMM(ev.timestamp)}</span>
+                              <span class="card-banner-title">
+                                <span class="status-dot quota" />
+                                <span>应用重启中断</span>
+                              </span>
+                              <span class="card-banner-time">{formatHHMM(ev.timestamp)}</span>
                             </div>
                             <div class="card-body">
                               <p class="card-summary">
@@ -756,16 +769,12 @@ export function MainCanvas() {
                     }}
                   </For>
 
-                  {/* Alive Working Indicator with Pixel Shimmer + Elapsed Timer */}
+                  {/* Calm Running Indicator (Paseo-style minimal ring + elapsed timer) */}
                   <Show when={isRunning(task())}>
                     <div class="thinking-indicator">
-                      <div class="pixel-loader" aria-hidden="true">
-                        <span /><span /><span />
-                        <span /><span /><span />
-                        <span /><span /><span />
-                      </div>
+                      <span class="status-ring" aria-hidden="true" />
                       <span>{task().stage || "正在执行…"}</span>
-                      <span class="mono" style={{ "font-size": "11px", color: "var(--text-muted)" }}>
+                      <span class="mono" style={{ "font-size": "12px", color: "var(--text-muted)" }}>
                         {elapsedSecs()}s
                       </span>
                     </div>

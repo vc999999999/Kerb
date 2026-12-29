@@ -46,10 +46,10 @@ export function CheckpointCard(props: {
       <div class="checkpoint">
         <div class="cp-left">
           <span class="cp-tag">快照 #{num()}</span>
-          <span style={{ color: "var(--text-primary)", "font-weight": "500" }}>
+          <span class="cp-label">
             {props.payload.label}
           </span>
-          <span style={{ color: "var(--text-muted)", "font-size": "11px" }}>
+          <span style={{ color: "var(--text-muted)", "font-size": "12px" }}>
             {props.payload.changed_files_count} 个文件
           </span>
         </div>

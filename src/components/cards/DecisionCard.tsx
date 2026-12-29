@@ -59,8 +59,11 @@ export function DecisionCard(props: {
     >
       <div class={`card decision ${isQuota() ? "quota" : ""}`}>
         <div class="card-banner">
-          <span>{kindTitle(props.payload.kind)}</span>
-          <span>{formatHHMM(props.timestamp)}</span>
+          <span class="card-banner-title">
+            <span class={`status-dot ${isQuota() ? "quota" : "blocked"}`} />
+            <span>{kindTitle(props.payload.kind)}</span>
+          </span>
+          <span class="card-banner-time">{formatHHMM(props.timestamp)}</span>
         </div>
         <div class="card-body">
           <p class="card-summary">{props.payload.summary}</p>

@@ -137,9 +137,13 @@ export function InlineDiffView(props: {
                 }}
               >
                 {f.path}{" "}
-                <span style={{ color: "var(--text-muted)" }}>
-                  {f.is_binary ? "[二进制]" : `+${f.added} -${f.deleted}`}
-                </span>
+                <Show
+                  when={!f.is_binary}
+                  fallback={<span style={{ color: "var(--text-muted)" }}>[二进制]</span>}
+                >
+                  <span class="stat-add">+{f.added}</span>{" "}
+                  <span class="stat-del">-{f.deleted}</span>
+                </Show>
               </div>
             )}
           </For>

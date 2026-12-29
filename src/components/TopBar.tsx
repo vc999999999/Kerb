@@ -12,7 +12,7 @@ import {
 
 export function TopBar() {
   return (
-    <header class="topbar" style={{ height: "44px" }}>
+    <header class="topbar">
       <div class="topbar-left">
         <span
           class="brand"

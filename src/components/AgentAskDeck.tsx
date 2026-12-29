@@ -82,8 +82,11 @@ export function AgentAskDeck(props: { tasks: Task[] }) {
         return (
           <div class="ask-deck">
             <div class="ask-deck-header">
-              <span>需要你拍板 · {props.tasks.length} 个分身正在等待</span>
-              <span style={{ color: "var(--text-muted)", "font-weight": "400", "font-size": "11.5px" }}>
+              <span class="card-banner-title">
+                <span class={`status-dot ${isQuota() ? "quota" : "blocked"}`} />
+                <span>需要你拍板 · {props.tasks.length} 个分身正在等待</span>
+              </span>
+              <span style={{ color: "var(--text-muted)", "font-weight": "400", "font-size": "12px" }}>
                 可直接按键 Y / E / N 处理
               </span>
             </div>
@@ -94,9 +97,9 @@ export function AgentAskDeck(props: { tasks: Task[] }) {
                   <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
                     <div style={{ display: "flex", "align-items": "center", gap: "8px", "min-width": 0 }}>
                       <span class={`status-dot ${isQuota() ? "quota" : "blocked"}`} />
-                      <strong style={{ "font-size": "14px", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+                      <span class="ask-card-title">
                         {task().title}
-                      </strong>
+                      </span>
                     </div>
                     <button
                       class="btn ghost sm"

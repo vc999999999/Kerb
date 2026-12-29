@@ -61,7 +61,7 @@ export function Sidebar() {
 
         {/* 需要你 (Needs You, first) */}
         <Show when={needYou().length > 0}>
-          <div class="group-header alert">
+          <div class="group-header">
             <span>需要你</span>
             <span class="group-count">{needYou().length}</span>
           </div>
@@ -91,7 +91,7 @@ export function Sidebar() {
 
         {/* 待验收 (Ready) */}
         <Show when={ready().length > 0}>
-          <div class="group-header accept">
+          <div class="group-header">
             <span>待验收</span>
             <span class="group-count">{ready().length}</span>
           </div>

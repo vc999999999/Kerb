@@ -103,8 +103,8 @@ export function CommandPalette() {
       {
         label:
           appStore.theme === "carbon"
-            ? "切换为浅色外观 (Paper)"
-            : "切换为深色外观 (Carbon)",
+            ? "切换为浅色外观 (Paseo Light)"
+            : "切换为深色外观 (Paseo Dark)",
         hint: "T",
         category: "COMMON",
         run: toggleTheme,

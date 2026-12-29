@@ -61,12 +61,12 @@ export function DiffDrawer() {
           <div class="drawer">
             <div class="drawer-head">
               <div>
-                <div style={{ "font-size": "14px", "font-weight": "600" }}>
+                <div class="drawer-title">
                   {isCheckpointMode()
                     ? `快照对比 · ${appStore.drawerCheckpoint!.label}`
                     : `代码改动 · ${t().title}`}
                 </div>
-                <div style={{ "font-size": "11.5px", color: "var(--text-secondary)" }}>
+                <div class="drawer-subtitle">
                   {isCheckpointMode() ? "只读快照对比" : "支持悬停代码行点击 + 添加批注"}
                 </div>
               </div>
@@ -85,7 +85,7 @@ export function DiffDrawer() {
               </div>
             </div>
 
-            <div style={{ flex: 1, display: "flex", "flex-direction": "column", "min-height": 0, padding: "12px" }}>
+            <div class="drawer-body">
               <InlineDiffView
                 taskId={t().id}
                 files={files()}

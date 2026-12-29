@@ -224,7 +224,7 @@ export function SettingsModal() {
                     style={{ "justify-content": "space-between", padding: "7px 10px" }}
                     onClick={toggleTheme}
                   >
-                    <span>{appStore.theme === "carbon" ? "深色（Carbon）" : "浅色（Paper）"}</span>
+                    <span>{appStore.theme === "carbon" ? "深色（Paseo Dark）" : "浅色（Paseo Light）"}</span>
                     <span style={{ color: "var(--text-muted)", "font-size": "11px" }}>切换</span>
                   </button>
                 </div>

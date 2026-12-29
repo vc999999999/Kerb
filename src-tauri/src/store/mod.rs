@@ -1,4 +1,5 @@
 pub mod blobs;
+pub mod memory;
 pub mod migrations;
 mod seed;
 
@@ -406,6 +407,7 @@ impl EventStore {
         scope: &str,
         rule_pattern: &str,
     ) -> Result<PermissionGrant, StoreError> {
+        if scope!="task_session" {return Err(StoreError::Mode("单次审批必须直接回复原始请求"));}
         let grant = PermissionGrant {
             id: new_id(),
             task_id: task_id.to_string(),
@@ -440,44 +442,6 @@ impl EventStore {
         )
         .map(|c| c > 0)
         .unwrap_or(false)
-    }
-
-    /// Checks whether `rule_pattern` is authorized for `task_id`:
-    /// - `'task_session'` grants allow repeatedly across the task's lifetime;
-    /// - `'once'` grants are atomically consumed (deleted) on first match so resumed
-    ///   Claude Code / Codex turns succeed once without leaving permanent permission holes.
-    pub fn consume_or_check_permission_grant(&self, task_id: &str, rule_pattern: &str) -> bool {
-        let conn = self.conn();
-        let has_session = conn
-            .query_row(
-                "SELECT COUNT(*) FROM permission_grants
-                 WHERE task_id = ?1 AND rule_pattern = ?2 AND scope = 'task_session'",
-                params![task_id, rule_pattern],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|c| c > 0)
-            .unwrap_or(false);
-        if has_session {
-            return true;
-        }
-        let once_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM permission_grants
-                 WHERE task_id = ?1 AND rule_pattern = ?2 AND scope = 'once'
-                 ORDER BY granted_at ASC LIMIT 1",
-                params![task_id, rule_pattern],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        if let Some(id) = once_id {
-            let deleted = conn
-                .execute("DELETE FROM permission_grants WHERE id = ?1", params![id])
-                .unwrap_or(0);
-            return deleted > 0;
-        }
-        false
     }
 
     /// Trims verbose `tool_call_batch.items` arrays on merged/archived tasks older than
@@ -563,7 +527,7 @@ impl EventStore {
                     worktree_path, branch_name, adapter_kind, task_template, session_id, last_error_summary,
                     quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors,
                     disk_usage_bytes, unread_alert, muted, created_at, updated_at
-             FROM tasks ORDER BY updated_at DESC, created_at ASC",
+             FROM tasks WHERE state != 'deleted' ORDER BY updated_at DESC, created_at ASC",
         )?;
         let tasks = task_stmt
             .query_map([], row_to_task)?
@@ -693,6 +657,11 @@ impl EventStore {
                 "worktree".to_string()
             },
             worktree_setup_command: settings.worktree_setup_command.trim().to_string(),
+            permission_policy: match settings.permission_policy.trim().to_ascii_lowercase().as_str() {
+                "strict" => "strict".to_string(),
+                "bypass" => "bypass".to_string(),
+                _ => "guardrail".to_string(),
+            },
         };
         let payload = serde_json::to_string(&normalized)?;
         let conn = self.conn();
@@ -725,12 +694,32 @@ impl EventStore {
                     worktree_path, branch_name, adapter_kind, task_template, session_id, last_error_summary,
                     quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors,
                     disk_usage_bytes, unread_alert, muted, created_at, updated_at
-             FROM tasks WHERE project_id = ?1 ORDER BY updated_at DESC, created_at ASC",
+             FROM tasks WHERE project_id = ?1 AND state != 'deleted' ORDER BY updated_at DESC, created_at ASC",
         )?;
         let tasks = stmt
             .query_map(params![project_id], row_to_task)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(tasks)
+    }
+
+    pub fn recent_lesson_events(&self, task_id: &str) -> Result<Vec<HarnessEvent>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, event_id, task_id, project_id, source, kind, payload_json, created_at
+             FROM events
+             WHERE task_id = ?1
+               AND seq > COALESCE(
+                   (SELECT MAX(seq) FROM events WHERE task_id = ?1 AND kind = 'acceptance_ready'),
+                   0
+               )
+               AND (
+                   kind IN ('decision_required', 'decision_resolved', 'quota_warning', 'error', 'review_comments_sent')
+                   OR (kind = 'message' AND source = 'user')
+               )
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([task_id], row_to_event)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn get_task_detail(&self, task_id: &str) -> Result<TaskDetail, StoreError> {
@@ -1124,6 +1113,67 @@ impl EventStore {
             }),
         })?);
         Ok(emitted)
+    }
+
+    pub fn soft_delete_task(
+        &self,
+        task_id: &str,
+    ) -> Result<(HarnessEvent, Option<Task>), StoreError> {
+        let task = self.get_task(task_id)?;
+        self.append_event(NewEvent {
+            task_id: Some(task.id.clone()),
+            project_id: task.project_id,
+            source: EventSource::User,
+            kind: EventKind::StateChanged,
+            payload: json!({
+                "from": task.state.as_str(),
+                "to": "deleted",
+                "stage": "已删除（24小时后自动清除）",
+                "disk_usage_bytes": 0,
+                "released_bytes": task.disk_usage_bytes
+            }),
+        })
+    }
+
+    pub fn purge_expired_deleted_tasks(&self, retention_hours: i64) -> Result<usize, StoreError> {
+        let cutoff = chrono::Utc::now() - chrono::Duration::hours(retention_hours.max(0));
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let expired_ids: Vec<String> = {
+            let mut stmt =
+                conn.prepare("SELECT id, updated_at FROM tasks WHERE state = 'deleted'")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, updated_at) = row?;
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&updated_at) {
+                    if dt.with_timezone(&chrono::Utc) <= cutoff {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids
+        };
+        if expired_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction()?;
+        for tid in &expired_ids {
+            tx.execute(
+                "DELETE FROM permission_grants WHERE task_id = ?1",
+                params![tid],
+            )?;
+            tx.execute(
+                "DELETE FROM review_comments WHERE task_id = ?1",
+                params![tid],
+            )?;
+            tx.execute("DELETE FROM checkpoints WHERE task_id = ?1", params![tid])?;
+            tx.execute("DELETE FROM events WHERE task_id = ?1", params![tid])?;
+            tx.execute("DELETE FROM tasks WHERE id = ?1", params![tid])?;
+        }
+        tx.commit()?;
+        Ok(expired_ids.len())
     }
 
     pub fn simulate_event(
@@ -1817,6 +1867,7 @@ mod tests {
                 default_workspace_mode: "direct".to_string(),
                 worktree_setup_command: "cp \"$KERB_ROOT_PATH/.env\" . 2>/dev/null || true"
                     .to_string(),
+                permission_policy: "guardrail".to_string(),
             };
             store.save_global_settings(&custom).unwrap();
 
@@ -2139,7 +2190,7 @@ mod tests {
     }
 
     #[test]
-    fn once_permission_grant_consumed_atomically_and_stop_task_avoids_zombie_running() {
+    fn once_permission_grant_cannot_persist_and_stop_task_avoids_zombie_running() {
         let path = temp_db_path("once-grant");
         let store = EventStore::open(&path).unwrap();
         let proj = store.create_project("g", "/tmp/g", "main", "").unwrap();
@@ -2153,22 +2204,15 @@ mod tests {
             .unwrap();
         assert_eq!(task.adapter_kind, "codex");
 
-        // `once` grant succeeds exactly once, then is consumed
-        store
+        // `once` grants must never persist to SQLite
+        assert!(store
             .record_permission_grant(&task.id, "once", "cmd:rm_rf")
-            .unwrap();
-        assert!(store.consume_or_check_permission_grant(&task.id, "cmd:rm_rf"));
-        assert!(
-            !store.consume_or_check_permission_grant(&task.id, "cmd:rm_rf"),
-            "`once` permission grant must not remain active after consumption"
-        );
-
-        // `task_session` grant persists across multiple checks
+            .is_err());
         store
             .record_permission_grant(&task.id, "task_session", "cmd:git_push_force")
             .unwrap();
-        assert!(store.consume_or_check_permission_grant(&task.id, "cmd:git_push_force"));
-        assert!(store.consume_or_check_permission_grant(&task.id, "cmd:git_push_force"));
+        assert!(store.has_task_permission_grant(&task.id, "cmd:git_push_force"));
+        assert!(store.has_task_permission_grant(&task.id, "cmd:git_push_force"));
 
         // `DecisionResolved` with `stop_task: true` transitions blocked -> failed (never zombie running)
         store
@@ -2208,5 +2252,126 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn soft_delete_hides_task_and_purges_after_24h() {
+        let dir = std::env::temp_dir().join(format!("kerb-del-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let store = EventStore::open_with_blobs(&path, dir.join("blobs")).unwrap();
+        let proj = store.create_project("del-proj", "/tmp/del-proj", "main", "").unwrap();
+
+        let (t_expired, _) = store
+            .create_task_with_dispatch(&proj.id, "Expired Delete", "run", Some(("/tmp/a", "main")))
+            .unwrap();
+        let (t_recent, _) = store
+            .create_task_with_dispatch(&proj.id, "Recent Delete", "run", Some(("/tmp/b", "main")))
+            .unwrap();
+        let (t_archived, _) = store
+            .create_task_with_dispatch(&proj.id, "Keep Archived", "run", Some(("/tmp/c", "main")))
+            .unwrap();
+        let (t_active, _) = store
+            .create_task_with_dispatch(&proj.id, "Keep Active", "run", Some(("/tmp/d", "main")))
+            .unwrap();
+
+        store
+            .record_permission_grant(&t_expired.id, "task_session", "cmd:test")
+            .unwrap();
+        store
+            .save_review_comment(&t_expired.id, "src/lib.rs", 1, "new", "note")
+            .unwrap();
+        store
+            .append_event(NewEvent {
+                task_id: Some(t_expired.id.clone()),
+                project_id: proj.id.clone(),
+                source: EventSource::Harness,
+                kind: EventKind::CheckpointCreated,
+                payload: json!({
+                    "checkpoint_id": "cp-del-1",
+                    "label": "cp1",
+                    "git_tree_oid": "tree:abc",
+                    "changed_files_count": 1,
+                    "disk_delta_bytes": 100
+                }),
+            })
+            .unwrap();
+
+        store.archive_task(&t_archived.id).unwrap();
+        let coord_before = store.get_bootstrap_state().unwrap().coordinator_events.len();
+
+        let (_, deleted_exp) = store.soft_delete_task(&t_expired.id).unwrap();
+        let (_, deleted_rec) = store.soft_delete_task(&t_recent.id).unwrap();
+        assert_eq!(deleted_exp.unwrap().state, TaskState::Deleted);
+        assert_eq!(deleted_rec.unwrap().state, TaskState::Deleted);
+
+        // Immediately hidden from bootstrap and project listing, without adding coordinator noise
+        let boot = store.get_bootstrap_state().unwrap();
+        assert_eq!(boot.coordinator_events.len(), coord_before);
+        let boot_ids: Vec<&str> = boot.tasks.iter().map(|t| t.id.as_str()).collect();
+        assert!(!boot_ids.contains(&t_expired.id.as_str()));
+        assert!(!boot_ids.contains(&t_recent.id.as_str()));
+        assert!(boot_ids.contains(&t_archived.id.as_str()));
+        assert!(boot_ids.contains(&t_active.id.as_str()));
+
+        let proj_ids: Vec<String> = store
+            .list_tasks_by_project(&proj.id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(!proj_ids.contains(&t_expired.id));
+        assert!(!proj_ids.contains(&t_recent.id));
+        assert!(proj_ids.contains(&t_archived.id));
+        assert!(proj_ids.contains(&t_active.id));
+
+        // Backdate expired to 25h ago and recent to 1h ago
+        let ts_expired = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+        let ts_recent = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        {
+            let conn = store.conn();
+            conn.execute(
+                "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
+                params![t_expired.id, ts_expired],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
+                params![t_recent.id, ts_recent],
+            )
+            .unwrap();
+        }
+
+        let purged = store.purge_expired_deleted_tasks(24).unwrap();
+        assert_eq!(purged, 1);
+
+        // Expired task and all its child rows must be gone
+        assert!(store.get_task(&t_expired.id).is_err());
+        {
+            let conn = store.conn();
+            for table in [
+                "permission_grants",
+                "review_comments",
+                "checkpoints",
+                "events",
+            ] {
+                let count: i64 = conn
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE task_id = ?1"),
+                        params![t_expired.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0, "expected 0 rows in {table} for purged task");
+            }
+        }
+
+        // Recent deleted, archived, and active tasks must remain untouched
+        assert_eq!(store.get_task(&t_recent.id).unwrap().state, TaskState::Deleted);
+        assert_eq!(store.get_task(&t_archived.id).unwrap().state, TaskState::Archived);
+        assert_eq!(store.get_task(&t_active.id).unwrap().state, TaskState::Running);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

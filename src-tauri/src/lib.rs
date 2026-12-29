@@ -78,6 +78,9 @@ pub fn run() {
                     app.manage(lock_live_db(&path)?);
                     let store = EventStore::open(&path)?;
                     store.reconcile_interrupted_tasks()?;
+                    let _ = store.run_memory_sleep_tidy();
+                    let _ = store.purge_expired_deleted_tasks(24);
+                    let _ = store.compact_cold_events(30);
                     store
                 }
                 #[cfg(debug_assertions)]
@@ -86,8 +89,10 @@ pub fn run() {
                 _ => return Err("正式构建仅支持 Live 模式".into()),
             });
 
+            let is_demo = store.is_demo();
+            let purge_store = store.clone();
             let hub = Arc::new(EventHub::new(256));
-            hub.attach_app(app.handle().clone(), !store.is_demo());
+            hub.attach_app(app.handle().clone(), !is_demo);
 
             let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
 
@@ -96,6 +101,18 @@ pub fn run() {
                 hub,
                 runtime,
             });
+            if !is_demo {
+                tauri::async_runtime::spawn(async move {
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(3600));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let _ = purge_store.purge_expired_deleted_tasks(24);
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -108,6 +125,7 @@ pub fn run() {
             commands::update_project_adapter,
             commands::set_project_repo,
             commands::add_project,
+            commands::quick_init_workspace,
             commands::remove_project,
             commands::pick_directory,
             commands::scan_orphan_worktrees,
@@ -124,9 +142,11 @@ pub fn run() {
             commands::create_task,
             commands::send_task_message,
             commands::resolve_decision,
+            commands::steer_task_sampling,
             commands::cancel_task,
             commands::retry_task,
             commands::archive_task,
+            commands::delete_task,
             commands::diff_checkpoint,
             commands::restore_checkpoint,
             commands::get_merge_safety,
@@ -136,6 +156,14 @@ pub fn run() {
             commands::merge_task,
             commands::open_task_workspace,
             commands::simulate_event,
+            commands::list_memories,
+            commands::create_memory,
+            commands::update_memory,
+            commands::archive_memory,
+            commands::list_memory_archive,
+            commands::restore_memory,
+            commands::run_memory_sleep,
+            commands::add_project_sql_guard,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kerb application");

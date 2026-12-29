@@ -44,7 +44,7 @@ export function HoldConfirmButton(props: {
       type="button"
       class={`hold-btn ${props.class ?? ""} ${holding() ? "is-holding" : ""}`}
       disabled={props.disabled}
-      title={props.title ?? "按住 1.2 秒确认，中途松开取消"}
+      title={props.title ?? "Hold 1.2s to confirm"}
       style={{ "--hold-duration": `${duration()}ms` }}
       onPointerDown={start}
       onPointerUp={cancel}
@@ -68,7 +68,7 @@ export function HoldConfirmButton(props: {
     >
       <span class="hold-fill" aria-hidden="true" />
       <span class="hold-label">
-        {done() ? "已确认" : holding() ? (props.holdingLabel ?? "继续按住…") : props.label}
+        {done() ? "Confirmed" : holding() ? (props.holdingLabel ?? "Keep holding…") : props.label}
       </span>
     </button>
   );

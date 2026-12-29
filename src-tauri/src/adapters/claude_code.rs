@@ -13,15 +13,16 @@ use crate::event_hub::EventHub;
 use crate::protocol::{
     new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task,
 };
-use crate::quota::{QuotaBreach, QuotaLimits, QuotaTracker};
+use crate::quota::{self, QuotaBreach, QuotaLimits, QuotaTracker};
 use crate::security::{sandbox, vault_guard};
 use crate::store::EventStore;
 use crate::worktree;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -57,14 +58,30 @@ impl AgentAdapter for ClaudeCodeAdapter {
         settings: &GlobalSettings,
     ) -> AcpSpawnConfig {
         let mut cfg = build_claude_spawn(
-            binary,
+            binary.clone(),
             worktree_path.clone(),
             prompt,
             session_id,
             false,
             settings.macos_sandbox_enabled,
         );
-        cfg.env = sandbox::build_cache_env_for_project(
+        match settings.permission_policy.trim().to_ascii_lowercase().as_str() {
+            "strict" => {}
+            "bypass" => {
+                if let Some(pos) = cfg.args.iter().position(|a| a == "--") {
+                    cfg.args.insert(pos, "bypassPermissions".to_string());
+                    cfg.args.insert(pos, "--permission-mode".to_string());
+                }
+            }
+            _ => {
+                if let Some(pos) = cfg.args.iter().position(|a| a == "--") {
+                    cfg.args.insert(pos, "acceptEdits".to_string());
+                    cfg.args.insert(pos, "--permission-mode".to_string());
+                }
+            }
+        }
+        cfg.env = sandbox::build_spawn_env(
+            &binary,
             &worktree_path,
             project_id,
             settings.share_package_caches,
@@ -80,6 +97,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             ctx.store,
             ctx.hub,
             ctx.vault_approvals,
+            ctx.sampling,
             ctx.cancel_rx,
         )
         .await?;
@@ -138,12 +156,50 @@ fn emit_event(store: &EventStore, hub: &EventHub, new_ev: NewEvent) {
     }
 }
 
+fn emit_guard_card(store: &EventStore, hub: &EventHub, task: &Task, risk: &vault_guard::VaultRisk) {
+    let is_data_guard = risk.category == "data_guard";
+    let summary = format!(
+        "已尝试中止，操作可能已经执行，请先核对结果。{}",
+        risk.reason
+    );
+    let actions = if is_data_guard {
+        json!([
+            { "id": "sample_rewrite", "label": "已核对，改分区抽样", "key": "Y", "style": "primary" },
+            { "id": "abort", "label": "停止", "key": "N", "style": "ghost" }
+        ])
+    } else {
+        json!([
+            { "id": "reject", "label": "拒绝并换方案", "key": "Y", "style": "primary" },
+            { "id": "abort", "label": "停止", "key": "N", "style": "ghost" }
+        ])
+    };
+    emit_event(
+        store,
+        hub,
+        NewEvent {
+            task_id: Some(task.id.clone()),
+            project_id: task.project_id.clone(),
+            source: EventSource::Harness,
+            kind: EventKind::DecisionRequired,
+            payload: json!({
+                "card_id": new_id(),
+                "kind": "permission",
+                "vault_rule": risk.rule_key,
+                "summary": summary,
+                "context_preview": risk.detail,
+                "actions": actions
+            }),
+        },
+    );
+}
+
 pub async fn run_claude_turn(
     task: Task,
     spawn: AcpSpawnConfig,
     store: Arc<EventStore>,
     hub: Arc<EventHub>,
     vault_approvals: Arc<vault_guard::VaultApprovals>,
+    sampling: super::runtime::Sampling,
     mut cancel_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
     if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
@@ -247,14 +303,19 @@ pub async fn run_claude_turn(
     });
 
     let mut lines = BufReader::new(stdout).lines();
-    let mut saw_output = false;
-    let custom_vault = store.get_global_settings().custom_vault_patterns;
+    let mut saw_result = false;
+    let custom_vault = crate::security::vault_guard::GuardRules::load(&store, &task.project_id)?;
     let mut tool_items: Vec<Value> = Vec::new();
     let mut assistant_text = String::new();
+    let mut last_emitted_text = String::new();
+    let mut batch_index: usize = 0;
+    let mut started_cmds: HashMap<String, Instant> = HashMap::new();
     let mut halted_by_guard = false;
     let mut result_is_error = false;
     let mut error_breach: Option<QuotaBreach> = None;
     let fast_disk_poll = task.quota_disk_limit_bytes < 10 * 1024 * 1024;
+    let soft_slow_secs =
+        quota::soft_slow_limit_secs(task.task_template.as_deref(), task.quota_timeout_secs);
     let mut monitor_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     monitor_tick.tick().await;
     let mut tick_count: u64 = 0;
@@ -264,6 +325,10 @@ pub async fn run_claude_turn(
             return;
         }
         let count = items.len();
+        let total_ms: i64 = items
+            .iter()
+            .filter_map(|it| it.get("duration_ms").and_then(Value::as_i64))
+            .sum();
         let taken = std::mem::take(items);
         emit_event(
             &store,
@@ -276,7 +341,7 @@ pub async fn run_claude_turn(
                 payload: json!({
                     "count": count,
                     "label": format!("{count:02} TOOLS · claude"),
-                    "duration_ms": 0,
+                    "duration_ms": total_ms,
                     "summary": format!("claude tool_use×{count}"),
                     "items": taken
                 }),
@@ -293,6 +358,45 @@ pub async fn run_claude_turn(
                     error_breach = Some(b);
                     let _ = child.kill().await;
                     break;
+                }
+                if let Some((call_id, tool_label, elapsed_secs)) =
+                    quota.check_slow_command(soft_slow_secs)
+                {
+                    emit_event(
+                        &store,
+                        &hub,
+                        NewEvent {
+                            task_id: Some(task.id.clone()),
+                            project_id: task.project_id.clone(),
+                            source: EventSource::Harness,
+                            kind: EventKind::QuotaWarning,
+                            payload: json!({
+                                "kind": "slow_query",
+                                "sampling_token": sampling.arm(&call_id),
+                                "call_id": call_id,
+                                "tool": tool_label,
+                                "elapsed_secs": elapsed_secs,
+                                "soft_limit_secs": soft_slow_secs,
+                                "summary": format!(
+                                    "当前查询已耗时 {elapsed_secs}s 尚未返回（{tool_label}），可能正在扫全表。可继续等待，或一键改抽样重跑。"
+                                )
+                            }),
+                        },
+                    );
+                    emit_event(
+                        &store,
+                        &hub,
+                        NewEvent {
+                            task_id: Some(task.id.clone()),
+                            project_id: task.project_id.clone(),
+                            source: EventSource::Harness,
+                            kind: EventKind::StateChanged,
+                            payload: json!({
+                                "to": "running",
+                                "stage": format!("慢查询预警 ({elapsed_secs}s) · 可改抽样")
+                            }),
+                        },
+                    );
                 }
                 if fast_disk_poll || tick_count % 4 == 0 {
                     if let Some(b) = quota.check_disk_delta(&spawn.cwd) {
@@ -324,7 +428,6 @@ pub async fn run_claude_turn(
             continue;
         };
 
-        saw_output |= matches!(msg["type"].as_str(), Some("assistant" | "result"));
         if let Some(sid) = msg.get("session_id").and_then(Value::as_str) {
             let _ = store.set_task_session_id(&task.id, sid);
         }
@@ -340,7 +443,32 @@ pub async fn run_claude_turn(
                         match block.get("type").and_then(Value::as_str).unwrap_or("") {
                             "text" => {
                                 if let Some(t) = block.get("text").and_then(Value::as_str) {
-                                    assistant_text.push_str(t);
+                                    let trimmed_text = t.trim();
+                                    if !trimmed_text.is_empty() && trimmed_text != last_emitted_text
+                                    {
+                                        flush_batch(&mut tool_items);
+                                        batch_index += 1;
+                                        last_emitted_text = trimmed_text.to_string();
+                                        assistant_text = trimmed_text.to_string();
+                                        emit_event(
+                                            &store,
+                                            &hub,
+                                            NewEvent {
+                                                task_id: Some(task.id.clone()),
+                                                project_id: task.project_id.clone(),
+                                                source: EventSource::Other(
+                                                    "adapter:claude_code".to_string(),
+                                                ),
+                                                kind: EventKind::Message,
+                                                payload: json!({
+                                                    "role": "bot",
+                                                    "text": trimmed_text,
+                                                    "progressive": true,
+                                                    "batch_index": batch_index
+                                                }),
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             "tool_use" => {
@@ -357,57 +485,39 @@ pub async fn run_claude_turn(
                                     }
                                 }
 
-                                // Vault Guard check before allowing risky tool calls
-                                if let Some(risk) = vault_guard::inspect_tool_call_ext(
-                                    name,
-                                    cmd_text,
-                                    &paths,
-                                    &spawn.cwd,
-                                    &custom_vault,
-                                ) {
-                                    let approved = vault_approvals
-                                        .is_allowed(&task.id, &risk.rule_key)
-                                        || store.consume_or_check_permission_grant(
-                                            &task.id,
-                                            &risk.rule_key,
-                                        );
-                                    if !approved {
-                                        flush_batch(&mut tool_items);
-                                        let _ = child.kill().await;
-                                        emit_event(
-                                            &store,
-                                            &hub,
-                                            NewEvent {
-                                                task_id: Some(task.id.clone()),
-                                                project_id: task.project_id.clone(),
-                                                source: EventSource::Harness,
-                                                kind: EventKind::DecisionRequired,
-                                                payload: json!({
-                                                    "card_id": new_id(),
-                                                    "kind": "permission",
-                                                    "vault_rule": risk.rule_key,
-                                                    "summary": format!("Vault Guard 拦截：{}", risk.reason),
-                                                    "context_preview": risk.detail,
-                                                    "actions": [
-                                                        { "id": "allow_once", "label": "仅本次允许", "key": "Y", "style": "primary" },
-                                                        { "id": "allow_task", "label": "本任务允许同类", "key": "E", "style": "" },
-                                                        { "id": "reject", "label": "拒绝并换方案", "key": "N", "style": "ghost" }
-                                                    ]
-                                                }),
-                                            },
-                                        );
-                                        halted_by_guard = true;
-                                        break;
+                                // Vault / Data Guard check before allowing risky tool calls
+                                let bypass_guard = store
+                                    .get_global_settings()
+                                    .permission_policy
+                                    .eq_ignore_ascii_case("bypass");
+                                if !bypass_guard {
+                                    if let Some(risk) =
+                                        custom_vault.inspect(name, cmd_text, &paths, &spawn.cwd)
+                                    {
+                                        let approved = vault_approvals
+                                            .is_allowed(&task.id, &risk.rule_key)
+                                            || store.has_task_permission_grant(
+                                                &task.id,
+                                                &risk.rule_key,
+                                            );
+                                        if !approved {
+                                            flush_batch(&mut tool_items);
+                                            let _ = child.kill().await;
+                                            emit_guard_card(&store, &hub, &task, &risk);
+                                            halted_by_guard = true;
+                                            break;
+                                        }
                                     }
                                 }
 
-                                quota.on_tool_start(call_id, name);
+                                started_cmds.insert(call_id.to_string(), Instant::now());
+                                quota.on_command_start(call_id, cmd_text.unwrap_or(name));
                                 tool_items.push(json!({
                                     "tool": name,
                                     "summary": cmd_text.or_else(|| paths.first().map(|s| s.as_str())).unwrap_or(name),
                                     "status": "ok"
                                 }));
-                                if tool_items.len() >= 6 {
+                                if tool_items.len() >= 3 {
                                     flush_batch(&mut tool_items);
                                 }
                             }
@@ -435,6 +545,23 @@ pub async fn run_claude_turn(
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool");
+                            if let Some(token) = sampling.finish(call_id) {
+                                emit_event(
+                                    &store,
+                                    &hub,
+                                    NewEvent {
+                                        task_id: Some(task.id.clone()),
+                                        project_id: task.project_id.clone(),
+                                        source: EventSource::Harness,
+                                        kind: EventKind::StateChanged,
+                                        payload: json!({ "sampling_finished": token }),
+                                    },
+                                );
+                            }
+                            let _duration_ms = started_cmds
+                                .remove(call_id)
+                                .map(|t| t.elapsed().as_millis() as i64)
+                                .unwrap_or(0);
                             let detail = block.get("content").and_then(Value::as_str).unwrap_or("");
                             if let Some(b) =
                                 quota.on_tool_finish(call_id, "claude_tool", is_err, detail)
@@ -451,6 +578,7 @@ pub async fn run_claude_turn(
                 }
             }
             "result" => {
+                saw_result = true;
                 let is_err_flag = msg
                     .get("is_error")
                     .and_then(Value::as_bool)
@@ -487,8 +615,8 @@ pub async fn run_claude_turn(
         return Ok(());
     };
     let ok = status.success() && !result_is_error;
-    if ok && !saw_output {
-        return Err("CLI 未返回可识别的执行结果".into());
+    if ok && !saw_result {
+        return Err("Claude Code 输出提前结束，未收到明确完成结果".into());
     }
     if ok {
         if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
@@ -531,8 +659,14 @@ pub async fn run_claude_turn(
                 diff_files: Vec::new(),
                 disk_usage_bytes: task.disk_usage_bytes,
             });
-        let summary =
-            coordinator::summarizer::summarize_acceptance(&diff, &assistant_text, "unknown");
+        let payload = coordinator::finalize_acceptance_payload(
+            &store,
+            &task,
+            &diff,
+            &assistant_text,
+            "unknown",
+        )
+        .await;
         emit_event(
             &store,
             &hub,
@@ -541,14 +675,7 @@ pub async fn run_claude_turn(
                 project_id: task.project_id.clone(),
                 source: EventSource::Coordinator,
                 kind: EventKind::AcceptanceReady,
-                payload: json!({
-                    "summary": summary,
-                    "changed_files": diff.changed_files,
-                    "disk_usage_bytes": diff.disk_usage_bytes,
-                    "test_status": "unknown",
-                    "test_label": "PENDING",
-                    "diff_files": diff.diff_files
-                }),
+                payload,
             },
         );
         Ok(())
@@ -704,6 +831,75 @@ send({
         );
 
         let _ = worktree::remove_worktree(&repo, &wt.path, true);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_claude_assistant_only_eof_without_result_fails() {
+        let tmp = std::env::temp_dir().join(format!("kerb-claude-eof-{}", new_id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock = tmp.join("mock-claude-eof.mjs");
+        std::fs::write(
+            &mock,
+            r#"
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+send({ type: "system", subtype: "init", session_id: "claude-eof" });
+send({
+  type: "assistant",
+  session_id: "claude-eof",
+  message: { content: [{ type: "text", text: "中间进展消息，尚未结束" }] }
+});
+process.exit(0);
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
+        let hub = Arc::new(EventHub::new(32));
+        let runtime = RuntimeManager::new(store.clone(), hub.clone());
+        let proj = store
+            .create_project("repo", tmp.to_str().unwrap(), "main", "")
+            .unwrap();
+        let task = store
+            .insert_task_row_full(
+                &proj.id,
+                "Claude Truncated",
+                TaskState::Running,
+                "run",
+                tmp.to_str().unwrap(),
+                "main",
+                "claude_code",
+                None,
+                DEFAULT_DISK_LIMIT_BYTES,
+                10,
+                3,
+                0,
+            )
+            .unwrap();
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "check".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string()],
+                    cwd: tmp.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while runtime.is_task_running(&task.id) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!runtime.is_task_running(&task.id));
+        let detail = store.get_task_detail(&task.id).unwrap();
+        assert_eq!(detail.task.state, TaskState::Failed);
+        assert!(!detail
+            .events
+            .iter()
+            .any(|e| e.kind == EventKind::AcceptanceReady));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

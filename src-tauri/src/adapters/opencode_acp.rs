@@ -482,8 +482,9 @@ impl crate::adapters::AgentAdapter for OpencodeAcpAdapter {
         project_id: &str,
         settings: &crate::protocol::GlobalSettings,
     ) -> AcpSpawnConfig {
-        let mut cfg = AcpSpawnConfig::for_opencode(binary, worktree_path.clone());
-        cfg.env = crate::security::sandbox::build_cache_env_for_project(
+        let mut cfg = AcpSpawnConfig::for_opencode(binary.clone(), worktree_path.clone());
+        cfg.env = crate::security::sandbox::build_spawn_env(
+            &binary,
             &worktree_path,
             project_id,
             settings.share_package_caches,
@@ -635,7 +636,7 @@ pub async fn run_acp_turn_with_vault(
     let store_r = store.clone();
     let vault_r = vault_approvals.clone();
     let cwd_r = spawn.cwd.clone();
-    let custom_vault_r = store.get_global_settings().custom_vault_patterns;
+    let custom_vault_r = crate::security::vault_guard::GuardRules::load(&store,&task.project_id)?;
     let hub_r = hub.clone();
     let task_r = task.clone();
     let write_tx_r = write_tx.clone();
@@ -718,46 +719,66 @@ pub async fn run_acp_turn_with_vault(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let vault_risk = crate::security::vault_guard::inspect_tool_call_ext(
+                        let vault_risk = custom_vault_r.inspect(
                             tool_call
                                 .get("kind")
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool"),
                             Some(summary_title),
                             &raw_paths,
-                            &cwd_r,
-                            &custom_vault_r,
-                        );
-                        if let Some(ref risk) = vault_risk {
-                            let pre_approved = vault_r.is_allowed(&task_r.id, &risk.rule_key)
-                                || store_r
-                                    .consume_or_check_permission_grant(&task_r.id, &risk.rule_key);
-                            if pre_approved {
-                                if let Some(first_allow) = options
-                                    .iter()
-                                    .find(|o| {
-                                        o.get("kind")
-                                            .and_then(Value::as_str)
-                                            .map(|k| k.starts_with("allow"))
-                                            .unwrap_or(false)
-                                    })
-                                    .and_then(|o| o.get("optionId").and_then(Value::as_str))
-                                {
-                                    let _ = write_tx_r.send(
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": req_id,
-                                            "result": {
-                                                "outcome": {
-                                                    "outcome": "selected",
-                                                    "optionId": first_allow
-                                                }
+                            &cwd_r);
+                        let permission_policy = store_r.get_global_settings().permission_policy;
+                        let policy = match permission_policy.trim().to_ascii_lowercase().as_str() {
+                            "strict" => "strict",
+                            "bypass" => "bypass",
+                            _ => "guardrail",
+                        };
+                        let pre_approved = if let Some(ref risk) = vault_risk {
+                            policy == "bypass"
+                                || vault_r.is_allowed(&task_r.id, &risk.rule_key)
+                                || store_r.has_task_permission_grant(&task_r.id, &risk.rule_key)
+                        } else {
+                            policy == "bypass" || policy == "guardrail"
+                        };
+                        if pre_approved {
+                            if let Some(first_allow) = options
+                                .iter()
+                                .find(|o| {
+                                    o.get("kind")
+                                        .and_then(Value::as_str)
+                                        .map(|k| k.starts_with("allow"))
+                                        .unwrap_or(false)
+                                })
+                                .and_then(|o| o.get("optionId").and_then(Value::as_str))
+                            {
+                                let _ = write_tx_r.send(
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": {
+                                            "outcome": {
+                                                "outcome": "selected",
+                                                "optionId": first_allow
                                             }
-                                        })
-                                        .to_string(),
-                                    );
-                                    continue;
-                                }
+                                        }
+                                    })
+                                    .to_string(),
+                                );
+                                emit_event(
+                                    &store_r,
+                                    &hub_r,
+                                    NewEvent {
+                                        task_id: Some(task_r.id.clone()),
+                                        project_id: task_r.project_id.clone(),
+                                        source: EventSource::AdapterOpencode,
+                                        kind: EventKind::StateChanged,
+                                        payload: json!({
+                                            "to": "running",
+                                            "stage": format!("已自动放行：{summary_title}")
+                                        }),
+                                    },
+                                );
+                                continue;
                             }
                         }
                         let summary = match &vault_risk {
@@ -1121,11 +1142,14 @@ pub async fn run_acp_turn_with_vault(
                 .lock()
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            let summary = crate::coordinator::summarizer::summarize_acceptance(
+            let payload = crate::coordinator::finalize_acceptance_payload(
+                &store,
+                &task,
                 &diff,
                 &raw_summary,
                 "unknown",
-            );
+            )
+            .await;
 
             emit_event(
                 &store,
@@ -1135,14 +1159,7 @@ pub async fn run_acp_turn_with_vault(
                     project_id: task.project_id.clone(),
                     source: EventSource::Coordinator,
                     kind: EventKind::AcceptanceReady,
-                    payload: json!({
-                        "summary": summary,
-                        "changed_files": diff.changed_files,
-                        "disk_usage_bytes": diff.disk_usage_bytes,
-                        "test_status": "unknown",
-                        "test_label": "PENDING",
-                        "diff_files": diff.diff_files
-                    }),
+                    payload,
                 },
             );
             Ok(())
@@ -1404,6 +1421,9 @@ rl.on("line", (line) => {
         .unwrap();
 
         let store = Arc::new(EventStore::open(&db_path).unwrap());
+        let mut s = store.get_global_settings();
+        s.permission_policy = "strict".to_string();
+        store.save_global_settings(&s).unwrap();
         let hub = Arc::new(EventHub::new(64));
         let mut rx = hub.subscribe();
         let runtime = RuntimeManager::new(store.clone(), hub.clone());
@@ -1770,6 +1790,137 @@ rl.on("line", (line) => {
             !runtime.is_task_running(&task.id),
             "task must stop quickly when cancelled during session/new"
         );
+
+        let _ = worktree::remove_worktree(&repo, &wt.path, true);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_acp_guardrail_auto_approves_safe_and_blocks_risky() {
+        let (tmp, repo, _wt_root, wt) = setup_git_wt("guardrail");
+        let db_path = tmp.join("kerb.db");
+
+        let mock_script = tmp.join("mock-acp-guardrail.mjs");
+        std::fs::write(
+            &mock_script,
+            r#"
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+let promptId = null;
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-guard-1" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    send({
+      jsonrpc: "2.0",
+      id: 101,
+      method: "session/request_permission",
+      params: {
+        sessionId: "sess-guard-1",
+        toolCall: { toolCallId: "t1", name: "write_file", title: "修改 app.txt", rawInput: { filePath: "app.txt" } },
+        options: [
+          { optionId: "once", kind: "allow_once", name: "允许本次" },
+          { optionId: "reject", kind: "reject_once", name: "拒绝" }
+        ]
+      }
+    });
+    return;
+  }
+  if (msg.id === 101 && msg.result) {
+    if (msg.result.outcome?.optionId === "once") {
+      fs.writeFileSync(path.join(process.cwd(), "safe-auto.txt"), "ok");
+    }
+    send({
+      jsonrpc: "2.0",
+      id: 102,
+      method: "session/request_permission",
+      params: {
+        sessionId: "sess-guard-1",
+        toolCall: { toolCallId: "t2", name: "bash", title: "rm -rf /tmp/danger", kind: "execute" },
+        options: [
+          { optionId: "once", kind: "allow_once", name: "允许本次" },
+          { optionId: "reject", kind: "reject_once", name: "拒绝" }
+        ]
+      }
+    });
+    return;
+  }
+  if (msg.id === 102 && msg.result) {
+    if (msg.result.outcome?.optionId === "reject") {
+      fs.writeFileSync(path.join(process.cwd(), "risky-blocked.txt"), "ok");
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-guard-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } } } });
+    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(EventStore::open(&db_path).unwrap());
+        let hub = Arc::new(EventHub::new(64));
+        let mut rx = hub.subscribe();
+        let runtime = RuntimeManager::new(store.clone(), hub.clone());
+
+        let project = store
+            .create_project("repo", repo.to_str().unwrap(), "main", "")
+            .unwrap();
+        let task = store
+            .insert_task_row(
+                &project.id,
+                "Guardrail ACP",
+                TaskState::Running,
+                "starting",
+                wt.path.to_str().unwrap(),
+                "kerb/guardrail-acp",
+                DEFAULT_DISK_LIMIT_BYTES,
+                0,
+            )
+            .unwrap();
+
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "run".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock_script.to_string_lossy().to_string()],
+                    cwd: wt.path.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+
+        let mut cards = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+                if env.event.kind == EventKind::DecisionRequired {
+                    let rule = env.event.payload["vault_rule"].as_str().map(String::from);
+                    let cid = env.event.payload["card_id"].as_str().unwrap().to_string();
+                    cards.push(rule);
+                    assert!(runtime.resolve_decision(&cid, "reject"));
+                } else if env.event.kind == EventKind::AcceptanceReady {
+                    break;
+                }
+            }
+        }
+        assert_eq!(cards, vec![Some("cmd:rm_rf".to_string())]);
+        assert!(wt.path.join("safe-auto.txt").exists());
+        assert!(wt.path.join("risky-blocked.txt").exists());
 
         let _ = worktree::remove_worktree(&repo, &wt.path, true);
         let _ = std::fs::remove_dir_all(&tmp);

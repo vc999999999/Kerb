@@ -8,10 +8,17 @@ import type {
   ExternalOpenTarget,
   GlobalSettings,
   HubEnvelope,
+  MemoryArchiveItem,
+  MemoryCreateInput,
+  MemoryItem,
+  MemorySleepReport,
+  MemoryUpdateInput,
   MergeSafetyStatus,
   OrphanWorktreeInfo,
   PlanTaskItem,
+  PlanPreviewPayload,
   Project,
+  QuickInitResult,
   ReviewComment,
   RuntimeStatus,
   SetGlobalSettingsResult,
@@ -22,6 +29,12 @@ import type {
 
 export const HARNESS_EVENT_CHANNEL = "kerb://harness-event";
 export const FOCUS_TASK_CHANNEL = "kerb://focus-task";
+
+type CoordinatorReply =
+  | { kind: "tasks"; tasks: Task[] }
+  | { kind: "plan"; plan: PlanPreviewPayload }
+  | { kind: "status"; text: string }
+  | { kind: "reply"; text: string };
 
 export const kerbApi = {
   getBootstrapState(): Promise<BootstrapState> {
@@ -91,8 +104,8 @@ export const kerbApi = {
   readEventBlob(rawRef: string): Promise<string> {
     return invoke<string>("read_event_blob", { rawRef });
   },
-  sendCoordinatorMessage(projectId: string, message: string): Promise<Task[]> {
-    return invoke<Task[]>("send_coordinator_message", { projectId, message });
+  sendCoordinatorMessage(projectId: string, message: string): Promise<CoordinatorReply> {
+    return invoke<CoordinatorReply>("send_coordinator_message", { projectId, message });
   },
   setProjectRepo(projectId: string, repoPath: string): Promise<SetProjectRepoResult> {
     return invoke<SetProjectRepoResult>("set_project_repo", { projectId, repoPath });
@@ -106,17 +119,26 @@ export const kerbApi = {
       coordinatorInstructions: coordinatorInstructions ?? null,
     });
   },
+  quickInitWorkspace(): Promise<QuickInitResult> {
+    return invoke<QuickInitResult>("quick_init_workspace");
+  },
   removeProject(projectId: string): Promise<void> {
     return invoke<void>("remove_project", { projectId });
   },
   cancelTask(taskId: string): Promise<HubEnvelope> {
     return invoke<HubEnvelope>("cancel_task", { taskId });
   },
+  steerTaskSampling(taskId: string, samplingToken: string): Promise<HubEnvelope> {
+    return invoke<HubEnvelope>("steer_task_sampling", { taskId, samplingToken });
+  },
   retryTask(taskId: string): Promise<HubEnvelope> {
     return invoke<HubEnvelope>("retry_task", { taskId });
   },
   archiveTask(taskId: string, force = false): Promise<HubEnvelope[]> {
     return invoke<HubEnvelope[]>("archive_task", { taskId, force });
+  },
+  deleteTask(taskId: string, force = true): Promise<HubEnvelope> {
+    return invoke<HubEnvelope>("delete_task", { taskId, force });
   },
   diffCheckpoint(taskId: string, checkpointId: string): Promise<DiffFileSnapshot[]> {
     return invoke<DiffFileSnapshot[]>("diff_checkpoint", { taskId, checkpointId });
@@ -189,6 +211,40 @@ export const kerbApi = {
       kind,
       taskId: taskId ?? null,
     });
+  },
+  listMemories(
+    projectId?: string | null,
+    category?: string | null,
+    query?: string | null,
+    offset = 0,
+  ): Promise<MemoryItem[]> {
+    return invoke<MemoryItem[]>("list_memories", {
+      projectId: projectId ?? null,
+      category: category ?? null,
+      query: query ?? null,
+      offset,
+    });
+  },
+  createMemory(input: MemoryCreateInput): Promise<MemoryItem> {
+    return invoke<MemoryItem>("create_memory", { input });
+  },
+  updateMemory(id: string, input: MemoryUpdateInput): Promise<MemoryItem> {
+    return invoke<MemoryItem>("update_memory", { id, input });
+  },
+  archiveMemory(id: string): Promise<void> {
+    return invoke<void>("archive_memory", { id });
+  },
+  listMemoryArchive(projectId: string | null, offset = 0): Promise<MemoryArchiveItem[]> {
+    return invoke<MemoryArchiveItem[]>("list_memory_archive", { projectId, offset });
+  },
+  restoreMemory(archiveId: string): Promise<MemoryItem> {
+    return invoke<MemoryItem>("restore_memory", { archiveId });
+  },
+  runMemorySleep(): Promise<MemorySleepReport> {
+    return invoke<MemorySleepReport>("run_memory_sleep");
+  },
+  addProjectSqlGuard(projectId: string, tableName: string): Promise<void> {
+    return invoke("add_project_sql_guard", { projectId, tableName });
   },
   onHarnessEvent(handler: (env: HubEnvelope) => void): Promise<UnlistenFn> {
     return listen<HubEnvelope>(HARNESS_EVENT_CHANNEL, (event) => {

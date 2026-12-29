@@ -263,6 +263,45 @@ fn managed(repo: &Path, wt: &Path, branch: &str) -> bool {
     })
 }
 
+pub fn is_git_workspace(path: &Path) -> bool {
+    let git_entry = path.join(".git");
+    git_entry.is_dir() && !git_entry.is_symlink()
+}
+
+/// Validates either a local Git repository (returning its default branch) or an ordinary
+/// local directory (returning `default_branch = "local"`).
+pub fn validate_workspace(raw_path: &str) -> Result<RepoInfo, WorktreeError> {
+    match validate_git_repo(raw_path) {
+        Ok(info) => Ok(info),
+        Err(git_err) => {
+            let expanded = expand_tilde(raw_path);
+            if !expanded.is_absolute() || !expanded.is_dir() || raw_path.contains(['\n', '\r']) {
+                return Err(WorktreeError::InvalidRepo(format!(
+                    "路径不存在或不是文件夹: {}",
+                    expanded.display()
+                )));
+            }
+            let root = expanded.canonicalize()?;
+            if root.parent().is_none() {
+                return Err(WorktreeError::InvalidRepo("不能将系统根目录作为工作区".into()));
+            }
+            if root.join(".git").exists() {
+                return Err(git_err);
+            }
+            let name = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace")
+                .to_string();
+            Ok(RepoInfo {
+                root,
+                name,
+                default_branch: "local".to_string(),
+            })
+        }
+    }
+}
+
 pub fn task_workspace(
     project: &crate::protocol::Project,
     task: &crate::protocol::Task,
@@ -274,18 +313,24 @@ pub fn task_workspace(
         || !wt.is_absolute()
         || wt.canonicalize().ok().as_ref() != Some(&wt)
         || repo.canonicalize().ok().as_ref() != Some(&repo)
-        || !repo.join(".git").is_dir()
-        || repo.join(".git").is_symlink()
-        || (wt != repo && !managed(&repo, &wt, &task.branch_name))
     {
         return Err("工作区已丢失或与项目不匹配".into());
     }
-    if run_git(&wt, &["symbolic-ref", "--short", "HEAD"])
-        .as_deref()
-        .ok()
-        != Some(&task.branch_name)
-    {
-        return Err("工作区分支与任务不匹配".into());
+    if is_git_workspace(&repo) {
+        if wt != repo && !managed(&repo, &wt, &task.branch_name) {
+            return Err("工作区已丢失或与项目不匹配".into());
+        }
+        if run_git(&wt, &["symbolic-ref", "--short", "HEAD"])
+            .as_deref()
+            .ok()
+            != Some(&task.branch_name)
+        {
+            return Err("工作区分支与任务不匹配".into());
+        }
+        return Ok(wt);
+    }
+    if project.default_branch != "local" || wt != repo || repo.join(".git").exists() {
+        return Err("本地工作目录已变更或包含无效 Git 标记".into());
     }
     Ok(wt)
 }
@@ -1577,5 +1622,68 @@ mod tests {
         assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "untouched");
         std::fs::remove_dir_all(repo).unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn validate_and_task_workspace_support_plain_local_directory() {
+        let dir = std::env::temp_dir().join(format!("kerb-local-ws-{}", new_id()));
+        let other = std::env::temp_dir().join(format!("kerb-local-other-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let canon = dir.canonicalize().unwrap();
+
+        let info = validate_workspace(dir.to_str().unwrap()).expect("plain dir should be accepted");
+        assert_eq!(info.root, canon);
+        assert_eq!(info.default_branch, "local");
+        assert!(!is_git_workspace(&info.root));
+
+        let repo = init_temp_git_repo("git-ws");
+        let git_info = validate_workspace(repo.to_str().unwrap()).expect("git repo should be accepted");
+        assert_eq!(git_info.default_branch, "main");
+        assert!(is_git_workspace(&git_info.root));
+
+        assert!(validate_workspace("/").is_err());
+        assert!(validate_workspace(dir.join("missing").to_str().unwrap()).is_err());
+
+        let project = crate::protocol::Project {
+            id: "p-local".into(),
+            name: "local".into(),
+            repo_path: canon.to_string_lossy().to_string(),
+            default_branch: "local".into(),
+            coordinator_instructions: String::new(),
+            adapter_override: None,
+            created_at: String::new(),
+        };
+        let task = crate::protocol::Task {
+            id: "t-local".into(),
+            project_id: "p-local".into(),
+            title: "local task".into(),
+            state: crate::protocol::TaskState::Running,
+            stage: String::new(),
+            blocked_kind: None,
+            unread_alert: false,
+            muted: false,
+            worktree_path: canon.to_string_lossy().to_string(),
+            branch_name: "local".into(),
+            adapter_kind: "codex".into(),
+            task_template: None,
+            session_id: None,
+            last_error_summary: None,
+            disk_usage_bytes: 0,
+            quota_disk_limit_bytes: 1024,
+            quota_timeout_secs: 60,
+            quota_max_errors: 3,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(task_workspace(&project, &task).unwrap(), canon);
+
+        let mut outside = task.clone();
+        outside.worktree_path = other.canonicalize().unwrap().to_string_lossy().to_string();
+        assert!(task_workspace(&project, &outside).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

@@ -20,7 +20,28 @@ use tokio::sync::{mpsc, oneshot};
 
 type ActiveTasks = Arc<Mutex<HashMap<String, ActiveTurn>>>;
 
+/// A capability scoped to a single in-flight SQL command, never to a task history.
+#[derive(Clone, Default)]
+pub struct Sampling(Arc<Mutex<Option<(String, String)>>>);
+
+impl Sampling {
+    pub fn arm(&self, call_id: &str) -> String {
+        let token = new_id();
+        *self.0.lock().unwrap() = Some((call_id.to_owned(), token.clone()));
+        token
+    }
+
+    pub fn finish(&self, call_id: &str) -> Option<String> {
+        let mut current = self.0.lock().unwrap();
+        if current.as_ref().is_some_and(|(id, _)| id == call_id) {
+            return current.take().map(|(_, token)| token);
+        }
+        None
+    }
+}
+
 struct ActiveTurn {
+    sampling: Sampling,
     cancel: mpsc::Sender<()>,
     cwd: std::path::PathBuf,
     cancelling: bool,
@@ -147,6 +168,7 @@ impl RuntimeManager {
         let wt = crate::worktree::expand_tilde(&task.worktree_path);
         let cwd = wt.canonicalize().unwrap_or_else(|_| wt.clone());
         let (cancel_tx, cancel_rx) = mpsc::channel(1);
+        let sampling = Sampling::default();
         {
             let mut map = self.active_tasks.lock().map_err(|_| "任务注册表不可用")?;
             if map.contains_key(&task_id) {
@@ -162,6 +184,7 @@ impl RuntimeManager {
                 task_id.clone(),
                 ActiveTurn {
                     cancel: cancel_tx,
+                    sampling: sampling.clone(),
                     cwd,
                     cancelling: false,
                 },
@@ -220,6 +243,7 @@ impl RuntimeManager {
             hub: self.hub.clone(),
             pending_decisions: self.pending_decisions.clone(),
             vault_approvals: self.vault_approvals.clone(),
+            sampling,
             cancel_rx,
         };
         handle.spawn(async move {
@@ -261,6 +285,19 @@ impl RuntimeManager {
         } else {
             false
         }
+    }
+
+    pub fn cancel_slow_query(&self, task_id: &str, token: &str) -> Result<(), String> {
+        let mut active = self.active_tasks.lock().map_err(|_| "任务注册表不可用")?;
+        let turn = active.get_mut(task_id).ok_or("查询已经结束")?;
+        let mut current = turn.sampling.0.lock().map_err(|_| "查询状态不可用")?;
+        if turn.cancelling || !current.as_ref().is_some_and(|(_, id)| id == token) {
+            return Err("慢查询已结束或已切换".into());
+        }
+        turn.cancel.try_send(()).map_err(|_| "查询已经结束")?;
+        turn.cancelling = true;
+        *current = None;
+        Ok(())
     }
 
     pub fn cancel_task(&self, task_id: &str) -> bool {
@@ -405,6 +442,46 @@ mod tests {
 
         drop(runtime);
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_slow_query_rejects_stale_token_and_idle_task() {
+        let dir = std::env::temp_dir().join(format!("kerb-rt-sample-{}", new_id()));
+        let store =
+            Arc::new(EventStore::open_with_blobs(&dir.join("test.db"), dir.join("blobs")).unwrap());
+        let hub = Arc::new(EventHub::new(32));
+        let runtime = RuntimeManager::new(store.clone(), hub);
+        let project = store
+            .create_project("test", dir.to_str().unwrap(), "main", "")
+            .unwrap();
+        let task = store
+            .insert_task_row_full(
+                &project.id,
+                "Idle Task",
+                TaskState::Done,
+                "done",
+                dir.to_str().unwrap(),
+                "main",
+                "codex",
+                None,
+                1 << 30,
+                10,
+                3,
+                0,
+            )
+            .unwrap();
+
+        assert!(runtime.cancel_slow_query(&task.id, "stale-token").is_err());
+        assert_eq!(store.get_task(&task.id).unwrap().state, TaskState::Done);
+
+        let sampling = Sampling::default();
+        let tok1 = sampling.arm("c1");
+        let tok2 = sampling.arm("c2");
+        assert!(sampling.finish("c1").is_none());
+        assert_eq!(sampling.finish("c2").as_deref(), Some(tok2.as_str()));
+        assert_ne!(tok1, tok2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

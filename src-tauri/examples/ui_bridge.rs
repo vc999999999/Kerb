@@ -42,7 +42,10 @@ fn main() {
             commands::simulate_event,
             commands::send_coordinator_message,
             commands::resolve_decision,
+            commands::steer_task_sampling,
             commands::add_project,
+            commands::quick_init_workspace,
+            commands::remove_project,
             commands::get_task_live_diff,
             commands::scan_orphan_worktrees,
             commands::get_merge_safety,
@@ -53,7 +56,16 @@ fn main() {
             commands::open_task_workspace,
             commands::save_review_comment,
             commands::submit_review_comments,
-            commands::archive_task
+            commands::archive_task,
+            commands::delete_task,
+            commands::list_memories,
+            commands::create_memory,
+            commands::update_memory,
+            commands::archive_memory,
+            commands::list_memory_archive,
+            commands::restore_memory,
+            commands::run_memory_sleep,
+            commands::add_project_sql_guard
         ])
         .build(mock_context(noop_assets()))
         .unwrap();

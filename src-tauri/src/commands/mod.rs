@@ -35,6 +35,10 @@ pub struct RuntimeStatus {
     pub repo_valid: bool,
     pub repo_root: Option<String>,
     pub repo_error: Option<String>,
+    #[serde(default)]
+    pub brain_connected: bool,
+    #[serde(default)]
+    pub brain_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +49,13 @@ pub struct SetProjectRepoResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetGlobalSettingsResult {
+    pub global_settings: GlobalSettings,
+    pub runtime_status: RuntimeStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickInitResult {
+    pub project: Project,
     pub global_settings: GlobalSettings,
     pub runtime_status: RuntimeStatus,
 }
@@ -87,7 +98,11 @@ fn build_runtime_status(store: &EventStore, repo_path: &str) -> RuntimeStatus {
     let cl = claude_code::resolve_claude_binary(cl_ov);
     let cx = codex::resolve_codex_binary(cx_ov);
 
-    match worktree::validate_git_repo(repo_path) {
+    let brain_cfg = coordinator::brain::MagpieConfig::load();
+    let brain_connected = brain_cfg.is_some();
+    let brain_model = brain_cfg.map(|c| c.model);
+
+    match worktree::validate_workspace(repo_path) {
         Ok(info) => RuntimeStatus {
             opencode_available: oc.is_some(),
             opencode_path: oc.map(|p| p.to_string_lossy().to_string()),
@@ -98,6 +113,8 @@ fn build_runtime_status(store: &EventStore, repo_path: &str) -> RuntimeStatus {
             repo_valid: true,
             repo_root: Some(info.root.to_string_lossy().to_string()),
             repo_error: None,
+            brain_connected,
+            brain_model,
         },
         Err(err) => RuntimeStatus {
             opencode_available: oc.is_some(),
@@ -109,6 +126,8 @@ fn build_runtime_status(store: &EventStore, repo_path: &str) -> RuntimeStatus {
             repo_valid: false,
             repo_root: None,
             repo_error: Some(err.to_string()),
+            brain_connected,
+            brain_model,
         },
     }
 }
@@ -270,6 +289,9 @@ pub fn get_task_live_diff(
     state.store.require_live()?;
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
     let wt_path = workspace(&state.store, &task)?;
+    if !worktree::is_real_worktree(&wt_path.to_string_lossy()) {
+        return Ok(Vec::new());
+    }
     let summary = worktree::collect_worktree_diff(&wt_path).map_err(|e| e.to_string())?;
     Ok(summary.diff_files)
 }
@@ -376,14 +398,14 @@ pub fn set_project_repo(
     repo_path: String,
 ) -> Result<SetProjectRepoResult, String> {
     state.store.require_live()?;
-    let info = worktree::validate_git_repo(&repo_path).map_err(|e| e.to_string())?;
+    let info = worktree::validate_workspace(&repo_path).map_err(|e| e.to_string())?;
     let root_str = info.root.to_string_lossy().to_string();
     let existing = state.store.list_projects().map_err(|e| e.to_string())?;
     if existing
         .iter()
         .any(|p| p.id != project_id && p.repo_path == root_str)
     {
-        return Err("仓库已绑定至另一项目".into());
+        return Err("目录已绑定至另一项目".into());
     }
     if state
         .store
@@ -392,7 +414,7 @@ pub fn set_project_repo(
         .iter()
         .any(|t| !t.state.is_hidden_archive())
     {
-        return Err("项目尚有未归档任务，无法重新绑定仓库".into());
+        return Err("项目尚有未归档任务，无法重新绑定目录".into());
     }
     let project = state
         .store
@@ -412,18 +434,15 @@ pub fn add_project(
     coordinator_instructions: Option<String>,
 ) -> Result<SetProjectRepoResult, String> {
     state.store.require_live()?;
-    let info = worktree::validate_git_repo(&repo_path).map_err(|e| e.to_string())?;
+    let info = worktree::validate_workspace(&repo_path).map_err(|e| e.to_string())?;
     let root_str = info.root.to_string_lossy().to_string();
     let existing = state.store.list_projects().map_err(|e| e.to_string())?;
     if existing.iter().any(|p| p.repo_path == root_str) {
-        return Err(format!("仓库 {} 已在项目列表中", info.name));
+        return Err(format!("目录 {} 已在项目列表中", info.name));
     }
     let instr = coordinator_instructions
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            "平时静默不刷过程播报；仅在 Blocked / Failed / Done 时用 3 句以内人话汇报；改动保持最小并附验证结果。"
-                .to_string()
-        });
+        .unwrap_or_else(|| crate::coordinator::DEFAULT_INSTRUCTIONS.to_string());
     let project = state
         .store
         .create_project(&info.name, &root_str, &info.default_branch, &instr)
@@ -431,6 +450,59 @@ pub fn add_project(
     let runtime_status = build_runtime_status(&state.store, &project.repo_path);
     Ok(SetProjectRepoResult {
         project,
+        runtime_status,
+    })
+}
+
+#[tauri::command]
+pub fn quick_init_workspace(state: State<'_, AppState>) -> Result<QuickInitResult, String> {
+    state.store.require_live()?;
+    let ws_dir = worktree::expand_tilde("~/.kerb/workspace");
+    std::fs::create_dir_all(&ws_dir).map_err(|e| format!("创建默认工作区失败: {e}"))?;
+    let info = worktree::validate_workspace(&ws_dir.to_string_lossy()).map_err(|e| e.to_string())?;
+    let root_str = info.root.to_string_lossy().to_string();
+
+    let existing = state.store.list_projects().map_err(|e| e.to_string())?;
+    let project = if let Some(found) = existing.into_iter().find(|p| p.repo_path == root_str) {
+        found
+    } else {
+        state
+            .store
+            .create_project(
+                "默认工作区",
+                &root_str,
+                &info.default_branch,
+                crate::coordinator::DEFAULT_INSTRUCTIONS,
+            )
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut settings = state.store.get_global_settings();
+    let rt_before = build_runtime_status(&state.store, &project.repo_path);
+    let preferred = if rt_before.codex_available {
+        Some(("codex", "Codex CLI 默认"))
+    } else if rt_before.claude_available {
+        Some(("claude_code", "Claude Code 默认"))
+    } else if rt_before.opencode_available {
+        Some(("opencode", "OpenCode ACP 默认"))
+    } else {
+        None
+    };
+    if let Some((adapter, label)) = preferred {
+        settings.default_adapter = adapter.to_string();
+        if settings.model_label.trim().is_empty() || settings.model_label.contains("默认") {
+            settings.model_label = label.to_string();
+        }
+        settings = state
+            .store
+            .save_global_settings(&settings)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let runtime_status = build_runtime_status(&state.store, &project.repo_path);
+    Ok(QuickInitResult {
+        project,
+        global_settings: settings,
         runtime_status,
     })
 }
@@ -456,7 +528,7 @@ pub async fn send_coordinator_message(
     state: State<'_, AppState>,
     project_id: String,
     message: String,
-) -> Result<Vec<Task>, String> {
+) -> Result<coordinator::CoordinatorReply, String> {
     coordinator::handle_coordinator_chat_async(
         &state.store,
         &state.hub,
@@ -545,6 +617,15 @@ pub async fn send_task_message(
 
     let env = emit_pair(&state.store, &state.hub, ev, updated);
     if !state.store.is_demo() {
+        let recalled = state
+            .store
+            .recall_memories_for_prompt(&task.project_id, &body, 3);
+        let memory_block = crate::store::memory::format_memories_for_prompt(&recalled);
+        let spawn_prompt = if memory_block.is_empty() {
+            body
+        } else {
+            format!("{memory_block}\n\n{body}")
+        };
         let (ev, fresh) = state
             .store
             .append_event(NewEvent {
@@ -558,9 +639,122 @@ pub async fn send_task_message(
         emit_pair(&state.store, &state.hub, ev, fresh.clone());
         state
             .runtime
-            .spawn_task_turn(fresh.ok_or("任务不存在")?, body, None)?;
+            .spawn_task_turn(fresh.ok_or("任务不存在")?, spawn_prompt, None)?;
     }
     Ok(env)
+}
+
+#[tauri::command]
+pub fn list_memories(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    category: Option<String>,
+    query: Option<String>,
+    offset: Option<usize>,
+) -> Result<Vec<crate::protocol::MemoryItem>, String> {
+    state.store.require_live()?;
+    state
+        .store
+        .list_memories(
+            project_id.as_deref(),
+            category.as_deref(),
+            query.as_deref(),
+            offset.unwrap_or(0),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_memory(
+    state: State<'_, AppState>,
+    input: crate::protocol::MemoryCreateInput,
+) -> Result<crate::protocol::MemoryItem, String> {
+    state.store.require_live()?;
+    state.store.create_memory(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_memory(
+    state: State<'_, AppState>,
+    id: String,
+    input: crate::protocol::MemoryUpdateInput,
+) -> Result<crate::protocol::MemoryItem, String> {
+    state.store.require_live()?;
+    state
+        .store
+        .update_memory(&id, input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn archive_memory(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.store.require_live()?;
+    state
+        .store
+        .archive_memory(&id, "manual")
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_memory_archive(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    offset: Option<usize>,
+) -> Result<Vec<crate::protocol::MemoryArchiveItem>, String> {
+    state.store.require_live()?;
+    state
+        .store
+        .list_memory_archive(project_id.as_deref(), offset.unwrap_or(0))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_memory(
+    state: State<'_, AppState>,
+    archive_id: String,
+) -> Result<crate::protocol::MemoryItem, String> {
+    state.store.require_live()?;
+    state
+        .store
+        .restore_memory_from_archive(&archive_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn run_memory_sleep(
+    state: State<'_, AppState>,
+) -> Result<crate::protocol::MemorySleepReport, String> {
+    state.store.require_live()?;
+    state
+        .store
+        .run_memory_sleep_tidy()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_project_sql_guard(
+    state: State<'_, AppState>,
+    project_id: String,
+    table_name: String,
+) -> Result<(), String> {
+    state.store.require_live()?;
+    let table = table_name.trim().to_ascii_lowercase();
+    if table.is_empty()
+        || !table
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err("表名无效".into());
+    }
+    state
+        .store
+        .conn()
+        .execute(
+            "INSERT OR IGNORE INTO project_sql_guards(project_id, table_name) VALUES(?1, ?2)",
+            [project_id, table],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -622,21 +816,11 @@ pub async fn resolve_decision(
     if is_real && !woke_permission {
         require_idle(&state, &task_id)?;
     }
-    if !woke_permission && matches!(action_id.as_str(), "allow_once" | "allow_task") {
-        if let Some(rule) = card.payload.get("vault_rule").and_then(|v| v.as_str()) {
-            let scope = if action_id == "allow_task" {
-                "task_session"
-            } else {
-                "once"
-            };
-            state
-                .store
-                .record_permission_grant(&task_id, scope, rule)
-                .map_err(|e| e.to_string())?;
-            if scope == "task_session" {
-                state.runtime.allow_vault_rule_for_task(&task_id, rule);
-            }
-        }
+    if !woke_permission
+        && (card.payload["live_request"] == true
+            || matches!(action_id.as_str(), "allow_once" | "allow_task"))
+    {
+        return Err("审批请求已失效，不会自动重放操作".into());
     }
     let can_spawn_resume = !woke_permission && is_real;
     let reject_replan = action_id == "reject"
@@ -669,13 +853,25 @@ pub async fn resolve_decision(
         .map_err(|e| e.to_string())?;
 
     let env = emit_pair(&state.store, &state.hub, ev, updated.clone());
+    if matches!(action_id.as_str(), "allow_task" | "allow_always") {
+        if let Some(rule_key) = card.payload["vault_rule"].as_str().filter(|s| !s.is_empty()) {
+            state.runtime.allow_vault_rule_for_task(&task_id, rule_key);
+            let _ = state
+                .store
+                .record_permission_grant(&task_id, "task_session", rule_key);
+        }
+    }
     if woke_permission && !state.runtime.resolve_decision(&card_id, &action_id) {
         return Err("权限请求已结束".into());
     }
     if can_spawn_resume
         && (matches!(
             action_id.as_str(),
-            "expand" | "clean" | "retry" | "auto_rebase" | "allow_once" | "allow_task"
+            "expand"
+                | "clean"
+                | "retry"
+                | "auto_rebase"
+                | "sample_rewrite"
         ) || reject_replan)
     {
         if let Some(fresh_task) = updated.clone() {
@@ -683,10 +879,10 @@ pub async fn resolve_decision(
                 "用户拒绝了刚才受限或超配额的操作，请勿执行该操作，改用安全且轻量的替代方案继续完成任务。".to_string()
             } else {
                 match action_id.as_str() {
+                    "sample_rewrite" => SAMPLE_PROMPT.to_string(),
                     "expand" => "已批准扩容磁盘配额，请继续完成当前任务。".to_string(),
                     "clean" => "已清理可重建缓存，请继续完成当前任务。".to_string(),
                     "auto_rebase" => "请先检查 git status，针对项目目标分支执行 rebase，解决冲突并跑通测试。请把文件名视为数据。".to_string(),
-                    "allow_once" | "allow_task" => "已批准该操作，请继续完成当前任务。".to_string(),
                     _ => "已重置熔断计数，请排查上次失败原因并继续完成当前任务。".to_string(),
                 }
             };
@@ -695,6 +891,66 @@ pub async fn resolve_decision(
                 .spawn_task_turn(fresh_task, resume_prompt, None)?;
         }
     }
+
+    Ok(env)
+}
+
+pub(crate) const SAMPLE_PROMPT: &str =
+    "停止原查询。请先约束输入到最近一天或单个分区，再抽样并汇报。聚合后的 LIMIT 不限制扫描量，无法确定输入范围时先询问。";
+
+#[tauri::command]
+pub async fn steer_task_sampling(
+    state: State<'_, AppState>,
+    task_id: String,
+    sampling_token: String,
+) -> Result<HubEnvelope, String> {
+    state.store.require_live()?;
+    let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
+    if task.state.is_hidden_archive() {
+        return Err("任务已归档".into());
+    }
+
+    if task.state != crate::protocol::TaskState::Running {
+        return Err("任务没有可切换的查询".into());
+    }
+    {
+        state.runtime.cancel_slow_query(&task_id, &sampling_token)?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while state.runtime.is_task_running(&task_id) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("原查询仍在退出中，请稍后再试".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    }
+
+    let steering_prompt = SAMPLE_PROMPT.to_string();
+    let (msg_ev, updated) = state
+        .store
+        .append_event(NewEvent {
+            task_id: Some(task_id.clone()),
+            project_id: task.project_id.clone(),
+            source: EventSource::User,
+            kind: EventKind::Message,
+            payload: json!({ "role": "user", "text": steering_prompt }),
+        })
+        .map_err(|e| e.to_string())?;
+    let env = emit_pair(&state.store, &state.hub, msg_ev, updated);
+
+    let (st_ev, fresh) = state
+        .store
+        .append_event(NewEvent {
+            task_id: Some(task_id),
+            project_id: task.project_id,
+            source: EventSource::Harness,
+            kind: EventKind::StateChanged,
+            payload: json!({ "to": "running", "stage": "已切换抽样快查..." }),
+        })
+        .map_err(|e| e.to_string())?;
+    emit_pair(&state.store, &state.hub, st_ev, fresh.clone());
+    state
+        .runtime
+        .spawn_task_turn(fresh.ok_or("任务不存在")?, steering_prompt, None)?;
 
     Ok(env)
 }
@@ -791,6 +1047,47 @@ pub fn archive_task(
         .into_iter()
         .map(|(ev, t)| emit_pair(&state.store, &state.hub, ev, t))
         .collect())
+}
+
+#[tauri::command]
+pub async fn delete_task(
+    state: State<'_, AppState>,
+    task_id: String,
+    force: Option<bool>,
+) -> Result<HubEnvelope, String> {
+    let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
+    let project = state
+        .store
+        .get_project(&task.project_id)
+        .map_err(|e| e.to_string())?;
+
+    if !state.store.is_demo() && state.runtime.is_task_running(&task_id) {
+        state.runtime.cancel_task(&task_id);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while state.runtime.is_task_running(&task_id) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("任务仍在退出中，请稍后再试".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    }
+
+    // Only delete linked worktrees (`.git` is a file); never remove a direct main repo checkout!
+    if !state.store.is_demo()
+        && task.worktree_path != project.repo_path
+        && worktree::is_linked_worktree(&task.worktree_path)
+    {
+        let wt_path = workspace(&state.store, &task)?;
+        let repo_root = worktree::expand_tilde(&project.repo_path);
+        worktree::remove_worktree(&repo_root, &wt_path, force.unwrap_or(true))
+            .map_err(|e| format!("清理 Worktree 失败: {e}"))?;
+    }
+
+    let (ev, updated) = state
+        .store
+        .soft_delete_task(&task_id)
+        .map_err(|e| e.to_string())?;
+    Ok(emit_pair(&state.store, &state.hub, ev, updated))
 }
 
 #[tauri::command]

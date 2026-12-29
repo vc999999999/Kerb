@@ -405,13 +405,7 @@ async fn mock_codex_three_error_breaker_and_conflict_keep_manual() {
     let mock_breaker = write_mock(
         &tmp,
         "mock_codex_fail.mjs",
-        r#"
-const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
-emit({ type: "thread.started", thread_id: "cx-err-1" });
-for (let i = 1; i <= 3; i++) {
-  emit({ item: { id: "c" + i, type: "command_execution", command: "npm test", exit_code: 1 } });
-}
-"#,
+        include_str!("fixtures/codex_server.mjs"),
     );
 
     let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
@@ -446,7 +440,7 @@ for (let i = 1; i <= 3; i++) {
             "run tests".to_string(),
             Some(AcpSpawnConfig {
                 program: PathBuf::from("node"),
-                args: vec![mock_breaker.to_string_lossy().to_string()],
+                args: vec![mock_breaker.to_string_lossy().to_string(),"breaker".into()],
                 cwd: wt.path.clone(),
                 env: Vec::new(),
             }),
@@ -571,7 +565,7 @@ async fn mock_claude_is_error_guard_and_codex_timeout_flags_and_post_checkpoint(
     );
     assert_eq!(
         init_cfg.args,
-        vec!["exec", "--json", "-s", "workspace-write", "--", "hello"]
+        vec!["app-server","--stdio"]
     );
     let resume_cfg = kerb_lib::adapters::codex::build_codex_spawn(
         PathBuf::from("codex"),
@@ -583,7 +577,7 @@ async fn mock_claude_is_error_guard_and_codex_timeout_flags_and_post_checkpoint(
     );
     assert_eq!(
         resume_cfg.args,
-        vec!["exec", "resume", "--json", "--", "sess-123", "continue"]
+        vec!["app-server","--stdio"]
     );
 
     let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
@@ -659,17 +653,11 @@ process.exit(0);
     assert_eq!(store.get_task(&t_cc.id).unwrap().state, TaskState::Failed);
 
     // 3. Codex post-turn Shadow Checkpoint creation + silent command timeout circuit breaker
+    std::env::set_var("KERB_DISABLE_BRAIN", "1");
     let mock_codex_ok = write_mock(
         &tmp,
         "mock_codex_cp.mjs",
-        r#"
-import fs from "node:fs";
-import path from "node:path";
-fs.writeFileSync(path.join(process.cwd(), "codex_cp.txt"), "cp-created\n");
-process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "cx-cp-1" }) + "\n");
-process.stdout.write(JSON.stringify({ item: { type: "file_change", changes: [{ path: "codex_cp.txt" }] } }) + "\n");
-process.stdout.write(JSON.stringify({ item: { type: "agent_message", text: "Done." } }) + "\n");
-"#,
+        include_str!("fixtures/codex_server.mjs"),
     );
     let wt2 = worktree::create_worktree(&repo, "repo", "main", "kerb/reg-cx-cp", &wt_root).unwrap();
     let t_cx_ok = store
@@ -694,7 +682,7 @@ process.stdout.write(JSON.stringify({ item: { type: "agent_message", text: "Done
             "write codex_cp.txt".to_string(),
             Some(AcpSpawnConfig {
                 program: PathBuf::from("node"),
-                args: vec![mock_codex_ok.to_string_lossy().to_string()],
+                args: vec![mock_codex_ok.to_string_lossy().to_string(),"checkpoint".into()],
                 cwd: wt2.path.clone(),
                 env: Vec::new(),
             }),

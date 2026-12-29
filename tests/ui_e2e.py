@@ -44,6 +44,7 @@ window.__TAURI_INTERNALS__ = {
 @contextmanager
 def application(browser, url, mode, tmp):
     env = dict(os.environ, KERB_DISABLE_LLM_PLANNER="1",
+               KERB_DISABLE_BRAIN="1",
                KERB_WORKTREE_ROOT=str(tmp / "worktrees"),
                KERB_BLOBS_DIR=str(tmp / "blobs"),
                HOME=str(tmp))
@@ -68,7 +69,7 @@ def application(browser, url, mode, tmp):
         page.add_init_script(INIT)
         page.goto(url, wait_until="networkidle")
         if mode == "demo":
-            expect(page.locator(".brand")).to_contain_text("演示")
+            expect(page.locator(".brand")).to_contain_text("Demo")
         else:
             expect(page.locator(".brand")).to_have_text("Kerb")
         yield page, invoke
@@ -106,48 +107,111 @@ def main():
 
 def run_flows(browser, url, tmp):
     with application(browser, url, "demo", tmp) as (page, invoke):
-        expect(page.get_by_text("+ 仓库", exact=True)).to_have_count(0)
-        # Running tasks stay visibly alive at low contrast: 2 blocked + 1 done + 1 running = 4
-        expect(page.locator(".task-item-compact")).to_have_count(4)
+        # Zero sidebar, zero transcript list
+        expect(page.locator(".sidebar")).to_have_count(0)
+        expect(page.locator(".transcript")).to_have_count(0)
+        expect(page.locator(".ambient-pill")).to_be_visible()
 
-        # Home opens on Agent Ask Deck when >=2 blockers exist
-        expect(page.locator(".ask-deck")).to_be_visible()
-        expect(page.locator(".ask-card-peek").first).to_be_visible()
-        page.locator(".ask-card-peek").first.click()
+        # Three-state counters: 2 Decision, 1 Ready, 1 Running
+        expect(page.locator(".pill-counter.decision")).to_contain_text("2")
+        expect(page.locator(".pill-counter.ready")).to_contain_text("1")
+        expect(page.locator(".pill-counter.running")).to_contain_text("1")
 
-        page.keyboard.press("Control+k")
-        expect(page.locator(".palette")).to_contain_text("模拟一条")
-        expect(page.locator(".palette")).not_to_contain_text("管理本地")
+        # All task capsules start collapsed by default across 3 horizontal lanes
+        expect(page.locator(".task-capsule")).to_have_count(4)
+        expect(page.locator(".capsule-body")).to_have_count(0)
+        expect(page.locator('.capsule-group[data-group="decision"] .task-capsule')).to_have_count(2)
+        expect(page.locator('.capsule-group[data-group="ready"] .task-capsule')).to_have_count(1)
+        expect(page.locator('.capsule-group[data-group="running"] .task-capsule')).to_have_count(1)
+
+        # Verify horizontal 3-column layout and zero horizontal overflow
+        dec_box = page.locator('.capsule-group[data-group="decision"]').bounding_box()
+        rdy_box = page.locator('.capsule-group[data-group="ready"]').bounding_box()
+        run_box = page.locator('.capsule-group[data-group="running"]').bounding_box()
+        assert dec_box["x"] < rdy_box["x"] < run_box["x"], (dec_box, rdy_box, run_box)
+        assert abs(dec_box["y"] - rdy_box["y"]) < 2 and abs(rdy_box["y"] - run_box["y"]) < 2
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+        # Single-open accordion: expand first Decision, then Running -> Decision collapses
+        page.locator('.capsule-group[data-group="decision"] .capsule-row').first.click()
+        expect(page.locator(".capsule-body")).to_have_count(1)
+        expect(page.locator(".capsule-body .focus-card.decision")).to_be_visible()
+
+        page.locator('.capsule-group[data-group="running"] .capsule-row').first.click()
+        expect(page.locator(".capsule-body")).to_have_count(1)
+        expect(page.locator(".capsule-body .focus-card.running-card")).to_be_visible()
+        expect(page.locator(".transcript")).to_have_count(0)
+
+        # Esc collapses back to 0 open
         page.keyboard.press("Escape")
+        expect(page.locator(".capsule-body")).to_have_count(0)
 
-        # Resolve quota decision on webhook thread
-        page.locator(".task-item-compact", has_text="webhook").click()
-        expect(page.locator(".card.decision .card-banner")).to_contain_text("配额超限")
-        page.get_by_role("button", name=re.compile("批准")).click()
-        expect(page.locator(".canvas-title")).to_contain_text("运行中")
-        page.get_by_role("button", name="模拟完成").click()
-        expect(page.locator(".canvas-title")).to_contain_text("待验收")
+        # Resolve both Decision capsules via click -> expand -> Y (each auto-collapses on move)
+        page.locator('.capsule-group[data-group="decision"] .capsule-row').first.click()
+        expect(page.locator(".capsule-body .focus-card.decision")).to_be_visible()
+        page.keyboard.press("y")
+        expect(page.locator(".pill-counter.decision")).to_contain_text("1")
+        expect(page.locator(".pill-counter.running")).to_contain_text("2")
+        expect(page.locator(".capsule-body")).to_have_count(0)
 
-        # Inline File Diff Chips -> slide-out DiffDrawer -> one-click merge
-        page.locator(".task-item-compact", has_text="拆分日志").click()
-        page.locator(".file-chip", has_text="src/logging/error_format.ts").click()
+        page.locator('.capsule-group[data-group="decision"] .capsule-row').first.click()
+        expect(page.locator(".capsule-body .focus-card.decision")).to_be_visible()
+        page.keyboard.press("y")
+        expect(page.locator(".pill-counter.decision")).to_contain_text("0")
+        expect(page.locator(".pill-counter.running")).to_contain_text("3")
+        expect(page.locator(".capsule-body")).to_have_count(0)
+
+        # Expand Ready capsule -> lane widens cleanly with zero horizontal overflow
+        page.locator('.capsule-group[data-group="ready"] .capsule-row').first.click()
+        expect(page.locator(".capsule-body .focus-card.acceptance")).to_be_visible()
+        expect(page.locator(".focus-diff-preview")).to_be_visible()
+        page.wait_for_timeout(260)
+        rdy_exp_box = page.locator('.capsule-group[data-group="ready"]').bounding_box()
+        run_shrunk_box = page.locator('.capsule-group[data-group="running"]').bounding_box()
+        assert rdy_exp_box["width"] >= 520 and rdy_exp_box["width"] > run_shrunk_box["width"] * 1.6, (rdy_exp_box, run_shrunk_box)
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.keyboard.press("d")
         expect(page.locator(".drawer")).to_be_visible()
-        expect(page.locator(".drawer")).not_to_contain_text("刷新实时改动")
+        expect(page.locator(".drawer")).not_to_contain_text("Refresh")
+        expect(page.locator(".drawer")).to_contain_text("redactHeader")
+        page.locator(".drawer-tab", has_text="src/logging/error_format.ts").click()
         expect(page.locator(".drawer")).to_contain_text("formatCompactError")
         page.keyboard.press("Escape")
         expect(page.locator(".drawer")).to_have_count(0)
-        page.get_by_role("button", name=re.compile("模拟合并")).click()
-        expect(page.locator(".task-item-compact", has_text="拆分日志")).to_have_count(0)
 
-        # New conversation -> in-place morphing Task Plan card
-        page.get_by_role("button", name=re.compile("新会话")).click()
-        page.locator(".ai-composer-chip", has_text="先拆解").click()
-        composer = page.locator("#agentComposer")
-        composer.fill("修复登录竞态，顺便补齐限流单元测试")
-        composer.press("Enter")
-        expect(page.locator(".plan-card")).to_be_visible()
-        page.get_by_role("button", name=re.compile("开始执行 2 个任务")).click()
-        expect(page.locator(".plan-card.running")).to_be_visible()
+        page.keyboard.press("m")
+        expect(page.locator(".pill-counter.ready")).to_contain_text("0")
+        expect(page.locator('.capsule-group[data-group="ready"] .task-capsule')).to_have_count(0)
+        expect(page.locator('.capsule-group[data-group="ready"] .lane-empty')).to_be_visible()
+        expect(page.locator(".capsule-body")).to_have_count(0)
+
+        # Quick Dispatch Modal shows workspace chip & creates collapsed Plan capsule in Decision
+        page.keyboard.press("Control+n")
+        expect(page.locator(".quick-dispatch-modal")).to_be_visible()
+        expect(page.locator(".dispatch-ws-chip")).to_contain_text("acme-api")
+        page.locator(".quick-dispatch-modal .ai-composer-chip", has_text="Plan").click()
+        dispatch_input = page.locator("#quickDispatchInput")
+        dispatch_input.fill("修复登录竞态，顺便补齐限流单元测试")
+        dispatch_input.press("Enter")
+
+        expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
+        expect(page.locator('.capsule-group[data-group="decision"] .task-capsule.plan')).to_be_visible()
+        expect(page.locator(".capsule-body")).to_have_count(0)
+        expect(page.locator(".pill-counter.decision")).to_contain_text("1")
+
+        # Expand Plan capsule and launch with Y -> Plan gone, Running=5
+        page.locator(".task-capsule.plan .capsule-row").click()
+        expect(page.locator(".capsule-body .focus-card.plan")).to_be_visible()
+        page.keyboard.press("y")
+        expect(page.locator(".task-capsule.plan")).to_have_count(0)
+        expect(page.locator(".pill-counter.running")).to_contain_text("5")
+        expect(page.locator(".capsule-body")).to_have_count(0)
+
+        # Theme toggle via T
+        page.keyboard.press("t")
+        expect(page.locator("html")).to_have_attribute("data-theme", "paper")
+        page.keyboard.press("t")
+        expect(page.locator("html")).to_have_attribute("data-theme", "carbon")
 
         boot = invoke({"cmd": "get_bootstrap_state", "args": {}})["data"]
         assert len(boot["tasks"]) == 6
@@ -160,41 +224,56 @@ def run_flows(browser, url, tmp):
         ):
             assert "Demo" in invoke({"cmd": cmd, "args": args})["error"]
         assert not (tmp / "worktrees").exists()
-        print("Demo: Ask Deck, transcript chips, drawer diff, merge, morphing plan and IPC restrictions passed")
+        print("Demo: three-state capsules, accordion, Esc/Y/D/M loop, workspace chip, Plan Gate and IPC restrictions passed")
 
     with application(browser, url, "live", tmp) as (page, invoke):
-        expect(page.locator(".task-item-compact")).to_have_count(0)
-        expect(page.get_by_text("欢迎使用 Kerb")).to_be_visible()
-        expect(page.get_by_text("模拟告警")).to_have_count(0)
-        composer = page.locator("#agentComposer")
-        expect(composer).to_be_disabled()
+        expect(page.locator(".sidebar")).to_have_count(0)
+        expect(page.get_by_text("Welcome to Kerb")).to_be_visible()
+        expect(page.locator(".demo-trigger")).to_have_count(0)
 
-        page.keyboard.press("Control+k")
-        expect(page.locator(".palette")).to_contain_text("管理本地")
-        expect(page.locator(".palette")).not_to_contain_text("模拟一条")
+        # Quick init creates default workspace directly on the Ambient Pill strip
+        page.get_by_role("button", name="Quick Start").click()
+        expect(page.locator(".ambient-ws-chip", has_text="默认工作区")).to_be_visible()
+        expect(page.locator(".quick-dispatch-modal")).to_be_visible()
         page.keyboard.press("Escape")
+        expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
 
+        # Open refreshed Workspaces modal directly via '+ Folder' button
+        page.locator(".ambient-ws-add-pill", has_text="+ Folder").click()
+        expect(page.locator(".modal-title")).to_contain_text("Workspaces")
+        plain = tmp / "plain data dir"
+        plain.mkdir()
+        path = page.get_by_placeholder(re.compile("Local folder or Git repo"))
+        path.fill(str(plain))
+        path.press("Enter")
+        expect(page.locator(".modal")).to_contain_text("plain data dir")
+        page.locator(".modal .project-list-row", has_text="plain data dir").get_by_role("button", name="Remove").click()
+        expect(page.locator(".modal")).not_to_contain_text("plain data dir")
+
+        # Replace default workspace with a real Git repo
         repo = tmp / "test repo"
         subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
         subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c",
                         "user.email=test@example.org", "commit", "--allow-empty",
                         "-qm", "init"], check=True)
-        page.get_by_role("button", name="+ 添加本地 Git 仓库").click()
-        path = page.get_by_placeholder(re.compile("输入本地 Git"))
+        path = page.get_by_placeholder(re.compile("Local folder or Git repo"))
         path.fill(str(repo))
         path.press("Enter")
-        expect(page.locator(".modal")).to_contain_text("未就绪")
+        expect(page.locator(".modal")).to_contain_text("Not Ready")
+        page.locator(".modal .project-list-row", has_text="默认工作区").get_by_role("button", name="Remove").click()
         page.keyboard.press("Escape")
 
-        expect(composer).to_be_enabled()
-        composer.fill("修复登录竞态")
-        composer.press("Enter")
+        # Quick Dispatch without CLI keeps modal open and shows inline error
+        page.keyboard.press("Control+n")
+        expect(page.locator(".dispatch-ws-chip")).to_contain_text("test repo")
+        dispatch_input = page.locator("#quickDispatchInput")
+        dispatch_input.fill("修复登录竞态")
+        dispatch_input.press("Enter")
         expect(page.locator(".composer-inline-error")).to_contain_text("CLI")
-        expect(composer).to_have_value("修复登录竞态")
-        expect(page.locator(".task-item-compact")).to_have_count(0)
+        expect(dispatch_input).to_have_value("修复登录竞态")
         assert "Live" in invoke({"cmd": "simulate_event", "args": {"kind": "error"}})["error"]
         assert not (tmp / "worktrees").exists()
-        print("Live: clean start, add Git repo, inline CLI error and simulation rejection passed")
+        print("Live: clean start, inline workspace strip, directory modal, CLI error and simulation rejection passed")
 
         # Deterministic ACP worker: first turn fails missing sessionId, retry writes change.txt
         worker = tmp / "missing-cli"
@@ -214,33 +293,45 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
 });
 """)
         worker.chmod(0o700)
-        composer.press("Enter")
+        dispatch_input.press("Enter")
+        expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
 
-        def wait_state_badge(text):
+        def wait_group_capsule(group, title_text):
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 page.evaluate("window.__TAURI_INTERNALS__.invoke('get_bootstrap_state')")
-                if page.locator(".canvas-title .pill", has_text=text).count():
-                    return
+                loc = page.locator(f'.capsule-group[data-group="{group}"] .task-capsule', has_text=title_text)
+                if loc.count():
+                    return loc.first
                 time.sleep(0.05)
-            raise AssertionError(f"Expected active task state badge '{text}'")
+            raise AssertionError(f"Expected capsule '{title_text}' in group '{group}'")
 
-        wait_state_badge("执行失败")
-        expect(page.locator(".card.decision .card-summary").first).to_contain_text("sessionId")
+        cap = wait_group_capsule("decision", "修复登录竞态")
+        cap.locator(".capsule-row").click()
+        expect(page.locator(".capsule-body .focus-card.decision")).to_contain_text("sessionId")
         (tmp / "ready").touch()
-        page.get_by_role("button", name="重试").click()
-        wait_state_badge("待验收")
+        page.locator(".focus-card.decision").get_by_role("button", name=re.compile("Retry")).click()
+
+        cap = wait_group_capsule("ready", "修复登录竞态")
         assert not (repo / "change.txt").exists()
-        page.locator(".file-chip", has_text="change.txt").click()
+        cap.locator(".capsule-row").click()
+        expect(page.locator(".capsule-body .focus-card.acceptance")).to_contain_text("change.txt")
+
+        # Open DiffDrawer via clicking changed file row
+        page.locator(".focus-file-row", has_text="change.txt").click()
         expect(page.locator(".drawer")).to_contain_text("verified")
         page.keyboard.press("Escape")
-        page.get_by_role("button", name=re.compile("合并回 main")).click()
+        expect(page.locator(".drawer")).to_have_count(0)
+
+        # Merge with M -> Queue Zero and file lands on main
+        page.keyboard.press("m")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and not (repo / "change.txt").exists():
             time.sleep(0.05)
         assert (repo / "change.txt").read_text() == "verified"
         assert not list((tmp / "worktrees").glob("*/*"))
-        print("Live: ACP failure, retry, file chip drawer and one-click merge passed")
+        expect(page.locator(".queue-zero")).to_be_visible()
+        print("Live: ACP failure, retry, expandable Ready capsule, DiffDrawer and M merge passed")
 
         # Merge conflict recovery
         worker.write_text("""#!/usr/bin/env node
@@ -258,22 +349,27 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
 });
 """)
         worker.chmod(0o700)
-        page.get_by_role("button", name=re.compile("新会话")).click()
-        composer.fill("制造合并冲突")
-        composer.press("Enter")
-        wait_state_badge("待验收")
+        page.keyboard.press("Control+n")
+        dispatch_input = page.locator("#quickDispatchInput")
+        dispatch_input.fill("制造合并冲突")
+        dispatch_input.press("Enter")
+        expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
+        cap = wait_group_capsule("ready", "制造合并冲突")
+        cap.locator(".capsule-row").click()
+        expect(page.locator(".capsule-body .focus-card.acceptance")).to_be_visible()
 
         (repo / "change.txt").write_text("main-v2")
         subprocess.run(["git", "-C", repo, "add", "change.txt"], check=True)
         subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c",
                         "user.email=test@example.org", "commit", "-qm", "main-v2"], check=True)
 
-        page.get_by_role("button", name=re.compile("合并回 main")).click()
-        wait_state_badge("需要你")
-        expect(page.locator(".card.decision").first).to_contain_text("change.txt")
+        page.keyboard.press("m")
+        cap = wait_group_capsule("decision", "制造合并冲突")
+        cap.locator(".capsule-row").click()
+        expect(page.locator(".capsule-body .focus-card.decision")).to_contain_text("change.txt")
         assert (repo / "change.txt").read_text() == "main-v2"
-        page.get_by_role("button", name=re.compile("暂不合并")).click()
-        wait_state_badge("待验收")
+        page.locator(".focus-card.decision").get_by_role("button", name=re.compile("Keep Branch")).click()
+        wait_group_capsule("ready", "制造合并冲突")
         assert list((tmp / "worktrees").glob("*/*"))
         print("Live: merge conflict abort and keep_manual passed")
 

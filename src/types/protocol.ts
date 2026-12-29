@@ -6,7 +6,8 @@ export type TaskState =
   | "done"
   | "reviewing"
   | "merged"
-  | "archived";
+  | "archived"
+  | "deleted";
 
 export type BlockedKind = "permission" | "question" | "quota" | "error";
 
@@ -165,6 +166,22 @@ export interface DiffFileSnapshot {
   is_binary?: boolean;
 }
 
+export interface ExperienceSuggestion {
+  lesson_id: string;
+  trigger_kind: string;
+  trigger_label: string;
+  what_failed: string;
+  what_worked: string;
+  suggested_memory: string;
+  suggested_category: MemoryCategory;
+  suggested_guard_pattern?: string | null;
+}
+
+export interface LeadReviewNotice {
+  verdict: string;
+  rework_note?: string | null;
+}
+
 export interface AcceptanceReadyPayload {
   summary: string;
   changed_files: ChangedFileStat[];
@@ -172,6 +189,8 @@ export interface AcceptanceReadyPayload {
   test_status: string;
   test_label?: string;
   diff_files?: DiffFileSnapshot[];
+  experience_suggestion?: ExperienceSuggestion | null;
+  lead_review?: LeadReviewNotice | null;
 }
 
 export interface ReviewCommentEntry {
@@ -203,6 +222,7 @@ export interface GlobalSettings {
   custom_vault_patterns?: string[];
   default_workspace_mode?: "worktree" | "direct";
   worktree_setup_command?: string;
+  permission_policy?: "guardrail" | "strict" | "bypass";
 }
 
 export interface PlanTaskItem {
@@ -269,6 +289,8 @@ export interface RuntimeStatus {
   repo_valid: boolean;
   repo_root: string | null;
   repo_error: string | null;
+  brain_connected?: boolean;
+  brain_model?: string | null;
 }
 
 export interface SetProjectRepoResult {
@@ -277,6 +299,12 @@ export interface SetProjectRepoResult {
 }
 
 export interface SetGlobalSettingsResult {
+  global_settings: GlobalSettings;
+  runtime_status: RuntimeStatus;
+}
+
+export interface QuickInitResult {
+  project: Project;
   global_settings: GlobalSettings;
   runtime_status: RuntimeStatus;
 }
@@ -300,6 +328,73 @@ export interface HubEnvelope {
   event: HarnessEvent;
   task: Task | null;
   toast: ToastAlert | null;
+}
+
+export type MemoryCategory = "schema" | "metric" | "preference" | "temporary";
+
+export interface MemoryItem {
+  id: string;
+  project_id: string | null;
+  category: MemoryCategory;
+  durability: "permanent" | "temporary";
+  content: string;
+  tags: string[];
+  source: string;
+  importance: number;
+  access_count: number;
+  source_task_id: string | null;
+  origin_time: string;
+  expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryArchiveItem {
+  id: string;
+  original_id: string;
+  project_id: string | null;
+  category: MemoryCategory;
+  durability: "permanent" | "temporary";
+  content: string;
+  tags: string[];
+  source: string;
+  importance: number;
+  access_count: number;
+  source_task_id: string | null;
+  origin_time: string;
+  original_created_at: string;
+  original_updated_at: string;
+  archived_at: string;
+  archived_reason: string;
+  merged_into: string | null;
+}
+
+export interface MemoryCreateInput {
+  project_id?: string | null;
+  category?: MemoryCategory;
+  durability?: "permanent" | "temporary";
+  content: string;
+  tags?: string[];
+  source?: string;
+  importance?: number;
+  source_task_id?: string | null;
+  origin_time?: string | null;
+  expires_at?: string | null;
+}
+
+export interface MemoryUpdateInput {
+  content: string;
+  category?: MemoryCategory;
+  durability?: "permanent" | "temporary";
+  tags?: string[];
+  importance?: number;
+}
+
+export interface MemorySleepReport {
+  archived_expired: number;
+  archived_duplicates: number;
+  purged_archive: number;
+  remaining_active: number;
 }
 
 export function formatMB(bytes: number): string {

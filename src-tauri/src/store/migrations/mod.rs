@@ -8,8 +8,9 @@ use std::path::Path;
 const V001_INIT: &str = include_str!("v001_init.sql");
 const V003_COLD_INDEX: &str = include_str!("v003_cold_archive_index.sql");
 const V004_GRANTS: &str = include_str!("v004_protocol_v2_grants.sql");
+const V005_MEMORIES: &str = include_str!("v005_memories.sql");
 
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     let sql = format!("PRAGMA table_info({table});");
@@ -127,6 +128,18 @@ pub fn run_migrations_with_backup(
         tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
     }
 
+    if version < 5 {
+        tx.execute_batch(V005_MEMORIES)?;
+        version = 5;
+        tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+    }
+
+    if version < 6 {
+        tx.execute_batch(include_str!("v006_search.sql"))?;
+        super::memory::rebuild_search(&tx)?;
+        version = 6;
+        tx.pragma_update(None, "user_version", version)?;
+    }
     tx.commit()?;
     Ok(version)
 }

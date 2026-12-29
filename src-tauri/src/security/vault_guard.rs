@@ -164,6 +164,267 @@ fn risky_options(lower: &str) -> Option<(&'static str, &'static str)> {
     None
 }
 
+fn find_sql_word(haystack: &str, word: &str) -> Option<usize> {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(word) {
+        let idx = start + rel;
+        let end = idx + word.len();
+        let prev_ok = idx == 0
+            || !haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let next_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if prev_ok && next_ok {
+            return Some(idx);
+        }
+        start = end;
+    }
+    None
+}
+
+use sqlparser::ast::{
+    BinaryOperator, Expr, GroupByExpr, InTarget, LimitClause, SelectItem, SetExpr, Statement,
+    TableFactor,
+};
+use sqlparser::{dialect::GenericDialect, parser::Parser};
+
+fn query_start(command: &str) -> Option<usize> {
+    let low = command.to_ascii_lowercase();
+    let start = find_sql_word(&low, "select")?;
+    find_sql_word(&low[start..], "from")?;
+    Some(start)
+}
+
+pub fn is_sql_query(command: &str) -> bool {
+    query_start(command).is_some()
+}
+
+fn is_partition_column(expr: &Expr) -> bool {
+    let column = match expr {
+        Expr::Identifier(i) => Some(i),
+        Expr::CompoundIdentifier(ids) => ids.last(),
+        _ => None,
+    };
+    column.is_some_and(|c| {
+        matches!(
+            c.value.to_ascii_lowercase().as_str(),
+            "dt" | "ds"
+                | "pt"
+                | "p_date"
+                | "date"
+                | "created_at"
+                | "updated_at"
+                | "event_time"
+                | "timestamp"
+                | "day"
+                | "month"
+                | "year"
+                | "biz_date"
+                | "stat_date"
+                | "event_date"
+                | "order_date"
+                | "partition_date"
+                | "create_time"
+                | "update_time"
+        )
+    })
+}
+
+fn bounded_filter(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => bounded_filter(e),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => bounded_filter(left) || bounded_filter(right),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Or,
+            right,
+        } => bounded_filter(left) && bounded_filter(right),
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Eq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq,
+            right,
+        } => {
+            (is_partition_column(left) && matches!(**right, Expr::Value(_)))
+                || (is_partition_column(right) && matches!(**left, Expr::Value(_)))
+        }
+        Expr::Between {
+            expr,
+            negated: false,
+            low,
+            high,
+        } => {
+            is_partition_column(expr)
+                && matches!(**low, Expr::Value(_))
+                && matches!(**high, Expr::Value(_))
+        }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            negated: false,
+            ..
+        } => {
+            is_partition_column(expr)
+                && !list.is_empty()
+                && list.iter().all(|v| matches!(v, Expr::Value(_)))
+        }
+        _ => false,
+    }
+}
+
+/// Only simple projections can use a small output cap as evidence of sampling.
+/// Unknown dialects, multiple statements and complex plans require review.
+fn detect_unbounded_sql_query(cmd: &str, strict_tables: &[String]) -> Option<(&'static str, String)> {
+    let start = query_start(cmd)?;
+    let mut prefix = cmd[..start].trim_end();
+    let mut sql = &cmd[start..];
+    if let Some(pos) = prefix.to_ascii_lowercase().rfind("explain") {
+        let before_explain = prefix[..pos].trim_end();
+        let after_explain = prefix[pos + "explain".len()..].trim();
+        if after_explain.is_empty() {
+            let mut explain_sql = sql.trim_end();
+            if let Some(q @ ('\'' | '"')) = before_explain.chars().next_back() {
+                if let Some(inner) = explain_sql.strip_suffix(q) {
+                    explain_sql = inner;
+                }
+            }
+            if !explain_sql.trim_end().trim_end_matches(';').contains(';') {
+                return None;
+            }
+        }
+    }
+    while let Some(c @ ('\'' | '"')) = prefix.chars().next_back() {
+        if let Some(inner) = sql.trim_end().strip_suffix(c) {
+            sql = inner;
+            prefix = prefix[..prefix.len() - 1].trim_end();
+        } else {
+            break;
+        }
+    }
+    let risk = Some((
+        "sql:unbounded_scan",
+        "无法确认 SQL 输入范围。聚合后的 LIMIT 不能限制扫描量，请核对分区与成本。".to_owned(),
+    ));
+    if sql.len() > 65536 || find_sql_word(&prefix.to_ascii_lowercase(), "with").is_some() {
+        return risk;
+    }
+    let Ok(statements) = Parser::new(&GenericDialect {})
+        .with_recursion_limit(24)
+        .try_with_sql(sql)
+        .and_then(|mut p| p.parse_statements())
+    else {
+        return risk;
+    };
+    let [Statement::Query(q)] = statements.as_slice() else {
+        return risk;
+    };
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return risk;
+    };
+    let [source] = s.from.as_slice() else {
+        return risk;
+    };
+    let TableFactor::Table {
+        name, args: None, ..
+    } = &source.relation
+    else {
+        return risk;
+    };
+    if !source.joins.is_empty()
+        || q.with.is_some()
+        || sql.to_ascii_lowercase().matches("select").count() != 1
+    {
+        return risk;
+    }
+    let table = name.to_string().replace(['`', '"'], "").to_ascii_lowercase();
+    if table == "sqlite_master"
+        || ["information_schema.", "pg_catalog.", "system."]
+            .iter()
+            .any(|p| table.starts_with(p))
+        || s.selection.as_ref().is_some_and(bounded_filter)
+    {
+        return None;
+    }
+    let simple = s.distinct.is_none()
+        && s.having.is_none()
+        && q.order_by.is_none()
+        && matches!(&s.group_by, GroupByExpr::Expressions(v, _) if v.is_empty())
+        && s.projection.iter().all(|col| {
+            matches!(
+                col,
+                SelectItem::Wildcard(_)
+                    | SelectItem::QualifiedWildcard(_, _)
+                    | SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                    | SelectItem::ExprWithAlias {
+                        expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
+                        ..
+                    }
+            )
+        });
+    let cap = if strict_tables.contains(&table) {
+        200
+    } else {
+        1000
+    };
+    if simple
+        && matches!(
+            &q.limit_clause,
+            Some(LimitClause::LimitOffset {
+                limit: Some(Expr::Value(n)),
+                offset: None,
+                limit_by
+            }) if limit_by.is_empty() && n.to_string().parse::<u32>().is_ok_and(|v| v <= cap)
+        )
+    {
+        return None;
+    }
+    risk
+}
+
+pub struct GuardRules {
+    patterns: Vec<String>,
+    tables: Vec<String>,
+}
+
+impl GuardRules {
+    pub fn load(store: &crate::store::EventStore, project_id: &str) -> Result<Self, String> {
+        let patterns = store.get_global_settings().custom_vault_patterns;
+        let conn = store.conn();
+        let mut stmt = conn
+            .prepare("SELECT table_name FROM project_sql_guards WHERE project_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let tables = stmt
+            .query_map([project_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(Self { patterns, tables })
+    }
+
+    pub fn inspect(
+        &self,
+        tool: &str,
+        command: Option<&str>,
+        paths: &[String],
+        root: &Path,
+    ) -> Option<VaultRisk> {
+        inspect_with_rules(tool, command, paths, root, &self.patterns, &self.tables)
+    }
+}
+
 /// Evaluates whether a tool call (command or target path) triggers Vault Guard,
 /// checking both built-in rules and user-defined `custom_patterns`.
 pub fn inspect_tool_call_ext(
@@ -172,6 +433,24 @@ pub fn inspect_tool_call_ext(
     target_paths: &[String],
     worktree_root: &Path,
     custom_patterns: &[String],
+) -> Option<VaultRisk> {
+    inspect_with_rules(
+        tool_name,
+        command_text,
+        target_paths,
+        worktree_root,
+        custom_patterns,
+        &[],
+    )
+}
+
+fn inspect_with_rules(
+    tool_name: &str,
+    command_text: Option<&str>,
+    target_paths: &[String],
+    worktree_root: &Path,
+    custom_patterns: &[String],
+    strict_tables: &[String],
 ) -> Option<VaultRisk> {
     // 1. Inspect shell command patterns
     if let Some(cmd) = command_text {
@@ -216,6 +495,15 @@ pub fn inspect_tool_call_ext(
                     detail: cmd.to_string(),
                 });
             }
+        }
+
+        if let Some((rule_key, reason)) = detect_unbounded_sql_query(cmd,strict_tables) {
+            return Some(VaultRisk {
+                rule_key: rule_key.to_string(),
+                category: "data_guard".to_string(),
+                reason,
+                detail: cmd.to_string(),
+            });
         }
     }
 
@@ -495,5 +783,78 @@ mod tests {
         );
         assert!(inspect_tool_call("edit", None, &["src/new/file.rs".into()], &dir).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detects_unbounded_sql_queries_without_false_positives() {
+        let wt = Path::new("/tmp/kerb-wt/data-repo");
+        for risky in [
+            "SELECT COUNT(*) FROM orders LIMIT 100",
+            "SELECT SUM(amount) FROM orders LIMIT 10",
+            "SELECT AVG(amount) FROM orders LIMIT 10",
+            "SELECT DISTINCT user_id FROM orders LIMIT 10",
+            "SELECT id, ROW_NUMBER() OVER () FROM orders LIMIT 10",
+            "SELECT user_id, COUNT(*) FROM orders GROUP BY user_id LIMIT 10",
+            "SELECT * FROM orders WHERE amount > 0",
+            "SELECT * FROM orders LIMIT 10; SELECT * FROM orders",
+            "SELECT * FROM orders ORDER BY dt LIMIT 100",
+            r#"psql -c "SELECT * FROM orders""#,
+            r#"mysql -e "SELECT user_id, COUNT(*) FROM events GROUP BY user_id""#,
+            r#"clickhouse-client -q "SELECT count() FROM logs""#,
+            r#"duckdb -c "SELECT * FROM 'big.parquet'""#,
+        ] {
+            let risk = inspect_tool_call("bash", Some(risky), &[], wt)
+                .unwrap_or_else(|| panic!("expected data_guard block for: {risky}"));
+            assert_eq!(risk.rule_key, "sql:unbounded_scan");
+            assert_eq!(risk.category, "data_guard");
+        }
+
+        for safe in [
+            r#"psql -c "SELECT * FROM orders LIMIT 100""#,
+            r#"psql -c "SELECT * FROM orders WHERE dt >= '2026-12-01'""#,
+            r#"psql -c "SELECT * FROM orders WHERE dt BETWEEN '2026-12-01' AND '2026-12-07'""#,
+            r#"psql -c "SELECT * FROM orders WHERE dt IN ('2026-12-01', '2026-12-02')""#,
+            r#"psql -c "SELECT * FROM orders WHERE biz_date >= '2026-12-01'""#,
+            r#"psql -c "EXPLAIN SELECT * FROM orders""#,
+            r#"psql -c "EXPLAIN SELECT * FROM orders;""#,
+            r#"psql -c "SELECT table_name FROM information_schema.tables""#,
+            "cargo test --workspace",
+            "git status -sb",
+        ] {
+            assert!(
+                inspect_tool_call("bash", Some(safe), &[], wt).is_none(),
+                "unexpected block for safe command: {safe}"
+            );
+        }
+
+        // EXPLAIN followed by a second statement must still be blocked
+        assert!(
+            inspect_tool_call("bash", Some("EXPLAIN SELECT * FROM orders; SELECT * FROM orders"), &[], wt)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn project_sql_guard_scopes_strict_sampling_limit_to_project_and_table() {
+        let wt = Path::new("/tmp/kerb-wt/data-repo");
+        let strict = vec!["orders".to_string()];
+        assert!(
+            inspect_with_rules("bash", Some("SELECT * FROM orders LIMIT 200"), &[], wt, &[], &strict)
+                .is_none()
+        );
+        assert!(
+            inspect_with_rules("bash", Some("SELECT * FROM orders LIMIT 201"), &[], wt, &[], &strict)
+                .is_some()
+        );
+        // Other project without strict guard still allows LIMIT 500
+        assert!(
+            inspect_with_rules("bash", Some("SELECT * FROM orders LIMIT 500"), &[], wt, &[], &[])
+                .is_none()
+        );
+        // Non-SQL command mentioning table name is never blocked
+        assert!(
+            inspect_with_rules("bash", Some("git status orders.txt"), &[], wt, &[], &strict)
+                .is_none()
+        );
     }
 }

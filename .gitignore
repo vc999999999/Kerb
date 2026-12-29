@@ -4,6 +4,7 @@ src-tauri/target/
 src-tauri/gen/schemas/
 .pnpm-store/
 refs/alma/
+refs/harness2/
 refs/herdr/
 refs/opencode/
 refs/orca/

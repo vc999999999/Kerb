@@ -2,7 +2,7 @@
 
 use crate::worktree::estimate_dir_bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
@@ -69,6 +69,8 @@ pub struct QuotaTracker {
     consecutive_errors: i64,
     recent_error_summaries: VecDeque<String>,
     in_flight: HashMap<String, (String, Instant)>,
+    soft_warned: HashSet<String>,
+    queries: HashSet<String>,
     breached: bool,
 }
 
@@ -80,6 +82,8 @@ impl QuotaTracker {
             consecutive_errors: 0,
             recent_error_summaries: VecDeque::new(),
             in_flight: HashMap::new(),
+            soft_warned: HashSet::new(),
+            queries: HashSet::new(),
             breached: false,
         }
     }
@@ -90,6 +94,30 @@ impl QuotaTracker {
             .or_insert_with(|| (label.to_string(), Instant::now()));
     }
 
+    pub fn on_command_start(&mut self, call_id: &str, command: &str) {
+        self.on_tool_start(call_id, &command.chars().take(180).collect::<String>());
+        if crate::security::vault_guard::is_sql_query(command) {
+            self.queries.insert(call_id.to_owned());
+        }
+    }
+
+    pub fn restart_command(&mut self, id: &str, command: &str) {
+        self.in_flight.remove(id);
+        self.queries.remove(id);
+        self.soft_warned.remove(id);
+        self.on_command_start(id, command);
+    }
+
+    pub fn clear_in_flight(&mut self, call_id: &str) {
+        self.in_flight.remove(call_id);
+        self.queries.remove(call_id);
+        self.soft_warned.remove(call_id);
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
     pub fn on_tool_finish(
         &mut self,
         call_id: &str,
@@ -98,6 +126,8 @@ impl QuotaTracker {
         detail: &str,
     ) -> Option<QuotaBreach> {
         self.in_flight.remove(call_id);
+        self.queries.remove(call_id);
+        self.soft_warned.remove(call_id);
         if self.breached {
             return None;
         }
@@ -165,9 +195,39 @@ impl QuotaTracker {
         None
     }
 
+    pub fn check_slow_command(&mut self, soft_limit_secs: i64) -> Option<(String, String, i64)> {
+        if self.breached || soft_limit_secs <= 0 {
+            return None;
+        }
+        for (call_id, (label, started)) in &self.in_flight {
+            if !self.queries.contains(call_id) || self.soft_warned.contains(call_id) {
+                continue;
+            }
+            let elapsed = started.elapsed().as_secs() as i64;
+            if elapsed >= soft_limit_secs {
+                self.soft_warned.insert(call_id.clone());
+                return Some((call_id.clone(), label.clone(), elapsed));
+            }
+        }
+        None
+    }
+
     pub fn disk_limit_bytes(&self) -> i64 {
         self.limits.disk_limit_bytes
     }
+}
+
+/// Returns the soft slow-query warning threshold (in seconds) before hard timeout trips.
+/// Returns `0` for very short timeouts (< 6s) so fault tests hit hard timeout directly.
+pub fn soft_slow_limit_secs(task_template: Option<&str>, hard_timeout_secs: i64) -> i64 {
+    if hard_timeout_secs < 6 {
+        return 0;
+    }
+    let target = match task_template {
+        Some("brief" | "data") => 25,
+        _ => 45,
+    };
+    target.min((hard_timeout_secs / 2).max(1))
 }
 
 /// Returns the largest top-level entries inside `worktree_path` (skipping `.git`).
@@ -303,5 +363,54 @@ mod tests {
         assert!(reclaimed >= 4096);
         assert!(!dir.join("node_modules/.cache").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slow_command_warning_fires_once_per_call() {
+        assert_eq!(soft_slow_limit_secs(Some("brief"), 90), 25);
+        assert_eq!(soft_slow_limit_secs(Some("data"), 40), 20);
+        assert_eq!(soft_slow_limit_secs(None, 600), 45);
+        assert_eq!(soft_slow_limit_secs(Some("brief"), 4), 0);
+
+        let mut tracker = QuotaTracker::new(
+            QuotaLimits {
+                disk_limit_bytes: 1024 * 1024,
+                command_timeout_secs: 60,
+                max_consecutive_errors: 3,
+            },
+            0,
+        );
+        tracker.on_tool_start("build","cargo test");
+        tracker.on_command_start("sql-1", "psql SELECT * FROM orders");
+        std::thread::sleep(Duration::from_millis(1050));
+        let first = tracker
+            .check_slow_command(1)
+            .expect("should emit first slow warning");
+        assert_eq!(first.1, "psql SELECT * FROM orders");
+        assert!(first.2 >= 1);
+        assert!(
+            tracker.check_slow_command(1).is_none(),
+            "same call must not re-fire slow warning"
+        );
+    }
+
+    #[test]
+    fn non_sql_never_fires_slow_warning_and_clear_in_flight_resets_without_errors() {
+        let mut tracker = QuotaTracker::new(
+            QuotaLimits {
+                disk_limit_bytes: 1024 * 1024,
+                command_timeout_secs: 60,
+                max_consecutive_errors: 1,
+            },
+            0,
+        );
+        tracker.on_command_start("build", "cargo test");
+        std::thread::sleep(Duration::from_millis(1050));
+        assert!(tracker.check_slow_command(1).is_none());
+
+        tracker.clear_in_flight("build");
+        assert!(tracker.is_idle());
+        assert!(tracker.check_timeout().is_none());
+        assert!(tracker.on_tool_finish("other", "ok", false, "").is_none());
     }
 }

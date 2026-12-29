@@ -3,6 +3,7 @@ import {
   addReviewComment,
   appStore,
   removeReviewComment,
+  setAppStore,
 } from "../store/appStore";
 import type { DiffFileSnapshot } from "../types/protocol";
 import { detectLangFromPath, highlightDiffLine } from "../utils/highlighter";
@@ -41,6 +42,7 @@ export function InlineDiffView(props: {
     void props.taskId;
     setDraftLine(null);
     setDraftBody("");
+    setAppStore("draftCommentLine", null);
   });
 
   const currentFile = () => props.files[fileIdx()] ?? null;
@@ -98,6 +100,7 @@ export function InlineDiffView(props: {
     await addReviewComment(props.taskId, path, lineNum, val);
     setDraftBody("");
     setDraftLine(null);
+    setAppStore("draftCommentLine", null);
   };
 
   return (
@@ -105,11 +108,11 @@ export function InlineDiffView(props: {
       <div class="diff-toolbar">
         <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
           <span style={{ "font-size": "12px", "font-weight": "600" }}>
-            {props.title ?? "代码改动"}
+            {props.title ?? "Changed Files"}
           </span>
           <Show when={!props.readOnly && props.files.length > 0}>
             <span style={{ "font-size": "11px", color: "var(--text-muted)" }}>
-              悬停行号点击 + 可添加批注
+              Hover line number and click + to comment
             </span>
           </Show>
         </div>
@@ -119,7 +122,7 @@ export function InlineDiffView(props: {
             disabled={props.refreshing}
             onClick={() => props.onRefreshLive?.()}
           >
-            {props.refreshing ? "刷新中..." : "刷新实时改动"}
+            {props.refreshing ? "Refreshing…" : "Refresh"}
           </button>
         </Show>
       </div>
@@ -139,7 +142,7 @@ export function InlineDiffView(props: {
                 {f.path}{" "}
                 <Show
                   when={!f.is_binary}
-                  fallback={<span style={{ color: "var(--text-muted)" }}>[二进制]</span>}
+                  fallback={<span style={{ color: "var(--text-muted)" }}>[binary]</span>}
                 >
                   <span class="stat-add">+{f.added}</span>{" "}
                   <span class="stat-del">-{f.deleted}</span>
@@ -156,8 +159,8 @@ export function InlineDiffView(props: {
           fallback={
             <div style={{ padding: "20px", "font-size": "12.5px", color: "var(--text-muted)" }}>
               {props.readOnly
-                ? "该快照节点与上一节点之间无代码差异。"
-                : "当前工作区暂无可展示的文件改动。"}
+                ? "No differences for this snapshot."
+                : "No file changes yet."}
             </div>
           }
         >
@@ -177,10 +180,11 @@ export function InlineDiffView(props: {
                       <Show when={!props.readOnly} fallback={<span />}>
                         <button
                           class="diff-add-comment"
-                          title="在此行添加批注"
+                          title="Add comment"
                           onClick={() => {
                             setDraftLine(line.num);
                             setDraftBody("");
+                            setAppStore("draftCommentLine", line.num);
                           }}
                         >
                           +
@@ -216,7 +220,7 @@ export function InlineDiffView(props: {
                               class="btn ghost sm"
                               onClick={() => void removeReviewComment(props.taskId, c.id)}
                             >
-                              删除
+                              Delete
                             </button>
                           </div>
                         )}
@@ -230,28 +234,37 @@ export function InlineDiffView(props: {
                           value={draftBody()}
                           onInput={(e) => setDraftBody(e.currentTarget.value)}
                           onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setDraftLine(null);
+                              setDraftBody("");
+                              setAppStore("draftCommentLine", null);
+                              return;
+                            }
                             if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                               e.preventDefault();
                               void handleSave(file().path, line.num);
                             }
                           }}
-                          placeholder="输入对此行的修改意见（⌘+↵ 保存）..."
+                          placeholder="Add review comment (⌘+Enter to save)…"
                         />
                         <div style={{ display: "flex", gap: "6px" }}>
                           <button
                             class="btn primary sm"
                             onClick={() => void handleSave(file().path, line.num)}
                           >
-                            保存批注
+                            Save
                           </button>
                           <button
                             class="btn ghost sm"
                             onClick={() => {
                               setDraftLine(null);
                               setDraftBody("");
+                              setAppStore("draftCommentLine", null);
                             }}
                           >
-                            取消
+                            Cancel
                           </button>
                         </div>
                       </div>

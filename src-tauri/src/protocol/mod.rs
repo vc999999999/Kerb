@@ -20,6 +20,7 @@ pub enum TaskState {
     Reviewing,
     Merged,
     Archived,
+    Deleted,
 }
 
 impl TaskState {
@@ -33,6 +34,7 @@ impl TaskState {
             TaskState::Reviewing => "reviewing",
             TaskState::Merged => "merged",
             TaskState::Archived => "archived",
+            TaskState::Deleted => "deleted",
         }
     }
 
@@ -46,6 +48,7 @@ impl TaskState {
             "reviewing" => TaskState::Reviewing,
             "merged" => TaskState::Merged,
             "archived" => TaskState::Archived,
+            "deleted" => TaskState::Deleted,
             _ => TaskState::Queued,
         }
     }
@@ -62,7 +65,10 @@ impl TaskState {
     }
 
     pub fn is_hidden_archive(self) -> bool {
-        matches!(self, TaskState::Merged | TaskState::Archived)
+        matches!(
+            self,
+            TaskState::Merged | TaskState::Archived | TaskState::Deleted
+        )
     }
 }
 
@@ -422,6 +428,10 @@ fn default_workspace_mode() -> String {
     "worktree".to_string()
 }
 
+fn default_permission_policy() -> String {
+    "guardrail".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppMode {
@@ -456,6 +466,9 @@ pub struct GlobalSettings {
     /// Trusted executable path run without a shell inside a newly created worktree (receives KERB_ROOT_PATH / KERB_WORKTREE_PATH)
     #[serde(default)]
     pub worktree_setup_command: String,
+    /// "guardrail" (auto-approve safe worktree ops, block VaultGuard risks) | "strict" (prompt all) | "bypass" (auto-approve all)
+    #[serde(default = "default_permission_policy")]
+    pub permission_policy: String,
 }
 
 impl Default for GlobalSettings {
@@ -475,6 +488,7 @@ impl Default for GlobalSettings {
             custom_vault_patterns: Vec::new(),
             default_workspace_mode: default_workspace_mode(),
             worktree_setup_command: String::new(),
+            permission_policy: default_permission_policy(),
         }
     }
 }
@@ -518,6 +532,90 @@ pub struct CompactionReport {
     pub compacted_events: usize,
     pub saved_bytes: usize,
     pub retention_days: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryItem {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub category: String,
+    pub durability: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub importance: f64,
+    pub access_count: i64,
+    pub source_task_id: Option<String>,
+    pub origin_time: String,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryArchiveItem {
+    pub id: String,
+    pub original_id: String,
+    pub project_id: Option<String>,
+    pub category: String,
+    pub durability: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub importance: f64,
+    pub access_count: i64,
+    pub source_task_id: Option<String>,
+    pub origin_time: String,
+    pub original_created_at: String,
+    pub original_updated_at: String,
+    pub archived_at: String,
+    pub archived_reason: String,
+    pub merged_into: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryCreateInput {
+    pub project_id: Option<String>,
+    pub category: Option<String>,
+    pub durability: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub source: Option<String>,
+    pub importance: Option<f64>,
+    pub source_task_id: Option<String>,
+    pub origin_time: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryUpdateInput {
+    pub content: String,
+    pub category: Option<String>,
+    pub durability: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub importance: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySleepReport {
+    pub archived_expired: usize,
+    pub archived_duplicates: usize,
+    pub purged_archive: usize,
+    pub remaining_active: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExperienceSuggestion {
+    pub lesson_id: String,
+    pub trigger_kind: String,
+    pub trigger_label: String,
+    pub what_failed: String,
+    pub what_worked: String,
+    pub suggested_memory: String,
+    pub suggested_category: String,
+    #[serde(default)]
+    pub suggested_guard_pattern: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

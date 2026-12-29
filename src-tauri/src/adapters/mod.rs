@@ -46,6 +46,7 @@ pub struct AdapterRunContext {
     pub hub: Arc<EventHub>,
     pub pending_decisions: Arc<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>>,
     pub vault_approvals: Arc<VaultApprovals>,
+    pub sampling: runtime::Sampling,
     pub cancel_rx: mpsc::Receiver<()>,
 }
 

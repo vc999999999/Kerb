@@ -4,6 +4,8 @@
 //! - Enforces silent discipline: emits structured 5-second transition cards to the coordinator
 //!   stream ONLY on `Blocked`, `Failed`, or `Done` (never on `Running` / `ToolCallBatch`)
 
+pub mod brain;
+pub mod experience;
 pub mod summarizer;
 pub mod templates;
 
@@ -26,6 +28,9 @@ pub enum CoordinatorAction {
     PlanRequest(String),
     DispatchTasks(Vec<String>),
 }
+
+pub const DEFAULT_INSTRUCTIONS: &str =
+    "平时静默不刷过程播报；仅在 Blocked / Failed / Done 时用 3 句以内人话汇报；改动保持最小并附验证结果。";
 
 /// Scans up to 3 directory levels of a Git repo to hint likely module scopes for Plan Preview.
 fn scan_repo_scopes(repo_root: &Path) -> Vec<String> {
@@ -253,7 +258,7 @@ pub async fn try_llm_plan_preview(
     let active_mods = collect_active_modified_files(store, &project.id);
     let prompt = format!(
         "你是只读任务拆解规划器。仅输出严格 JSON，不要调用写文件工具。\n\
-         输出格式: {{\"tasks\":[{{\"title\":\"...\",\"prompt\":\"...\",\"template\":\"feat|bug|refactor|test\",\"paths_hint\":\"src/...\"}}],\"conflict_notes\":[\"...\"]}}\n\
+         输出格式: {{\"tasks\":[{{\"title\":\"...\",\"prompt\":\"...\",\"template\":\"feat|bug|refactor|test|brief|data\",\"paths_hint\":\"src/...\"}}],\"conflict_notes\":[\"...\"]}}\n\
          仓库目录树(<=3层): {}\n\
          最近提交: {}\n\
          活跃任务改动文件: {:?}\n\
@@ -264,8 +269,12 @@ pub async fn try_llm_plan_preview(
         raw_prompt.trim()
     );
 
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = tokio::process::Command::new(&bin);
     cmd.current_dir(&repo_root)
+        .env(
+            "PATH",
+            crate::security::sandbox::build_runtime_path(Some(&bin)),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -422,6 +431,21 @@ pub fn classify_and_split_input(input: &str) -> CoordinatorAction {
         || trimmed.starts_with("/plan:")
     {
         return CoordinatorAction::PlanRequest(trimmed.to_string());
+    }
+
+    let (template, body) = templates::parse_template_prefix(trimmed);
+    if let Some(t) = template.filter(|t| matches!(t.id.as_str(), "brief" | "data")) {
+        if body.starts_with("并行：") || body.starts_with("并行:") {
+            if let CoordinatorAction::DispatchTasks(parts) = classify_and_split_input(&body) {
+                return CoordinatorAction::DispatchTasks(
+                    parts
+                        .into_iter()
+                        .map(|part| format!("{} {part}", t.command))
+                        .collect(),
+                );
+            }
+        }
+        return CoordinatorAction::DispatchTasks(vec![trimmed.to_owned()]);
     }
 
     // 1. Multi-line bullet / numbered list
@@ -752,17 +776,258 @@ fn publish_plan_proposed(
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CoordinatorReply {
+    Tasks { tasks: Vec<Task> },
+    Plan { plan: PlanPreviewPayload },
+    Status { text: String },
+    Reply { text: String },
+}
+
+/// Builds the acceptance_ready payload using the deterministic summarizer and experience loop,
+/// enhanced by the Magpie Lead Brain when connected (8s timeout, graceful fallback).
+pub async fn finalize_acceptance_payload(
+    store: &EventStore,
+    task: &Task,
+    diff: &worktree::WorktreeDiffSummary,
+    assistant_text: &str,
+    test_status: &str,
+) -> serde_json::Value {
+    let fallback_summary = summarizer::summarize_acceptance(diff, assistant_text, test_status);
+    let review = if store.is_demo() {
+        brain::WorkerReview {
+            summary: fallback_summary,
+            verdict: "pass".to_string(),
+            rework_note: None,
+        }
+    } else {
+        brain::verify_worker_output(task, assistant_text, diff, &fallback_summary).await
+    };
+    let experience_suggestion =
+        experience::extract_contrastive_lesson(store, &task.id, assistant_text);
+    let test_label = match test_status {
+        "passed" => "PASS",
+        "failed" => "FAIL",
+        "skipped" => "SKIP",
+        _ => "PENDING",
+    };
+    let mut payload = json!({
+        "summary": review.summary,
+        "changed_files": diff.changed_files,
+        "disk_usage_bytes": diff.disk_usage_bytes,
+        "test_status": test_status,
+        "test_label": test_label,
+        "diff_files": diff.diff_files
+    });
+    if let Some(lesson) = experience_suggestion {
+        payload["experience_suggestion"] =
+            serde_json::to_value(lesson).unwrap_or(serde_json::Value::Null);
+    }
+    if review.verdict == "needs_more_evidence" {
+        payload["lead_review"] = json!({
+            "verdict": review.verdict,
+            "rework_note": review.rework_note
+        });
+    }
+    payload
+}
+
+fn spec_to_plan_item(spec: brain::LeadTaskSpec, settings: &GlobalSettings) -> PlanTaskItem {
+    let tpl = spec
+        .template
+        .as_deref()
+        .and_then(templates::find_template)
+        .or_else(|| templates::infer_template_from_text(&spec.brief));
+    let (disk_mb, timeout_secs, max_errors) = templates::effective_limits(tpl.as_ref(), settings);
+    PlanTaskItem {
+        id: new_id(),
+        title: spec.title,
+        prompt: spec.brief,
+        template: tpl.map(|t| t.id),
+        scope_hint: String::new(),
+        disk_limit_mb: disk_mb,
+        timeout_secs,
+        max_errors,
+    }
+}
+
 pub async fn handle_coordinator_chat_async(
     store: &EventStore,
     hub: &EventHub,
     runtime: &RuntimeManager,
     project_id: &str,
     message: &str,
-) -> Result<Vec<Task>, String> {
+) -> Result<CoordinatorReply, String> {
     let project = store.get_project(project_id).map_err(|e| e.to_string())?;
     let settings = store.get_global_settings();
+    let trimmed = message.trim();
 
-    if let CoordinatorAction::PlanRequest(raw_prompt) = classify_and_split_input(message) {
+    // Preserve explicit slash-command fast paths without invoking the Lead Brain
+    let explicit_slash = trimmed.starts_with('/');
+    let action = classify_and_split_input(message);
+    if !explicit_slash && !matches!(action, CoordinatorAction::StatusQuery) && !store.is_demo() {
+        if let Some(decision) = brain::lead_decide(store, &project, trimmed).await {
+            match decision {
+                brain::LeadDecision::Reply { text } => {
+                    publish_coord_msg(
+                        store,
+                        hub,
+                        project_id,
+                        EventSource::User,
+                        json!({ "role": "user", "text": trimmed }),
+                    );
+                    publish_coord_msg(
+                        store,
+                        hub,
+                        project_id,
+                        EventSource::Coordinator,
+                        json!({ "role": "bot", "text": text, "brain": true }),
+                    );
+                    return Ok(CoordinatorReply::Reply { text });
+                }
+                brain::LeadDecision::Plan {
+                    reply,
+                    tasks,
+                    conflict_notes,
+                } => {
+                    publish_coord_msg(
+                        store,
+                        hub,
+                        project_id,
+                        EventSource::User,
+                        json!({ "role": "user", "text": trimmed }),
+                    );
+                    let items: Vec<PlanTaskItem> = tasks
+                        .into_iter()
+                        .map(|s| spec_to_plan_item(s, &settings))
+                        .collect();
+                    let plan = PlanPreviewPayload {
+                        plan_id: new_id(),
+                        original_prompt: trimmed.to_string(),
+                        status: "pending".to_string(),
+                        items,
+                        conflict_notes,
+                    };
+                    if !reply.is_empty() {
+                        publish_coord_msg(
+                            store,
+                            hub,
+                            project_id,
+                            EventSource::Coordinator,
+                            json!({ "role": "bot", "text": reply, "brain": true }),
+                        );
+                    }
+                    publish_plan_proposed(store, hub, project_id, &plan);
+                    return Ok(CoordinatorReply::Plan { plan });
+                }
+                brain::LeadDecision::Dispatch { reply, tasks } => {
+                    publish_coord_msg(
+                        store,
+                        hub,
+                        project_id,
+                        EventSource::User,
+                        json!({ "role": "user", "text": trimmed }),
+                    );
+                    let items: Vec<PlanTaskItem> = tasks
+                        .into_iter()
+                        .map(|s| spec_to_plan_item(s, &settings))
+                        .collect();
+                    let created = dispatch_plan_items_inner::<
+                        fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>,
+                    >(
+                        store,
+                        hub,
+                        runtime,
+                        project_id,
+                        &items,
+                        None,
+                        Some(&reply),
+                    )?;
+                    return Ok(CoordinatorReply::Tasks { tasks: created });
+                }
+                brain::LeadDecision::FollowUp {
+                    task_id,
+                    reply,
+                    message: body,
+                } => {
+                    if let Ok(target) = store.get_task(&task_id) {
+                        if target.project_id == project_id
+                            && !target.state.is_hidden_archive()
+                            && !runtime.is_task_running(&task_id)
+                        {
+                            publish_coord_msg(
+                                store,
+                                hub,
+                                project_id,
+                                EventSource::User,
+                                json!({ "role": "user", "text": trimmed }),
+                            );
+                            if let Ok((ev, updated)) = store.append_event(NewEvent {
+                                task_id: Some(task_id.clone()),
+                                project_id: project_id.to_string(),
+                                source: EventSource::User,
+                                kind: EventKind::Message,
+                                payload: json!({ "role": "user", "text": body }),
+                            }) {
+                                let toast = crate::attention::evaluate_toast(&ev, updated.as_ref());
+                                hub.publish(HubEnvelope {
+                                    event: ev,
+                                    task: updated,
+                                    toast,
+                                });
+                            }
+                            let recalled = store.recall_memories_for_prompt(project_id, &body, 3);
+                            let mem_block =
+                                crate::store::memory::format_memories_for_prompt(&recalled);
+                            let spawn_prompt = if mem_block.is_empty() {
+                                body
+                            } else {
+                                format!("{mem_block}\n\n{body}")
+                            };
+                            if let Ok((st_ev, fresh)) = store.append_event(NewEvent {
+                                task_id: Some(task_id.clone()),
+                                project_id: project_id.to_string(),
+                                source: EventSource::Harness,
+                                kind: EventKind::StateChanged,
+                                payload: json!({ "to": "running", "stage": "继续执行主脑转交指令..." }),
+                            }) {
+                                let toast = crate::attention::evaluate_toast(&st_ev, fresh.as_ref());
+                                hub.publish(HubEnvelope {
+                                    event: st_ev,
+                                    task: fresh.clone(),
+                                    toast,
+                                });
+                                if let Some(t) = fresh {
+                                    runtime.spawn_task_turn(t, spawn_prompt, None)?;
+                                }
+                            }
+                            publish_coord_msg(
+                                store,
+                                hub,
+                                project_id,
+                                EventSource::Coordinator,
+                                json!({
+                                    "role": "bot",
+                                    "text": reply,
+                                    "brain": true,
+                                    "dispatched_tasks": [{
+                                        "id": target.id,
+                                        "title": target.title,
+                                        "branch": target.branch_name,
+                                        "template": target.task_template
+                                    }]
+                                }),
+                            );
+                            return Ok(CoordinatorReply::Reply { text: reply });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let CoordinatorAction::PlanRequest(raw_prompt) = action {
         publish_coord_msg(
             store,
             hub,
@@ -782,12 +1047,19 @@ pub async fn handle_coordinator_chat_async(
             ),
         };
         publish_plan_proposed(store, hub, project_id, &plan);
-        return Ok(Vec::new());
+        return Ok(CoordinatorReply::Plan { plan });
     }
 
-    handle_coordinator_chat::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
+    let tasks = handle_coordinator_chat::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
         store, hub, runtime, project_id, message, None,
-    )
+    )?;
+    Ok(if tasks.is_empty() {
+        CoordinatorReply::Status {
+            text: build_status_summary(store, project_id),
+        }
+    } else {
+        CoordinatorReply::Tasks { tasks }
+    })
 }
 
 pub fn handle_coordinator_chat<F>(
@@ -884,6 +1156,21 @@ pub fn dispatch_plan_items<F>(
 where
     F: Fn(&Task, usize) -> Option<AcpSpawnConfig>,
 {
+    dispatch_plan_items_inner(store, hub, runtime, project_id, items, spawn_factory, None)
+}
+
+fn dispatch_plan_items_inner<F>(
+    store: &EventStore,
+    hub: &EventHub,
+    runtime: &RuntimeManager,
+    project_id: &str,
+    items: &[PlanTaskItem],
+    spawn_factory: Option<F>,
+    custom_reply: Option<&str>,
+) -> Result<Vec<Task>, String>
+where
+    F: Fn(&Task, usize) -> Option<AcpSpawnConfig>,
+{
     let project = store.get_project(project_id).map_err(|e| e.to_string())?;
     let settings = store.get_global_settings();
     let adapter_kind = resolve_effective_adapter(&project, &settings);
@@ -897,11 +1184,11 @@ where
     let repo_info = if store.is_demo() {
         None
     } else {
-        let repo = worktree::validate_git_repo(&project.repo_path).map_err(|e| e.to_string())?;
+        let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
         if repo.root != worktree::expand_tilde(&project.repo_path)
             || repo.default_branch != project.default_branch
         {
-            return Err("仓库路径或当前分支与项目绑定不一致".into());
+            return Err("工作目录或当前分支与项目绑定不一致".into());
         }
         if spawn_factory.is_none() && !is_adapter_binary_available(adapter_kind, &settings) {
             return Err(format!("未找到可执行的 {adapter_kind} CLI，请检查全局设置"));
@@ -909,6 +1196,9 @@ where
         Some(repo)
     };
     let is_live = repo_info.is_some();
+    let is_git_repo = repo_info
+        .as_ref()
+        .is_some_and(|r| worktree::is_git_workspace(&r.root));
 
     let mut created = Vec::new();
     let allow_direct_mode = settings.default_workspace_mode == "direct" && items.len() == 1;
@@ -916,47 +1206,51 @@ where
         let title: String = item.title.trim().chars().take(28).collect();
         let branch = format!("kerb/{}", slugify_short(&title));
         let (wt_display, br_display) = if let Some(repo) = &repo_info {
-            let direct_pair = if allow_direct_mode {
-                let active_tasks = store
-                    .list_tasks_by_project(project_id)
-                    .map_err(|e| e.to_string())?;
-                let busy = worktree::find_busy_direct_checkout_tasks(
-                    &repo.root,
-                    active_tasks
-                        .iter()
-                        .filter(|t| {
-                            !t.state.is_hidden_archive()
-                                && t.state != TaskState::Done
-                                && t.state != TaskState::Failed
-                        })
-                        .map(|t| (t.title.as_str(), t.worktree_path.as_str())),
-                );
-                if busy.is_empty() {
-                    Some((
-                        repo.root.to_string_lossy().to_string(),
-                        repo.default_branch.clone(),
-                    ))
+            if !worktree::is_git_workspace(&repo.root) {
+                (repo.root.to_string_lossy().to_string(), "local".to_string())
+            } else {
+                let direct_pair = if allow_direct_mode {
+                    let active_tasks = store
+                        .list_tasks_by_project(project_id)
+                        .map_err(|e| e.to_string())?;
+                    let busy = worktree::find_busy_direct_checkout_tasks(
+                        &repo.root,
+                        active_tasks
+                            .iter()
+                            .filter(|t| {
+                                !t.state.is_hidden_archive()
+                                    && t.state != TaskState::Done
+                                    && t.state != TaskState::Failed
+                            })
+                            .map(|t| (t.title.as_str(), t.worktree_path.as_str())),
+                    );
+                    if busy.is_empty() {
+                        Some((
+                            repo.root.to_string_lossy().to_string(),
+                            repo.default_branch.clone(),
+                        ))
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
-            if let Some(pair) = direct_pair {
-                pair
-            } else {
-                let wt_root = worktree::default_worktree_root();
-                let wt = worktree::create_worktree_with_setup(
-                    &repo.root,
-                    &repo.name,
-                    &repo.default_branch,
-                    &branch,
-                    &wt_root,
-                    Some(&settings.worktree_setup_command),
-                )
-                .map_err(|e| format!("创建 Git Worktree 失败 ({title}): {e}"))?;
-                (wt.path.to_string_lossy().to_string(), wt.branch)
+                if let Some(pair) = direct_pair {
+                    pair
+                } else {
+                    let wt_root = worktree::default_worktree_root();
+                    let wt = worktree::create_worktree_with_setup(
+                        &repo.root,
+                        &repo.name,
+                        &repo.default_branch,
+                        &branch,
+                        &wt_root,
+                        Some(&settings.worktree_setup_command),
+                    )
+                    .map_err(|e| format!("创建 Git Worktree 失败 ({title}): {e}"))?;
+                    (wt.path.to_string_lossy().to_string(), wt.branch)
+                }
             }
         } else {
             (format!("demo://{}", slugify_short(&title)), branch)
@@ -1000,19 +1294,31 @@ where
         });
 
         if is_live {
+            let recalled = store.recall_memories_for_prompt(project_id, &item.prompt, 6);
+            let memory_block = crate::store::memory::format_memories_for_prompt(&recalled);
             let tpl_constraint = item
                 .template
                 .as_deref()
                 .and_then(templates::find_template)
                 .map(|t| format!("[模板约束: {}]\n{}", t.label, t.constraint))
                 .unwrap_or_default();
-            let combined = if tpl_constraint.is_empty() {
-                item.prompt.clone()
+            let mut sections = Vec::new();
+            if !memory_block.is_empty() {
+                sections.push(memory_block);
+            }
+            if !tpl_constraint.is_empty() {
+                sections.push(tpl_constraint);
+            }
+            sections.push(item.prompt.clone());
+            let combined = sections.join("\n\n");
+            let instructions = if matches!(item.template.as_deref(), Some("brief" | "data"))
+                && project.coordinator_instructions.trim() == DEFAULT_INSTRUCTIONS
+            {
+                "按数据模板分批汇报，附验证结果。"
             } else {
-                format!("{tpl_constraint}\n\n{}", item.prompt)
+                &project.coordinator_instructions
             };
-            let full_prompt =
-                build_prompt_with_instructions(&project.coordinator_instructions, &combined);
+            let full_prompt = build_prompt_with_instructions(instructions, &combined);
             let override_cfg = spawn_factory.as_ref().and_then(|f| f(&task, idx));
             runtime.spawn_task_turn(task.clone(), full_prompt, override_cfg)?;
         }
@@ -1032,10 +1338,17 @@ where
         })
         .collect();
 
-    let reply_text = if is_live {
-        if created.len() == 1 {
+    let reply_text = if let Some(custom) = custom_reply.filter(|s| !s.trim().is_empty()) {
+        custom.trim().to_string()
+    } else if is_live {
+        if !is_git_repo {
             format!(
-                "已为「{}」准备工作区（{} · {}）并在后台静音执行。平时静默，仅在 Blocked / Failed / Done 时汇报。",
+                "已准备本地工作区（{} · {}）并在后台执行。按任务约定汇报进度。",
+                created[0].title, adapter_kind
+            )
+        } else if created.len() == 1 {
+            format!(
+                "已为「{}」准备工作区（{} · {}）并在后台静音执行。按任务约定汇报进度。",
                 created[0].title, created[0].branch_name, adapter_kind
             )
         } else {
@@ -1079,6 +1392,10 @@ mod tests {
 
     #[test]
     fn parse_multi_task_dispatch_and_status_query() {
+        for input in ["/brief 统计订单、退款和净收入","/data 统计 GMV，同时给出近七天分渠道退款数量趋势"]{
+            assert_eq!(classify_and_split_input(input),CoordinatorAction::DispatchTasks(vec![input.into()]));
+        }
+        assert_eq!(classify_and_split_input("/data 并行：查订单；查退款"), CoordinatorAction::DispatchTasks(vec!["/data 查订单".into(),"/data 查退款".into()]));
         assert_eq!(
             classify_and_split_input("查进度"),
             CoordinatorAction::StatusQuery
@@ -1110,6 +1427,31 @@ mod tests {
             classify_and_split_input("修复 OAuth 回调解析 bug"),
             CoordinatorAction::DispatchTasks(vec!["修复 OAuth 回调解析 bug".to_string()])
         );
+        assert_eq!(
+            classify_and_split_input("/BRIEF 统计订单、退款"),
+            CoordinatorAction::DispatchTasks(vec!["/BRIEF 统计订单、退款".to_string()])
+        );
+    }
+
+    #[test]
+    fn brief_overrides_default_silence_but_preserves_custom_instructions() {
+        let default_eff = if DEFAULT_INSTRUCTIONS.trim() == DEFAULT_INSTRUCTIONS {
+            "按数据模板分批汇报，附验证结果。"
+        } else {
+            DEFAULT_INSTRUCTIONS
+        };
+        let brief_prompt = build_prompt_with_instructions(default_eff, "统计昨日订单");
+        assert!(brief_prompt.contains("分批汇报"));
+        assert!(!brief_prompt.contains("平时静默"));
+
+        let custom = "始终用英文输出 SQL 注释";
+        let custom_eff = if custom.trim() == DEFAULT_INSTRUCTIONS {
+            "按数据模板分批汇报，附验证结果。"
+        } else {
+            custom
+        };
+        let custom_prompt = build_prompt_with_instructions(custom_eff, "统计昨日订单");
+        assert!(custom_prompt.contains(custom));
     }
 
     #[tokio::test]
@@ -1223,6 +1565,9 @@ rl.on("line", (line) => {
         .unwrap();
 
         let store = Arc::new(EventStore::open(&db_path).unwrap());
+        let mut s = store.get_global_settings();
+        s.permission_policy = "strict".to_string();
+        store.save_global_settings(&s).unwrap();
         let hub = Arc::new(EventHub::new(128));
         let mut rx = hub.subscribe();
         let runtime = RuntimeManager::new(store.clone(), hub.clone());
@@ -1424,6 +1769,64 @@ rl.on("line", (line) => {
         assert_eq!(created[0].task_template.as_deref(), Some("bug"));
         assert_eq!(created[1].task_template.as_deref(), Some("test"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dispatch_plan_items_works_in_plain_non_git_directory() {
+        let tmp = std::env::temp_dir().join(format!("kerb-plain-dir-{}", new_id()));
+        let ws = tmp.join("data-folder");
+        std::fs::create_dir_all(&ws).unwrap();
+        let canon = ws.canonicalize().unwrap();
+
+        let mock = tmp.join("codex_ok.mjs");
+        std::fs::write(&mock, include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
+
+        let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
+        let mut settings = store.get_global_settings();
+        settings.default_adapter = "codex".into();
+        store.save_global_settings(&settings).unwrap();
+        let hub = Arc::new(EventHub::new(32));
+        let runtime = RuntimeManager::new(store.clone(), hub.clone());
+        let proj = store
+            .create_project("data-folder", canon.to_str().unwrap(), "local", DEFAULT_INSTRUCTIONS)
+            .unwrap();
+        let item = PlanTaskItem {
+            id: new_id(),
+            title: "查订单".into(),
+            prompt: "统计昨日订单".into(),
+            template: Some("data".into()),
+            scope_hint: String::new(),
+            disk_limit_mb: 512,
+            timeout_secs: 60,
+            max_errors: 3,
+        };
+        let created = dispatch_plan_items(
+            &store,
+            &hub,
+            &runtime,
+            &proj.id,
+            &[item],
+            Some(move |_: &Task, _| {
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string(), "batches".into()],
+                    cwd: canon.clone(),
+                    env: Vec::new(),
+                })
+            }),
+        )
+        .expect("plain non-git folder should dispatch cleanly");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].branch_name, "local");
+        assert_eq!(created[0].worktree_path, proj.repo_path);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while runtime.is_task_running(&created[0].id) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!runtime.is_task_running(&created[0].id));
+        assert_eq!(store.get_task(&created[0].id).unwrap().state, TaskState::Done);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

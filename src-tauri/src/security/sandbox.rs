@@ -22,6 +22,77 @@ fn sanitize_cache_key(raw: &str) -> String {
     }
 }
 
+/// Builds a safe, deduplicated `PATH` for spawned CLI processes so GUI launches on macOS
+/// (which start with `/usr/bin:/bin`) still find `node`, Homebrew binaries, and user shims.
+pub fn build_runtime_path(binary: Option<&Path>) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf, require_exists: bool| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if require_exists && !dir.is_dir() {
+            return;
+        }
+        if !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(parent) = binary.and_then(|p| p.parent()) {
+        push_unique(parent.to_path_buf(), false);
+    }
+    for home_rel in [
+        "~/.opencode/bin",
+        "~/.local/bin",
+        "~/.npm-global/bin",
+        "~/.bun/bin",
+        "~/.cargo/bin",
+    ] {
+        push_unique(expand_tilde(home_rel), true);
+    }
+    // Pick the newest nvm Node bin directory if present
+    let nvm_versions = expand_tilde("~/.nvm/versions/node");
+    if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+        let mut bins: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path().join("bin"))
+            .filter(|p| p.is_dir())
+            .collect();
+        bins.sort();
+        if let Some(latest) = bins.pop() {
+            push_unique(latest, false);
+        }
+    }
+    for sys_dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        push_unique(PathBuf::from(sys_dir), true);
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&existing) {
+            push_unique(dir, false);
+        }
+    }
+    push_unique(PathBuf::from("/usr/bin"), false);
+    push_unique(PathBuf::from("/bin"), false);
+
+    std::env::join_paths(dirs)
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string())
+}
+
+/// Builds the full child environment: always sets a GUI-safe `PATH`, plus optional shared caches.
+pub fn build_spawn_env(
+    binary: &Path,
+    worktree_path: &Path,
+    project_id: &str,
+    share_caches: bool,
+    cargo_strategy: &str,
+) -> Vec<(String, String)> {
+    let mut env =
+        build_cache_env_for_project(worktree_path, project_id, share_caches, cargo_strategy);
+    env.push(("PATH".to_string(), build_runtime_path(Some(binary))));
+    env
+}
+
 /// Detects package ecosystems in `worktree_path` and returns shared cache env vars
 /// according to `cargo_strategy` (`"shared"` per-project vs `"isolated"`).
 pub fn build_cache_env_for_project(
@@ -173,6 +244,16 @@ mod tests {
         let profile = build_macos_seatbelt_profile(&dir);
         assert!(profile.contains("(deny file-write*)"));
         assert!(profile.contains(&dir.file_name().unwrap().to_string_lossy().to_string()));
+
+        let fake_bin = dir.join("codex");
+        let rt_path = build_runtime_path(Some(&fake_bin));
+        let parts: Vec<&str> = rt_path.split(':').collect();
+        assert_eq!(parts[0], dir.to_string_lossy().as_ref());
+        assert!(parts.contains(&"/usr/bin"));
+        assert!(parts.contains(&"/bin"));
+        // No duplicates
+        let unique: std::collections::HashSet<&str> = parts.iter().copied().collect();
+        assert_eq!(parts.len(), unique.len());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

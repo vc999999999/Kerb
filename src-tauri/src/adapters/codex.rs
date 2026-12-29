@@ -1,5 +1,5 @@
-//! Codex CLI headless adapter (`codex exec --json`).
-//! Maps Codex JSONL events onto Kerb's unified HarnessEvent bus with
+//! Codex CLI headless adapter (`codex app-server --stdio`).
+//! Maps Codex JSON-RPC events onto Kerb's unified HarnessEvent bus with
 //! Shadow Checkpoints, QuotaTracker, Vault Guard, and 3-sentence summaries.
 
 use crate::adapters::opencode_acp::AcpSpawnConfig;
@@ -11,20 +11,20 @@ use crate::attention::evaluate_toast;
 use crate::coordinator;
 use crate::event_hub::EventHub;
 use crate::protocol::{
-    new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task,
+    new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent,
 };
-use crate::quota::{QuotaBreach, QuotaLimits, QuotaTracker};
+use crate::quota::{self, QuotaBreach, QuotaLimits, QuotaTracker};
 use crate::security::{sandbox, vault_guard};
 use crate::store::EventStore;
 use crate::worktree;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
 
 pub struct CodexAdapter;
 
@@ -57,14 +57,15 @@ impl AgentAdapter for CodexAdapter {
         settings: &GlobalSettings,
     ) -> AcpSpawnConfig {
         let mut cfg = build_codex_spawn(
-            binary,
+            binary.clone(),
             worktree_path.clone(),
             prompt,
             session_id,
             false,
             settings.macos_sandbox_enabled,
         );
-        cfg.env = sandbox::build_cache_env_for_project(
+        cfg.env = sandbox::build_spawn_env(
+            &binary,
             &worktree_path,
             project_id,
             settings.share_package_caches,
@@ -74,15 +75,7 @@ impl AgentAdapter for CodexAdapter {
     }
 
     async fn run_turn(&self, ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
-        run_codex_turn(
-            ctx.task,
-            ctx.spawn,
-            ctx.store,
-            ctx.hub,
-            ctx.vault_approvals,
-            ctx.cancel_rx,
-        )
-        .await?;
+        run_codex_turn(ctx).await?;
         Ok(TurnOutcome::default())
     }
 }
@@ -94,30 +87,12 @@ pub fn resolve_codex_binary(override_bin: Option<&str>) -> Option<PathBuf> {
 pub fn build_codex_spawn(
     program: PathBuf,
     worktree_path: PathBuf,
-    prompt: &str,
-    session_id: Option<&str>,
+    _prompt: &str,
+    _session_id: Option<&str>,
     share_caches: bool,
     macos_sandbox: bool,
 ) -> AcpSpawnConfig {
-    let args = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sid) => vec![
-            "exec".to_string(),
-            "resume".to_string(),
-            "--json".to_string(),
-            "--".into(),
-            sid.to_string(),
-            prompt.to_string(),
-        ],
-        None => vec![
-            "exec".to_string(),
-            "--json".to_string(),
-            "-s".to_string(),
-            "workspace-write".to_string(),
-            "--".into(),
-            prompt.to_string(),
-        ],
-    };
-
+    let args = vec!["app-server".into(), "--stdio".into()];
     let env = sandbox::build_cache_env(&worktree_path, share_caches);
     let (wrapped_prog, wrapped_args) =
         sandbox::wrap_with_macos_sandbox(program, args, &worktree_path, macos_sandbox);
@@ -142,14 +117,131 @@ fn emit_event(store: &EventStore, hub: &EventHub, new_ev: NewEvent) {
     }
 }
 
-pub async fn run_codex_turn(
-    task: Task,
-    spawn: AcpSpawnConfig,
-    store: Arc<EventStore>,
-    hub: Arc<EventHub>,
-    vault_approvals: Arc<vault_guard::VaultApprovals>,
-    mut cancel_rx: mpsc::Receiver<()>,
-) -> Result<(), String> {
+fn truncate_cmd(s: &str, max_chars: usize) -> String {
+    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max_chars {
+        one_line
+    } else {
+        let mut out: String = one_line.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn change_paths(item: &Value) -> Vec<String> {
+    item["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["path"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn send(stdin: &mut tokio::process::ChildStdin, value: Value) -> Result<(), String> {
+    let line = format!("{value}\n");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stdin.write_all(line.as_bytes()),
+    )
+    .await
+    .map_err(|_| "Codex 写入超时")?
+    .map_err(|e| format!("Codex 写入失败: {e}"))
+}
+
+fn normalize_permission_policy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "strict" => "strict",
+        "bypass" => "bypass",
+        _ => "guardrail",
+    }
+}
+
+fn approval_payload(
+    card: &str,
+    params: &Value,
+    risk: Option<&vault_guard::VaultRisk>,
+    detail: &str,
+    wants_escalation: bool,
+) -> Value {
+    let data = risk.is_some_and(|r| r.category == "data_guard");
+    let mut actions = vec![];
+    if data {
+        actions.push(json!({
+            "id": "sample_rewrite",
+            "label": "拒绝并改抽样",
+            "key": "Y",
+            "style": "primary"
+        }));
+    }
+    let can_accept = params["availableDecisions"]
+        .as_array()
+        .is_none_or(|a| a.iter().any(|x| x == "accept"));
+    if can_accept {
+        actions.push(json!({
+            "id": "allow_once",
+            "label": "仅批准本次请求",
+            "key": if data { "E" } else { "Y" },
+            "style": if data { "" } else { "primary" }
+        }));
+        if risk.is_some() && !data && !wants_escalation {
+            actions.push(json!({
+                "id": "allow_task",
+                "label": "本任务同类放行",
+                "key": "E",
+                "style": ""
+            }));
+        }
+    }
+    actions.push(json!({
+        "id": "reject",
+        "label": "拒绝本次请求",
+        "key": "N",
+        "style": "ghost"
+    }));
+    let summary = if wants_escalation {
+        "Codex 请求额外权限，请核对是否允许脱离沙盒重试"
+    } else {
+        risk.map_or("Codex 请求执行权限", |r| r.reason.as_str())
+    };
+    json!({
+        "card_id": card,
+        "kind": "permission",
+        "live_request": true,
+        "vault_rule": risk.map(|r| &r.rule_key),
+        "summary": summary,
+        "context_preview": detail,
+        "actions": actions
+    })
+}
+
+async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
+    let AdapterRunContext {
+        task,
+        spawn,
+        store,
+        hub,
+        prompt,
+        pending_decisions,
+        vault_approvals,
+        sampling,
+        mut cancel_rx,
+        ..
+    } = ctx;
+    let permission_policy = normalize_permission_policy(
+        &store.get_global_settings().permission_policy,
+    );
+    let use_read_only = permission_policy == "strict"
+        || matches!(task.task_template.as_deref(), Some("data" | "brief"));
+    let req_sandbox = if use_read_only {
+        "read-only"
+    } else {
+        "workspace-write"
+    };
+    let expected_sandbox_type = if use_read_only {
+        "readOnly"
+    } else {
+        "workspaceWrite"
+    };
     if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
         let existing = store.list_checkpoints(&task.id).unwrap_or_default();
         let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
@@ -187,7 +279,7 @@ pub async fn run_codex_turn(
     let mut cmd = Command::new(&spawn.program);
     cmd.args(&spawn.args)
         .current_dir(&spawn.cwd)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -241,8 +333,7 @@ pub async fn run_codex_turn(
     });
 
     let mut lines = BufReader::new(stdout).lines();
-    let mut saw_output = false;
-    let custom_vault = store.get_global_settings().custom_vault_patterns;
+    let custom_vault = crate::security::vault_guard::GuardRules::load(&store, &task.project_id)?;
     let baseline = worktree::estimate_dir_bytes(&spawn.cwd, 6);
     let mut quota = QuotaTracker::new(
         QuotaLimits {
@@ -252,21 +343,17 @@ pub async fn run_codex_turn(
         },
         baseline,
     );
-    quota.on_tool_start("__codex_turn__", "codex_exec");
-    let fast_disk_poll = task.quota_disk_limit_bytes < 10 * 1024 * 1024;
-    let mut monitor_tick = tokio::time::interval(std::time::Duration::from_millis(500));
-    monitor_tick.tick().await;
-    let mut tick_count: u64 = 0;
-    let mut error_breach: Option<QuotaBreach> = None;
     let mut tool_items: Vec<Value> = Vec::new();
     let mut assistant_text = String::new();
-    let mut halted_by_guard = false;
-
     let flush_batch = |items: &mut Vec<Value>| {
         if items.is_empty() {
             return;
         }
         let count = items.len();
+        let total_ms: i64 = items
+            .iter()
+            .filter_map(|it| it.get("duration_ms").and_then(Value::as_i64))
+            .sum();
         let taken = std::mem::take(items);
         emit_event(
             &store,
@@ -279,7 +366,7 @@ pub async fn run_codex_turn(
                 payload: json!({
                     "count": count,
                     "label": format!("{count:02} TOOLS · codex"),
-                    "duration_ms": 0,
+                    "duration_ms": total_ms,
                     "summary": format!("codex exec×{count}"),
                     "items": taken
                 }),
@@ -287,222 +374,475 @@ pub async fn run_codex_turn(
         );
     };
 
-    loop {
-        let next = tokio::select! {
-            line = lines.next_line() => line,
-            _ = monitor_tick.tick() => {
-                tick_count += 1;
-                if let Some(b) = quota.check_timeout() {
-                    error_breach = Some(b);
-                    let _ = child.kill().await;
-                    break;
+    let mut stdin = child.stdin.take().ok_or("Codex 缺少 stdin")?;
+    send(
+        &mut stdin,
+        json!({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "kerb",
+                    "title": "Kerb",
+                    "version": env!("CARGO_PKG_VERSION")
                 }
-                if fast_disk_poll || tick_count % 4 == 0 {
-                    if let Some(b) = quota.check_disk_delta(&spawn.cwd) {
-                        error_breach = Some(b);
-                        let _ = child.kill().await;
-                        break;
-                    }
+            }
+        }),
+    )
+    .await?;
+    let mut expected = 1;
+    let mut next_req_id: u64 = 4;
+    let mut steered_ids: HashSet<u64> = HashSet::new();
+    let mut thread = String::new();
+    let mut turn = String::new();
+    let mut last_activity = Instant::now();
+    let mut approved = HashSet::new();
+    let mut started: HashMap<String, Value> = HashMap::new();
+    let mut batch_index = 0;
+    let mut completed = false;
+    let mut final_answer = false;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut disk_at = Instant::now();
+    let disk_period = std::time::Duration::from_millis(
+        if task.quota_disk_limit_bytes < 10 * 1024 * 1024 {
+            500
+        } else {
+            2000
+        },
+    );
+    let soft_limit =
+        quota::soft_slow_limit_secs(task.task_template.as_deref(), task.quota_timeout_secs);
+    let publish = |kind, payload| {
+        emit_event(
+            &store,
+            &hub,
+            NewEvent {
+                task_id: Some(task.id.clone()),
+                project_id: task.project_id.clone(),
+                source: EventSource::Other("adapter:codex".into()),
+                kind,
+                payload,
+            },
+        )
+    };
+    loop {
+        let raw = tokio::select! {
+            biased;
+            _ = cancel_rx.recv() => {
+                let _ = child.kill().await;
+                return Ok(());
+            }
+            _ = tick.tick() => {
+                let elapsed = last_activity.elapsed().as_secs() as i64;
+                let mut breach = quota.check_timeout();
+                if quota.is_idle() && task.quota_timeout_secs > 0 && elapsed >= task.quota_timeout_secs {
+                    breach = Some(QuotaBreach::CommandTimeout {
+                        tool: "Codex 无响应".into(),
+                        elapsed_secs: elapsed,
+                        limit_secs: task.quota_timeout_secs,
+                    });
+                }
+                if breach.is_none() && disk_at.elapsed() >= disk_period {
+                    disk_at = Instant::now();
+                    breach = quota.check_disk_delta(&spawn.cwd);
+                }
+                if let Some(b) = breach {
+                    let _ = child.kill().await;
+                    flush_batch(&mut tool_items);
+                    emit_quota_breach_card(&store, &hub, &task, b);
+                    return Ok(());
+                }
+                if let Some((id, tool, elapsed)) = quota.check_slow_command(soft_limit) {
+                    let token = sampling.arm(&id);
+                    publish(
+                        EventKind::QuotaWarning,
+                        json!({
+                            "kind": "slow_query",
+                            "tool": tool,
+                            "elapsed_secs": elapsed,
+                            "sampling_token": token,
+                            "call_id": id,
+                            "turn_id": turn,
+                            "summary": format!("SQL 已运行 {elapsed}s，可停止本轮并改用分区抽样。")
+                        }),
+                    );
                 }
                 continue;
             }
-            _ = cancel_rx.recv() => {
-                #[cfg(unix)]
-                child.terminate(libc::SIGTERM).await;
-                #[cfg(not(unix))]
-                let _ = child.kill().await;
-                flush_batch(&mut tool_items);
-                return Ok(());
+            line = lines.next_line() => line.map_err(|e| e.to_string())?,
+        };
+        let Some(raw) = raw else { break };
+        let msg: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("Codex 协议错误: {e}"))?;
+        let method = msg["method"].as_str().unwrap_or("");
+        let params = &msg["params"];
+        if method.is_empty() {
+            if msg["id"].as_u64().is_some_and(|rid| steered_ids.remove(&rid)) {
+                if !msg["error"].is_null() {
+                    return Err("原操作已拒绝，Codex 未接受抽样指令".into());
+                }
+                continue;
             }
-        };
-        let Some(raw) = next.map_err(|e| format!("读取 CLI 输出失败: {e}"))? else {
-            break;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        if matches!(msg["type"].as_str(), Some("turn.failed" | "error")) {
-            let _ = child.kill().await;
-            return Err(format!(
-                "Codex 执行失败: {}",
-                msg["error"]["message"]
-                    .as_str()
-                    .or_else(|| msg["message"].as_str())
-                    .unwrap_or("unknown")
-            ));
-        }
-        saw_output |= msg["item"]["type"] == "agent_message"
-            || matches!(
-                msg["type"].as_str(),
-                Some("item.completed" | "turn.completed")
-            );
-        if let Some(tid) = msg
-            .get("thread_id")
-            .or_else(|| msg.get("session_id"))
-            .and_then(Value::as_str)
-        {
-            let _ = store.set_task_session_id(&task.id, tid);
-        }
-
-        if let Some(item) = msg.get("item") {
-            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            match item_type {
-                "agent_message" => {
-                    if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        assistant_text = t.to_string();
-                    }
+            if msg["id"] != expected || expected > 3 {
+                continue;
+            }
+            if !msg["error"].is_null() {
+                return Err(format!("Codex 请求失败: {}", msg["error"]));
+            }
+            let result = &msg["result"];
+            match expected {
+                1 => {
+                    send(&mut stdin, json!({ "method": "initialized" })).await?;
+                    let mut args = json!({
+                        "cwd": spawn.cwd,
+                        "approvalPolicy": "untrusted",
+                        "approvalsReviewer": "user",
+                        "sandbox": req_sandbox
+                    });
+                    let method = if let Some(sid) = &task.session_id {
+                        args["threadId"] = json!(sid);
+                        "thread/resume"
+                    } else {
+                        "thread/start"
+                    };
+                    send(
+                        &mut stdin,
+                        json!({ "id": 2, "method": method, "params": args }),
+                    )
+                    .await?;
                 }
-                "command_execution" => {
-                    let cmd_text = item.get("command").and_then(Value::as_str).unwrap_or("");
-                    if let Some(risk) = vault_guard::inspect_tool_call_ext(
-                        "bash",
-                        Some(cmd_text),
-                        &[],
-                        &spawn.cwd,
-                        &custom_vault,
-                    ) {
-                        let approved = vault_approvals.is_allowed(&task.id, &risk.rule_key)
-                            || store.consume_or_check_permission_grant(&task.id, &risk.rule_key);
-                        if !approved {
-                            flush_batch(&mut tool_items);
-                            let _ = child.kill().await;
-                            emit_event(
-                                &store,
-                                &hub,
-                                NewEvent {
-                                    task_id: Some(task.id.clone()),
-                                    project_id: task.project_id.clone(),
-                                    source: EventSource::Harness,
-                                    kind: EventKind::DecisionRequired,
-                                    payload: json!({
-                                        "card_id": new_id(),
-                                        "kind": "permission",
-                                        "vault_rule": risk.rule_key,
-                                        "summary": format!("Vault Guard 拦截：{}", risk.reason),
-                                        "context_preview": risk.detail,
-                                        "actions": [
-                                            { "id": "allow_once", "label": "仅本次允许", "key": "Y", "style": "primary" },
-                                            { "id": "allow_task", "label": "本任务允许同类", "key": "E", "style": "" },
-                                            { "id": "reject", "label": "拒绝并换方案", "key": "N", "style": "ghost" }
-                                        ]
-                                    }),
-                                },
-                            );
-                            halted_by_guard = true;
-                            break;
-                        }
-                    }
-                    let exit = item.get("exit_code").and_then(Value::as_i64).unwrap_or(0);
-                    let call_id = item.get("id").and_then(Value::as_str).unwrap_or(cmd_text);
-                    quota.on_tool_start(call_id, "codex_exec");
-                    if let Some(b) =
-                        quota.on_tool_finish(call_id, "codex_exec", exit != 0, cmd_text)
+                2 => {
+                    if result["approvalPolicy"] != "untrusted"
+                        || result["approvalsReviewer"] != "user"
+                        || result["sandbox"]["type"] != expected_sandbox_type
                     {
-                        error_breach = Some(b);
-                        tool_items.push(json!({
-                            "tool": "exec",
-                            "summary": cmd_text,
-                            "status": "err"
-                        }));
-                        flush_batch(&mut tool_items);
-                        let _ = child.kill().await;
-                        break;
+                        return Err("Codex 未启用预期的沙盒和人工审批策略，已停止".into());
                     }
-                    tool_items.push(json!({
-                        "tool": "exec",
-                        "summary": cmd_text,
-                        "status": if exit == 0 { "ok" } else { "err" }
-                    }));
-                    if tool_items.len() >= 6 {
-                        flush_batch(&mut tool_items);
+                    thread = result["thread"]["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Codex 缺少 thread id")?
+                        .to_owned();
+                    if task.session_id.as_ref().is_some_and(|s| s != &thread) {
+                        return Err("Codex 恢复了错误会话".into());
                     }
-                    // Reset turn timer for the next command in this turn
-                    quota.on_tool_start("__codex_turn__", "codex_exec");
-                }
-                "file_change" => {
-                    let mut paths: Vec<String> = Vec::new();
-                    if let Some(p) = item.get("path").and_then(Value::as_str) {
-                        paths.push(p.to_string());
-                    }
-                    if let Some(arr) = item.get("changes").and_then(Value::as_array) {
-                        for c in arr {
-                            if let Some(p) = c.get("path").and_then(Value::as_str) {
-                                paths.push(p.to_string());
+                    store
+                        .set_task_session_id(&task.id, &thread)
+                        .map_err(|e| e.to_string())?;
+                    send(
+                        &mut stdin,
+                        json!({
+                            "id": 3,
+                            "method": "turn/start",
+                            "params": {
+                                "threadId": thread,
+                                "input": [{ "type": "text", "text": prompt }]
                             }
+                        }),
+                    )
+                    .await?;
+                }
+                _ => {
+                    turn = result["turn"]["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Codex 缺少 turn id")?
+                        .to_owned();
+                }
+            }
+            expected += 1;
+            last_activity = Instant::now();
+            continue;
+        }
+        if !msg["id"].is_null() {
+            if turn.is_empty()
+                || params["threadId"] != thread
+                || params["turnId"] != turn
+                || !matches!(
+                    method,
+                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+                )
+            {
+                send(
+                    &mut stdin,
+                    json!({
+                        "id": msg["id"],
+                        "error": { "code": -32601, "message": "Unsupported approval request" }
+                    }),
+                )
+                .await?;
+                continue;
+            }
+            let id = params["itemId"].as_str().ok_or("审批缺少 itemId")?;
+            let item = started.get(id).unwrap_or(&Value::Null);
+            let command = params["command"].as_str();
+            let paths = change_paths(item);
+            let file = method == "item/fileChange/requestApproval";
+            let risk = custom_vault.inspect(
+                if file { "write_file" } else { "bash" },
+                command,
+                &paths,
+                &spawn.cwd,
+            );
+            let detail = format!(
+                "{}\n工作目录 {}\n{}\n额外权限 {}",
+                command
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| paths.join("\n")),
+                params["cwd"].as_str().unwrap_or(&task.worktree_path),
+                params["reason"].as_str().unwrap_or(""),
+                params["additionalPermissions"]
+            );
+            if (!file && command.is_none_or(|s| s.trim().is_empty()))
+                || (file && paths.is_empty())
+                || !params["grantRoot"].is_null()
+                || detail.len() > 48000
+            {
+                send(
+                    &mut stdin,
+                    json!({ "id": msg["id"], "result": { "decision": "decline" } }),
+                )
+                .await?;
+                continue;
+            }
+            let wants_escalation = !params["approvalId"].is_null()
+                || !params["additionalPermissions"].is_null()
+                || params["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("without sandbox"));
+            let can_accept = params["availableDecisions"]
+                .as_array()
+                .is_none_or(|a| a.iter().any(|x| x == "accept"));
+            let rule_key = risk.as_ref().map(|r| r.rule_key.as_str());
+            let task_granted = rule_key.is_some_and(|rk| {
+                vault_approvals.is_allowed(&task.id, rk)
+                    || store.has_task_permission_grant(&task.id, rk)
+            });
+            let auto_approve = can_accept
+                && (permission_policy == "bypass"
+                    || (permission_policy == "guardrail" && risk.is_none() && !wants_escalation)
+                    || (task_granted && !wants_escalation));
+            if auto_approve {
+                approved.insert(id.to_owned());
+                quota.restart_command(id, command.unwrap_or("file_change"));
+                publish(
+                    EventKind::StateChanged,
+                    json!({
+                        "to": "running",
+                        "stage": format!(
+                            "已自动放行：{}",
+                            truncate_cmd(command.unwrap_or("工作区文件变更"), 40)
+                        )
+                    }),
+                );
+                send(
+                    &mut stdin,
+                    json!({
+                        "id": msg["id"],
+                        "result": { "decision": "accept" }
+                    }),
+                )
+                .await?;
+                last_activity = Instant::now();
+                continue;
+            }
+            let card = new_id();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pending_decisions
+                .lock()
+                .map_err(|_| "审批不可用")?
+                .insert(card.clone(), tx);
+            flush_batch(&mut tool_items);
+            publish(
+                EventKind::DecisionRequired,
+                approval_payload(&card, params, risk.as_ref(), &detail, wants_escalation),
+            );
+            let decision = tokio::select! {
+                biased;
+                _ = cancel_rx.recv() => {
+                    let _ = child.kill().await;
+                    Ok(None)
+                }
+                _ = child.wait() => Err("Codex 在等待审批时退出"),
+                r = rx => r.map_err(|_| "审批已关闭"),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(
+                    task.quota_timeout_secs.clamp(1, 300) as u64,
+                )) => {
+                    let _ = child.kill().await;
+                    Err("审批超时，操作未获授权")
+                }
+            };
+            pending_decisions
+                .lock()
+                .map_err(|_| "审批不可用")?
+                .remove(&card);
+            let Some(action) = decision? else {
+                return Ok(());
+            };
+            let accept = action == "allow_once" || action == "allow_task";
+            if action == "allow_task" {
+                if let Some(rk) = rule_key {
+                    vault_approvals.allow_for_task(&task.id, rk);
+                    let _ = store.record_permission_grant(&task.id, "task_session", rk);
+                }
+            }
+            if accept {
+                approved.insert(id.to_owned());
+                quota.restart_command(id, command.unwrap_or("file_change"));
+            } else {
+                quota.clear_in_flight(id);
+            }
+            if action == "sample_rewrite" {
+                let steer_id = next_req_id;
+                next_req_id += 1;
+                steered_ids.insert(steer_id);
+                send(
+                    &mut stdin,
+                    json!({
+                        "id": steer_id,
+                        "method": "turn/steer",
+                        "params": {
+                            "threadId": thread,
+                            "expectedTurnId": turn,
+                            "input": [{ "type": "text", "text": crate::commands::SAMPLE_PROMPT }]
                         }
-                    }
-                    if let Some(risk) = vault_guard::inspect_tool_call_ext(
-                        "write_file",
-                        None,
+                    }),
+                )
+                .await?;
+            }
+            send(
+                &mut stdin,
+                json!({
+                    "id": msg["id"],
+                    "result": { "decision": if accept { "accept" } else { "decline" } }
+                }),
+            )
+            .await?;
+            last_activity = Instant::now();
+            continue;
+        }
+        if turn.is_empty() || params["threadId"] != thread {
+            continue;
+        }
+        if method == "turn/completed" && params["turn"]["id"] == turn {
+            if params["turn"]["status"] != "completed" || !params["turn"]["error"].is_null() {
+                return Err(format!("Codex 回合未成功: {}", params["turn"]["error"]));
+            }
+            if !started.is_empty() || !final_answer {
+                return Err("Codex 缺少最终回复或工具仍未结束".into());
+            }
+            completed = true;
+            break;
+        }
+        if params["turnId"] != turn {
+            continue;
+        }
+        last_activity = Instant::now();
+        let item = &params["item"];
+        let kind = item["type"].as_str().unwrap_or("");
+        let id = item["id"].as_str().unwrap_or("");
+        if method == "item/started" && matches!(kind, "commandExecution" | "fileChange") {
+            started.insert(id.to_owned(), item.clone());
+            final_answer = false;
+            if let Some(cmd) = item["command"].as_str() {
+                quota.on_command_start(id, cmd);
+                publish(
+                    EventKind::StateChanged,
+                    json!({ "to": "running", "stage": format!("执行中：{}", truncate_cmd(cmd, 48)) }),
+                );
+            } else {
+                quota.on_tool_start(id, kind);
+            }
+            continue;
+        }
+        if method != "item/completed" {
+            continue;
+        }
+        if kind == "agentMessage" {
+            if let Some(t) = item["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                flush_batch(&mut tool_items);
+                assistant_text = t.to_owned();
+                final_answer = item["phase"].is_null() || item["phase"] == "final_answer";
+                batch_index += 1;
+                publish(
+                    EventKind::Message,
+                    json!({
+                        "role": "bot",
+                        "text": t,
+                        "batch_index": batch_index,
+                        "progressive": true
+                    }),
+                );
+            }
+        } else if matches!(kind, "commandExecution" | "fileChange") {
+            let original = started.remove(id).unwrap_or(Value::Null);
+            let command = item["command"]
+                .as_str()
+                .or_else(|| original["command"].as_str());
+            let paths = change_paths(item);
+            if let Some(token) = sampling.finish(id) {
+                publish(
+                    EventKind::StateChanged,
+                    json!({ "sampling_finished": token }),
+                );
+            }
+            if !approved.remove(id)
+                && item["status"] != "declined"
+                && custom_vault
+                    .inspect(
+                        if kind == "fileChange" {
+                            "write_file"
+                        } else {
+                            "bash"
+                        },
+                        command,
                         &paths,
                         &spawn.cwd,
-                        &custom_vault,
-                    ) {
-                        let approved = vault_approvals.is_allowed(&task.id, &risk.rule_key)
-                            || store.consume_or_check_permission_grant(&task.id, &risk.rule_key);
-                        if !approved {
-                            flush_batch(&mut tool_items);
-                            let _ = child.kill().await;
-                            emit_event(
-                                &store,
-                                &hub,
-                                NewEvent {
-                                    task_id: Some(task.id.clone()),
-                                    project_id: task.project_id.clone(),
-                                    source: EventSource::Harness,
-                                    kind: EventKind::DecisionRequired,
-                                    payload: json!({
-                                        "card_id": new_id(),
-                                        "kind": "permission",
-                                        "vault_rule": risk.rule_key,
-                                        "summary": format!("Vault Guard 拦截：{}", risk.reason),
-                                        "context_preview": risk.detail,
-                                        "actions": [
-                                            { "id": "allow_once", "label": "仅本次允许", "key": "Y", "style": "primary" },
-                                            { "id": "allow_task", "label": "本任务允许同类", "key": "E", "style": "" },
-                                            { "id": "reject", "label": "拒绝并换方案", "key": "N", "style": "ghost" }
-                                        ]
-                                    }),
-                                },
-                            );
-                            halted_by_guard = true;
-                            break;
-                        }
-                    }
-                    tool_items.push(json!({
-                        "tool": "file_change",
-                        "summary": if paths.is_empty() { "modified files".to_string() } else { paths.join(", ") },
-                        "status": "ok"
-                    }));
-                    if tool_items.len() >= 6 {
-                        flush_batch(&mut tool_items);
-                    }
-                }
-                _ => {}
+                    )
+                    .is_some()
+            {
+                let _ = child.kill().await;
+                return Err(
+                    "Codex 未请求预审，已尝试中止。操作可能已执行，请先核对结果，避免重复执行。"
+                        .into(),
+                );
+            }
+            let summary = command
+                .map(str::to_owned)
+                .unwrap_or_else(|| paths.join(", "));
+            let failed = item["status"] != "completed"
+                || item["exitCode"].as_i64().is_some_and(|v| v != 0);
+            final_answer = false;
+            tool_items.push(json!({
+                "tool": kind,
+                "summary": summary,
+                "status": if failed { "err" } else { "ok" },
+                "duration_ms": item["durationMs"].as_i64().unwrap_or(0)
+            }));
+            if let Some(b) = quota.on_tool_finish(id, kind, failed, &summary) {
+                let _ = child.kill().await;
+                flush_batch(&mut tool_items);
+                emit_quota_breach_card(&store, &hub, &task, b);
+                return Ok(());
+            }
+            if tool_items.len() >= 3 {
+                flush_batch(&mut tool_items);
             }
         }
     }
-
     flush_batch(&mut tool_items);
-    if halted_by_guard {
-        return Ok(());
-    }
-    if let Some(breach) = error_breach {
-        emit_quota_breach_card(&store, &hub, &task, breach);
-        return Ok(());
-    }
-
+    drop(stdin);
     let Some(status) = child.finish_after_eof(&mut cancel_rx).await? else {
         return Ok(());
     };
     let ok = status.success();
-    if ok && !saw_output {
-        return Err("CLI 未返回可识别的执行结果".into());
+    if ok && !completed {
+        return Err("Codex 输出提前结束，没有回合成功终态".into());
     }
     if ok {
         if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
@@ -549,8 +889,14 @@ pub async fn run_codex_turn(
                 diff_files: Vec::new(),
                 disk_usage_bytes: task.disk_usage_bytes,
             });
-        let summary =
-            coordinator::summarizer::summarize_acceptance(&diff, &assistant_text, "unknown");
+        let payload = coordinator::finalize_acceptance_payload(
+            &store,
+            &task,
+            &diff,
+            &assistant_text,
+            "unknown",
+        )
+        .await;
         emit_event(
             &store,
             &hub,
@@ -559,14 +905,7 @@ pub async fn run_codex_turn(
                 project_id: task.project_id.clone(),
                 source: EventSource::Coordinator,
                 kind: EventKind::AcceptanceReady,
-                payload: json!({
-                    "summary": summary,
-                    "changed_files": diff.changed_files,
-                    "disk_usage_bytes": diff.disk_usage_bytes,
-                    "test_status": "unknown",
-                    "test_label": "PENDING",
-                    "diff_files": diff.diff_files
-                }),
+                payload,
             },
         );
         Ok(())
@@ -611,7 +950,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn e2e_codex_jsonl_turn_and_acceptance() {
+    async fn e2e_codex_server_turn_and_acceptance() {
         let tmp = std::env::temp_dir().join(format!("kerb-codex-{}", new_id()));
         let repo = tmp.join("repo");
         let wt_root = tmp.join("wt");
@@ -636,19 +975,7 @@ mod tests {
             worktree::create_worktree(&repo, "repo", "main", "kerb/codex-e2e", &wt_root).unwrap();
 
         let mock = tmp.join("mock-codex.mjs");
-        std::fs::write(
-            &mock,
-            r#"
-import fs from "node:fs";
-import path from "node:path";
-const send = (o) => process.stdout.write(JSON.stringify(o) + "\n");
-send({ type: "thread.started", thread_id: "codex-t1" });
-send({ type: "item.completed", item: { type: "command_execution", command: "echo hi", exit_code: 0 } });
-fs.writeFileSync(path.join(process.cwd(), "b.txt"), "new-codex\n");
-send({ type: "item.completed", item: { type: "agent_message", text: "已通过 Codex 更新 b.txt。" } });
-"#,
-        )
-        .unwrap();
+        std::fs::write(&mock,include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
 
         let store = Arc::new(EventStore::open(&db_path).unwrap());
         let hub = Arc::new(EventHub::new(32));
@@ -680,7 +1007,7 @@ send({ type: "item.completed", item: { type: "agent_message", text: "已通过 C
                 "update b.txt".to_string(),
                 Some(AcpSpawnConfig {
                     program: PathBuf::from("node"),
-                    args: vec![mock.to_string_lossy().to_string()],
+                    args: vec![mock.to_string_lossy().to_string(),"edit".into()],
                     cwd: wt.path.clone(),
                     env: Vec::new(),
                 }),
@@ -709,6 +1036,412 @@ send({ type: "item.completed", item: { type: "agent_message", text: "已通过 C
         );
 
         let _ = worktree::remove_worktree(&repo, &wt.path, true);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_codex_progressive_batches_and_sql_guard() {
+        let tmp = std::env::temp_dir().join(format!("kerb-codex-batch-{}", new_id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("kerb.db");
+        let mock = tmp.join("mock-codex-batch.mjs");
+        std::fs::write(&mock,include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
+
+        let store = Arc::new(EventStore::open(&db_path).unwrap());
+        let hub = Arc::new(EventHub::new(64));
+        let mut rx = hub.subscribe();
+        let runtime = RuntimeManager::new(store.clone(), hub.clone());
+        let proj = store
+            .create_project("data-repo", tmp.to_str().unwrap(), "main", "")
+            .unwrap();
+        let task = store
+            .insert_task_row_full(
+                &proj.id,
+                "Urgent SQL Brief",
+                TaskState::Running,
+                "run",
+                tmp.to_str().unwrap(),
+                "main",
+                "codex",
+                Some("brief"),
+                DEFAULT_DISK_LIMIT_BYTES,
+                90,
+                3,
+                0,
+            )
+            .unwrap();
+
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "brief orders".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string(),"batches".into()],
+                    cwd: tmp.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+
+        let mut batches = Vec::new();
+        let mut saw_acceptance = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await {
+                if env.event.kind == EventKind::Message {
+                    assert!(!saw_acceptance, "progressive batch must arrive before acceptance");
+                    if let Some(idx) = env.event.payload.get("batch_index").and_then(Value::as_u64) {
+                        batches.push((
+                            idx,
+                            env.event
+                                .payload
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        ));
+                    }
+                } else if env.event.kind == EventKind::AcceptanceReady {
+                    saw_acceptance = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_acceptance, "expected acceptance_ready");
+        assert_eq!(batches.len(), 2, "expected 2 progressive batch messages");
+        assert_eq!(batches[0].0, 1);
+        assert!(batches[0].1.contains("第1批"));
+        assert_eq!(batches[1].0, 2);
+        assert!(batches[1].1.contains("第2批"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_codex_denies_unbounded_sql_before_execution() {
+        let tmp = std::env::temp_dir().join(format!("kerb-codex-sqlguard-{}", new_id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("kerb.db");
+        let mock = tmp.join("mock-codex-slow-sql.mjs");
+        std::fs::write(&mock,include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
+
+        let store = Arc::new(EventStore::open(&db_path).unwrap());
+        let hub = Arc::new(EventHub::new(64));
+        let mut rx = hub.subscribe();
+        let runtime = RuntimeManager::new(store.clone(), hub.clone());
+        let proj = store
+            .create_project("data-repo", tmp.to_str().unwrap(), "main", "")
+            .unwrap();
+        let task = store
+            .insert_task_row_full(
+                &proj.id,
+                "Full Scan Guard",
+                TaskState::Running,
+                "run",
+                tmp.to_str().unwrap(),
+                "main",
+                "codex",
+                Some("data"),
+                DEFAULT_DISK_LIMIT_BYTES,
+                90,
+                3,
+                0,
+            )
+            .unwrap();
+
+        let start = Instant::now();
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "query orders".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string(),"guard".into()],
+                    cwd: tmp.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+
+        let mut blocked = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+                if env.event.kind == EventKind::DecisionRequired {
+                    assert_eq!(
+                        env.event.payload.get("vault_rule").and_then(Value::as_str),
+                        Some("sql:unbounded_scan")
+                    );
+                    let actions = env.event.payload["actions"].as_array().unwrap();
+                    assert!(actions.iter().any(|a| a["id"] == "sample_rewrite"));
+                    assert!(!tmp.join("approved").exists());
+                    let card=env.event.payload["card_id"].as_str().unwrap();
+                    assert!(runtime.resolve_decision(card,"reject"));
+                    assert!(!runtime.resolve_decision(card,"allow_once"));
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        assert!(blocked, "expected SQL approval request");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        while runtime.is_task_running(&task.id) && start.elapsed()<Duration::from_secs(5){tokio::time::sleep(Duration::from_millis(10)).await;}
+        assert!(!runtime.is_task_running(&task.id));
+        assert!(!tmp.join("approved").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn run_codex_fixture(
+        scenario: &str,
+        timeout_secs: i64,
+    ) -> (PathBuf, Arc<EventStore>, Arc<EventHub>, RuntimeManager, crate::protocol::Task) {
+        let tmp = std::env::temp_dir().join(format!("kerb-codex-{scenario}-{}", new_id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock = tmp.join("codex_server.mjs");
+        std::fs::write(&mock, include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
+        let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
+        let hub = Arc::new(EventHub::new(64));
+        let runtime = RuntimeManager::new(store.clone(), hub.clone());
+        let proj = store
+            .create_project("repo", tmp.to_str().unwrap(), "main", "")
+            .unwrap();
+        let task = store
+            .insert_task_row_full(
+                &proj.id,
+                scenario,
+                TaskState::Running,
+                "run",
+                tmp.to_str().unwrap(),
+                "main",
+                "codex",
+                Some("data"),
+                DEFAULT_DISK_LIMIT_BYTES,
+                timeout_secs,
+                3,
+                0,
+            )
+            .unwrap();
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "run".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string(), scenario.into()],
+                    cwd: tmp.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+        (tmp, store, hub, runtime, task)
+    }
+
+    async fn wait_task_idle(runtime: &RuntimeManager, task_id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while runtime.is_task_running(task_id) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!runtime.is_task_running(task_id), "task {task_id} hung");
+    }
+
+    #[tokio::test]
+    async fn e2e_codex_approval_timeout_exit_allow_once_and_steer() {
+        // 1. Timeout without answering approval -> zero side effects & Failed
+        let (tmp1, store1, _hub1, rt1, t1) = run_codex_fixture("guard", 1).await;
+        wait_task_idle(&rt1, &t1.id).await;
+        assert_eq!(store1.get_task(&t1.id).unwrap().state, TaskState::Failed);
+        assert!(!tmp1.join("approved").exists());
+        let _ = std::fs::remove_dir_all(&tmp1);
+
+        // 2. Exit while waiting for approval -> zero side effects & Failed
+        let (tmp2, store2, _hub2, rt2, t2) = run_codex_fixture("guard_exit", 10).await;
+        wait_task_idle(&rt2, &t2.id).await;
+        assert_eq!(store2.get_task(&t2.id).unwrap().state, TaskState::Failed);
+        assert!(!tmp2.join("approved").exists());
+        let _ = std::fs::remove_dir_all(&tmp2);
+
+        // 3. allow_once on first request does not auto-approve second request
+        let (tmp3, store3, hub3, rt3, t3) = run_codex_fixture("guard_twice", 10).await;
+        let mut rx3 = hub3.subscribe();
+        let mut cards = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while cards.len() < 2 && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), rx3.recv()).await {
+                if env.event.kind == EventKind::DecisionRequired {
+                    let card_id = env.event.payload["card_id"].as_str().unwrap().to_string();
+                    cards.push(card_id.clone());
+                    let decision = if cards.len() == 1 {
+                        "allow_once"
+                    } else {
+                        "reject"
+                    };
+                    assert!(rt3.resolve_decision(&card_id, decision));
+                }
+            }
+        }
+        wait_task_idle(&rt3, &t3.id).await;
+        assert_eq!(cards.len(), 2, "must ask for approval twice");
+        assert!(tmp3.join("approved-1").exists());
+        assert!(!tmp3.join("approved-2").exists());
+        assert_eq!(store3.get_task(&t3.id).unwrap().state, TaskState::Done);
+        let _ = std::fs::remove_dir_all(&tmp3);
+
+        // 4. sample_rewrite declines original and triggers turn/steer
+        let (tmp4, store4, hub4, rt4, t4) = run_codex_fixture("guard_steer", 10).await;
+        let mut rx4 = hub4.subscribe();
+        let mut steered = false;
+        let deadline4 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !steered && tokio::time::Instant::now() < deadline4 {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), rx4.recv()).await {
+                if env.event.kind == EventKind::DecisionRequired {
+                    let card_id = env.event.payload["card_id"].as_str().unwrap();
+                    assert!(rt4.resolve_decision(card_id, "sample_rewrite"));
+                    steered = true;
+                }
+            }
+        }
+        wait_task_idle(&rt4, &t4.id).await;
+        assert!(steered);
+        assert!(tmp4.join("steered").exists());
+        assert!(!tmp4.join("approved").exists());
+        assert_eq!(store4.get_task(&t4.id).unwrap().state, TaskState::Done);
+        let _ = std::fs::remove_dir_all(&tmp4);
+    }
+
+    #[tokio::test]
+    async fn e2e_codex_truncated_partial_and_turn_failed_never_accept() {
+        for scenario in ["truncated", "partial", "turn_failed"] {
+            let (tmp, store, _hub, rt, task) = run_codex_fixture(scenario, 10).await;
+            wait_task_idle(&rt, &task.id).await;
+            let detail = store.get_task_detail(&task.id).unwrap();
+            assert_eq!(
+                detail.task.state,
+                TaskState::Failed,
+                "scenario {scenario} must fail"
+            );
+            assert!(
+                !detail
+                    .events
+                    .iter()
+                    .any(|e| e.kind == EventKind::AcceptanceReady),
+                "scenario {scenario} must never emit AcceptanceReady"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_codex_four_short_commands_do_not_false_timeout() {
+        let (tmp, store, _hub, rt, task) = run_codex_fixture("multi_short", 1).await;
+        wait_task_idle(&rt, &task.id).await;
+        assert_eq!(store.get_task(&task.id).unwrap().state, TaskState::Done);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_codex_guardrail_auto_approves_safe_and_remembers_allow_task() {
+        // 1. Default guardrail policy auto-approves safe command with zero DecisionRequired cards
+        let (tmp1, store1, _hub1, rt1, t1) = run_codex_fixture("auto_safe", 10).await;
+        wait_task_idle(&rt1, &t1.id).await;
+        let detail1 = store1.get_task_detail(&t1.id).unwrap();
+        assert_eq!(detail1.task.state, TaskState::Done);
+        assert!(tmp1.join("approved").exists(), "safe command must be auto-approved");
+        assert!(
+            !detail1.events.iter().any(|e| e.kind == EventKind::DecisionRequired),
+            "guardrail must not prompt on safe command"
+        );
+        let _ = std::fs::remove_dir_all(&tmp1);
+
+        // 2. Risky rm -rf prompts once; allow_task auto-approves the second matching request
+        let (tmp2, store2, hub2, rt2, t2) = run_codex_fixture("guard_allow_task", 10).await;
+        let mut rx2 = hub2.subscribe();
+        let mut card_count = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if !rt2.is_task_running(&t2.id) && card_count >= 1 {
+                break;
+            }
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await {
+                if env.event.kind == EventKind::DecisionRequired {
+                    card_count += 1;
+                    let card_id = env.event.payload["card_id"].as_str().unwrap();
+                    let actions = env.event.payload["actions"].as_array().unwrap();
+                    assert!(
+                        actions.iter().any(|a| a["id"] == "allow_task"),
+                        "risky non-data command must offer allow_task"
+                    );
+                    assert!(rt2.resolve_decision(card_id, "allow_task"));
+                }
+            }
+        }
+        wait_task_idle(&rt2, &t2.id).await;
+        assert_eq!(card_count, 1, "second risky request must be auto-approved");
+        assert!(tmp2.join("approved-1").exists());
+        assert!(tmp2.join("approved-2").exists());
+        assert!(store2.has_task_permission_grant(&t2.id, "cmd:rm_rf"));
+        assert_eq!(store2.get_task(&t2.id).unwrap().state, TaskState::Done);
+        let _ = std::fs::remove_dir_all(&tmp2);
+    }
+
+    #[tokio::test]
+    async fn e2e_codex_strict_policy_prompts_on_safe_command() {
+        let tmp = std::env::temp_dir().join(format!("kerb-codex-strict-{}", new_id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock = tmp.join("codex_server.mjs");
+        std::fs::write(&mock, include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
+        let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
+        let mut s = store.get_global_settings();
+        s.permission_policy = "strict".to_string();
+        store.save_global_settings(&s).unwrap();
+        let hub = Arc::new(EventHub::new(64));
+        let mut rx = hub.subscribe();
+        let runtime = RuntimeManager::new(store.clone(), hub.clone());
+        let proj = store.create_project("repo", tmp.to_str().unwrap(), "main", "").unwrap();
+        let task = store
+            .insert_task_row_full(
+                &proj.id,
+                "strict-safe",
+                TaskState::Running,
+                "run",
+                tmp.to_str().unwrap(),
+                "main",
+                "codex",
+                Some("feat"),
+                DEFAULT_DISK_LIMIT_BYTES,
+                10,
+                3,
+                0,
+            )
+            .unwrap();
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "run".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string(), "auto_safe".into()],
+                    cwd: tmp.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+        let mut prompted = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                if env.event.kind == EventKind::DecisionRequired {
+                    prompted = true;
+                    let card_id = env.event.payload["card_id"].as_str().unwrap();
+                    assert!(runtime.resolve_decision(card_id, "allow_once"));
+                    break;
+                }
+            }
+        }
+        wait_task_idle(&runtime, &task.id).await;
+        assert!(prompted, "strict policy must prompt on safe command");
+        assert!(tmp.join("approved").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

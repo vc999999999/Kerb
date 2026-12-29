@@ -31,13 +31,13 @@
 
 ### 2. Agent 适配器对比
 
-| 维度 | `opencode` (`opencode acp`) | `claude_code` (`claude -p stream-json`) | `codex` (`codex exec --json`) |
+| 维度 | `opencode` (`opencode acp`) | `claude_code` (`claude -p stream-json`) | `codex` (`codex app-server --stdio`) |
 | :--- | :--- | :--- | :--- |
-| 协议格式 | 已实现并验证（JSON-RPC 2.0 NDJSON） | 已实现并验证（`stream-json`） | 已实现并验证（JSONL） |
-| 会话续跑锚点 | `session/load`（`session_id`） | `--resume <session_id>` | `exec resume --json -- <id>` |
-| 原生权限回调 | 支持 `session/request_permission` | 通过 Vault Guard 预检拦截并记录授权 | 通过 Vault Guard 预检拦截并记录授权 |
-| Vault Guard 拦截与持久化授权 | 已实现并验证（`once` 原子消费 / `task_session` 持久） | 已实现并验证 | 已实现并验证 |
-| 取消信号与进程组回收 | `session/cancel` + 进程组 kill（Unix） | `SIGINT` → 2s 后 `SIGKILL` 进程组（Unix） | `SIGTERM` → 2s 后 `SIGKILL` 进程组（Unix） |
+| 协议格式 | 已实现并验证（JSON-RPC 2.0 NDJSON） | 已实现并验证（`stream-json`） | 已实现并验证（JSON-RPC 2.0） |
+| 会话续跑锚点 | `session/load`（`session_id`） | `--resume <session_id>` | `thread/resume` |
+| 原生权限回调 | 支持 `session/request_permission` | 无执行前回调（流中观测命中后尝试中止，提示“已尝试中止，操作可能已执行，请先核对结果”） | 支持执行前 `item/commandExecution/requestApproval` 与 `item/fileChange/requestApproval`（只读沙盒 + 人工审批） |
+| Vault Guard 拦截与持久化授权 | 已实现并验证（在线 `once` 仅绑定当前 oneshot 请求，不落盘重放；仅 `task_session` 持久化） | 已实现并验证（命中后中止，仅 `task_session` 持久化） | 已实现并验证（执行前审批拦截，在线 `once` 仅绑定当前 oneshot 请求，不落盘重放） |
+| 取消信号与进程组回收 | `session/cancel` + 进程组 kill（Unix） | `SIGINT` → 2s 后 `SIGKILL` 进程组（Unix） | 进程组 kill（Unix） |
 | 超时 / 磁盘增量 / 连续报错熔断 | 已实现并验证 | 已实现并验证 | 已实现并验证 |
 | Shadow Checkpoint（回合前/后） | 已实现并验证 | 已实现并验证 | 已实现并验证 |
 | `RuntimeManager` 错误与 Panic 兜底 | 已实现并验证（RAII 清理 + 异常不丢失、不重复） | 已实现并验证 | 已实现并验证 |
@@ -72,10 +72,10 @@
 
 | 能力 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| 非阻塞 Coordinator 规则快路径 | 已实现并验证 | 支持 `/status` 查进度、多行/分号批量并发派发、模板前缀（`/bug` `/feat` `/refactor` `/test`）。 |
+| 非阻塞 Coordinator 规则快路径 | 已实现并验证 | 支持 `/status` 查进度、多行/分号批量并发派发、模板前缀（`/brief` `/data` `/bug` `/feat` `/refactor` `/test`）。 |
 | 可选只读 LLM `/plan` 规划器 | 实验性 · 平台受限 | 仅支持 `claude_code` / `codex`，15s 超时（Unix 进程组强杀）后自动降级为确定性规则拆解；可通过 `KERB_DISABLE_LLM_PLANNER=1` 关闭。 |
 | 关键跃迁 3 句摘要器 | 已实现并验证 | 当前为确定性摘要与错误提取（≤3 句 / ≤120 字），未接入独立在线摘要模型。 |
-| SQLite 版本迁移与备份 | 已实现并验证 | 基于 `PRAGMA user_version` 原子迁移（当前 v4），升级前自动生成 `*.bak-v<N>` 备份。 |
+| SQLite 版本迁移与备份 | 已实现并验证 | 基于 `PRAGMA user_version` 原子迁移（当前 v6，含 FTS5 个人记忆 `search_id` 映射与 `project_sql_guards` 项目级 SQL 守卫），升级前自动生成 `*.bak-v<N>` 备份。 |
 | >64KB 大日志外置与冷数据压缩 | 已实现并验证 | 超大 payload 自动落盘至 `KERB_BLOBS_DIR` 并记录 `blob_offloaded`；支持压缩 30 天前已合并/归档任务的工具明细。 |
 | CI 自动化验证 | 已实现并验证 | `.github/workflows/ci.yml` 在 `macos-latest` 上执行 `pnpm build`、`cargo fmt`、`cargo clippy -D warnings`、`cargo build --bins`、`cargo test` 与 Playwright Chromium UI E2E。 |
 | Linux / Windows 支持 | 暂未支持 · 非目标 | 目前仅在 macOS 完整验证；Windows 暂未实现单实例锁、进程组信号回收与 `sandbox-exec`。 |

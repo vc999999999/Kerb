@@ -4,71 +4,58 @@ import {
   appStore,
   effectiveDispatchProject,
   projectById,
+  refreshAllRuntimeStatuses,
   saveProjectAdapterOverride,
   saveProjectAndGlobalSettings,
   setAppStore,
   toggleTheme,
 } from "../store/appStore";
-import { formatMB } from "../types/protocol";
-
-type SettingsTab = "general" | "safety" | "project";
 
 export function SettingsModal() {
-  const [tab, setTab] = createSignal<SettingsTab>("general");
   const [selectedProjectId, setSelectedProjectId] = createSignal("");
   const [instructions, setInstructions] = createSignal("");
   const [adapterOverride, setAdapterOverride] = createSignal("");
-  const [modelLabel, setModelLabel] = createSignal("");
   const [defaultAdapter, setDefaultAdapter] = createSignal<"opencode" | "claude_code" | "codex">("opencode");
+  const [permissionPolicy, setPermissionPolicy] = createSignal<"guardrail" | "strict" | "bypass">("guardrail");
+  const [workspaceMode, setWorkspaceMode] = createSignal<"worktree" | "direct">("worktree");
+  const [diskLimitMb, setDiskLimitMb] = createSignal(1024);
+  const [timeoutSecs, setTimeoutSecs] = createSignal(600);
+  const [maxErrors, setMaxErrors] = createSignal(3);
+  const [macosSandbox, setMacosSandbox] = createSignal(false);
+  const [shareCaches, setShareCaches] = createSignal(true);
+  const [customVault, setCustomVault] = createSignal("");
   const [opencodeBin, setOpencodeBin] = createSignal("");
   const [claudeBin, setClaudeBin] = createSignal("");
   const [codexBin, setCodexBin] = createSignal("");
-  const [showBinOverrides, setShowBinOverrides] = createSignal(false);
-  const [shareCaches, setShareCaches] = createSignal(true);
-  const [cargoStrategy, setCargoStrategy] = createSignal<"shared" | "isolated">("shared");
-  const [macosSandbox, setMacosSandbox] = createSignal(false);
-  const [customVault, setCustomVault] = createSignal("");
-  const [workspaceMode, setWorkspaceMode] = createSignal<"worktree" | "direct">("worktree");
-  const [setupCommand, setSetupCommand] = createSignal("");
-  const [diskMB, setDiskMB] = createSignal(1024);
-  const [timeoutSecs, setTimeoutSecs] = createSignal(600);
-  const [maxErrors, setMaxErrors] = createSignal(3);
+  const [showAdvanced, setShowAdvanced] = createSignal(false);
+  const [cleaning, setCleaning] = createSignal(false);
+  const [maintNotice, setMaintNotice] = createSignal<string | null>(null);
   const [saving, setSaving] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
-  const [maintNotice, setMaintNotice] = createSignal<string | null>(null);
 
   createEffect(() => {
     if (appStore.settingsModalOpen) {
+      void refreshAllRuntimeStatuses();
       const proj = effectiveDispatchProject() ?? appStore.projects[0];
-      setTab("general");
+      const gs = appStore.globalSettings;
       setSelectedProjectId(proj?.id ?? "");
       setInstructions(proj?.coordinator_instructions ?? "");
       setAdapterOverride(proj?.adapter_override ?? "");
-      setModelLabel(
-        appStore.globalSettings?.model_label ?? "全局默认配置",
-      );
-      setDefaultAdapter(appStore.globalSettings?.default_adapter ?? "opencode");
-      setOpencodeBin(appStore.globalSettings?.opencode_bin ?? "");
-      setClaudeBin(appStore.globalSettings?.claude_bin ?? "");
-      setCodexBin(appStore.globalSettings?.codex_bin ?? "");
-      setShowBinOverrides(
-        Boolean(
-          appStore.globalSettings?.opencode_bin ||
-            appStore.globalSettings?.claude_bin ||
-            appStore.globalSettings?.codex_bin,
-        ),
-      );
-      setShareCaches(appStore.globalSettings?.share_package_caches ?? true);
-      setCargoStrategy(appStore.globalSettings?.cargo_target_strategy ?? "shared");
-      setMacosSandbox(appStore.globalSettings?.macos_sandbox_enabled ?? false);
-      setCustomVault((appStore.globalSettings?.custom_vault_patterns ?? []).join(", "));
-      setWorkspaceMode(appStore.globalSettings?.default_workspace_mode ?? "worktree");
-      setSetupCommand(appStore.globalSettings?.worktree_setup_command ?? "");
-      setDiskMB(appStore.globalSettings?.default_disk_limit_mb ?? 1024);
-      setTimeoutSecs(appStore.globalSettings?.default_timeout_secs ?? 600);
-      setMaxErrors(appStore.globalSettings?.default_max_errors ?? 3);
-      setErrorMsg(null);
+      setDefaultAdapter(gs?.default_adapter ?? "opencode");
+      setPermissionPolicy(gs?.permission_policy ?? "guardrail");
+      setWorkspaceMode(gs?.default_workspace_mode ?? "worktree");
+      setDiskLimitMb(gs?.default_disk_limit_mb ?? 1024);
+      setTimeoutSecs(gs?.default_timeout_secs ?? 600);
+      setMaxErrors(gs?.default_max_errors ?? 3);
+      setMacosSandbox(Boolean(gs?.macos_sandbox_enabled));
+      setShareCaches(gs?.share_package_caches ?? true);
+      setCustomVault((gs?.custom_vault_patterns ?? []).join(", "));
+      setOpencodeBin(gs?.opencode_bin ?? "");
+      setClaudeBin(gs?.claude_bin ?? "");
+      setCodexBin(gs?.codex_bin ?? "");
+      setShowAdvanced(false);
       setMaintNotice(null);
+      setErrorMsg(null);
     }
   });
 
@@ -77,6 +64,24 @@ export function SettingsModal() {
     const proj = projectById(pid);
     setInstructions(proj?.coordinator_instructions ?? "");
     setAdapterOverride(proj?.adapter_override ?? "");
+  };
+
+  const handleCleanOrphans = async () => {
+    setCleaning(true);
+    setMaintNotice(null);
+    try {
+      const [count, bytes] = await kerbApi.cleanOrphanWorktrees();
+      const mb = Math.round(bytes / (1024 * 1024));
+      setMaintNotice(
+        count > 0
+          ? `Cleaned ${count} orphan worktree(s) · reclaimed ${mb} MB`
+          : "No orphan worktrees found.",
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCleaning(false);
+    }
   };
 
   const handleSave = async () => {
@@ -90,54 +95,31 @@ export function SettingsModal() {
           adapterOverride().trim() ? adapterOverride().trim() : null,
         );
       }
+      const prev = appStore.globalSettings;
       await saveProjectAndGlobalSettings(pid, instructions(), {
-        model_label: modelLabel(),
+        model_label: prev?.model_label ?? "Default",
         opencode_bin: opencodeBin(),
-        default_disk_limit_mb: Math.max(64, Number(diskMB()) || 1024),
+        default_disk_limit_mb: Math.max(64, Number(diskLimitMb()) || 1024),
         default_timeout_secs: Math.max(10, Number(timeoutSecs()) || 600),
         default_max_errors: Math.max(1, Number(maxErrors()) || 3),
         default_adapter: defaultAdapter(),
         claude_bin: claudeBin(),
         codex_bin: codexBin(),
         share_package_caches: shareCaches(),
-        cargo_target_strategy: cargoStrategy(),
+        cargo_target_strategy: prev?.cargo_target_strategy ?? "shared",
         macos_sandbox_enabled: macosSandbox(),
         custom_vault_patterns: customVault()
           .split(/[,，]/)
           .map((s) => s.trim())
           .filter(Boolean),
         default_workspace_mode: workspaceMode(),
-        worktree_setup_command: setupCommand(),
+        worktree_setup_command: prev?.worktree_setup_command ?? "",
+        permission_policy: permissionPolicy(),
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleCleanOrphans = async () => {
-    try {
-      const orphans = await kerbApi.scanOrphanWorktrees();
-      if (orphans.length === 0) {
-        setMaintNotice("未发现孤儿 Worktree 目录。");
-        return;
-      }
-      const [removed, freed] = await kerbApi.cleanOrphanWorktrees();
-      setMaintNotice(`已清理 ${removed} 个孤儿 Worktree，释放 ${formatMB(freed)}。`);
-    } catch (err) {
-      setMaintNotice(`清理失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
-
-  const handleCompactCold = async () => {
-    try {
-      const report = await kerbApi.compactColdEvents(30);
-      setMaintNotice(
-        `已压缩 ${report.compacted_events} 条旧工具记录，节约 ${Math.round(report.saved_bytes / 1024)} KB。`,
-      );
-    } catch (err) {
-      setMaintNotice(`压缩失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -158,180 +140,64 @@ export function SettingsModal() {
           if (e.target === e.currentTarget) setAppStore("settingsModalOpen", false);
         }}
       >
-        <div class="modal" style={{ width: "min(580px, 94vw)" }}>
+        <div class="modal settings-modal" style={{ width: "min(520px, 94vw)" }}>
           <div class="modal-header">
-            <h2 class="modal-title">设置</h2>
+            <h2 class="modal-title">Settings</h2>
             <button
+              type="button"
               class="btn ghost sm"
               onClick={() => setAppStore("settingsModalOpen", false)}
             >
-              关闭 <span class="kbd">ESC</span>
+              Close <span class="kbd">ESC</span>
             </button>
           </div>
 
-          <div class="settings-tabs" role="tablist">
-            <button
-              class={`settings-tab ${tab() === "general" ? "active" : ""}`}
-              onClick={() => setTab("general")}
-            >
-              常规与 CLI
-            </button>
-            <button
-              class={`settings-tab ${tab() === "safety" ? "active" : ""}`}
-              onClick={() => setTab("safety")}
-            >
-              配额与安全
-            </button>
-            <button
-              class={`settings-tab ${tab() === "project" ? "active" : ""}`}
-              onClick={() => setTab("project")}
-            >
-              项目与维护
-            </button>
-          </div>
-
-          <Show when={tab() === "general"}>
-            <div class="settings-pane">
-              <div style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "10px" }}>
-                <div class="field">
-                  <label class="field-label">默认 Agent CLI</label>
-                  <select
-                    class="field-select"
-                    value={defaultAdapter()}
-                    onChange={(e) =>
-                      setDefaultAdapter(
-                        e.currentTarget.value as "opencode" | "claude_code" | "codex",
-                      )
-                    }
-                  >
-                    <option value="opencode">
-                      OpenCode ACP {firstRt()?.opencode_available ? "（已就绪）" : "（未检测到）"}
-                    </option>
-                    <option value="claude_code">
-                      Claude Code {firstRt()?.claude_available ? "（已就绪）" : "（未检测到）"}
-                    </option>
-                    <option value="codex">
-                      Codex CLI {firstRt()?.codex_available ? "（已就绪）" : "（未检测到）"}
-                    </option>
-                  </select>
-                </div>
-
-                <div class="field">
-                  <label class="field-label">界面外观</label>
-                  <button
-                    type="button"
-                    class="btn"
-                    style={{ "justify-content": "space-between", padding: "7px 10px" }}
-                    onClick={toggleTheme}
-                  >
-                    <span>{appStore.theme === "carbon" ? "深色（Paseo Dark）" : "浅色（Paseo Light）"}</span>
-                    <span style={{ color: "var(--text-muted)", "font-size": "11px" }}>切换</span>
-                  </button>
-                </div>
-              </div>
-
-              <div class="field">
-                <label class="field-label">模型配置备注</label>
-                <input
-                  class="field-input"
-                  type="text"
-                  value={modelLabel()}
-                  onInput={(e) => setModelLabel(e.currentTarget.value)}
-                  placeholder="沿用 CLI 自身配置"
-                />
-              </div>
-
-              <div>
-                <button
-                  type="button"
-                  class="timeline-toggle"
-                  onClick={() => setShowBinOverrides((v) => !v)}
-                >
-                  <span>{showBinOverrides() ? "▾" : "▸"}</span>
-                  <span>自定义 CLI 可执行文件路径（可选）</span>
-                </button>
-                <Show when={showBinOverrides()}>
-                  <div
-                    style={{
-                      display: "grid",
-                      "grid-template-columns": "1fr",
-                      gap: "8px",
-                      "margin-top": "8px",
-                    }}
-                  >
-                    <div class="field">
-                      <label class="field-label">OpenCode 绝对路径</label>
-                      <input
-                        class="field-input mono"
-                        type="text"
-                        value={opencodeBin()}
-                        onInput={(e) => setOpencodeBin(e.currentTarget.value)}
-                        placeholder="留空则自动探测"
-                      />
-                    </div>
-                    <div class="field">
-                      <label class="field-label">Claude CLI 绝对路径</label>
-                      <input
-                        class="field-input mono"
-                        type="text"
-                        value={claudeBin()}
-                        onInput={(e) => setClaudeBin(e.currentTarget.value)}
-                        placeholder="留空则自动探测"
-                      />
-                    </div>
-                    <div class="field">
-                      <label class="field-label">Codex CLI 绝对路径</label>
-                      <input
-                        class="field-input mono"
-                        type="text"
-                        value={codexBin()}
-                        onInput={(e) => setCodexBin(e.currentTarget.value)}
-                        placeholder="留空则自动探测"
-                      />
-                    </div>
-                  </div>
-                </Show>
-              </div>
+          <div class="settings-pane">
+            {/* 1. Permission Policy */}
+            <div class="field">
+              <label class="field-label">Permission Policy</label>
+              <select
+                class="field-select"
+                value={permissionPolicy()}
+                onChange={(e) =>
+                  setPermissionPolicy(
+                    e.currentTarget.value as "guardrail" | "strict" | "bypass",
+                  )
+                }
+              >
+                <option value="guardrail">Guardrail (Recommended) — Auto-approve safe ops, block risks</option>
+                <option value="strict">Strict — Ask before every command &amp; edit</option>
+                <option value="bypass">Auto — Approve everything (worktree &amp; quota kept)</option>
+              </select>
             </div>
-          </Show>
 
-          <Show when={tab() === "safety"}>
-            <div class="settings-pane">
-              <div style={{ display: "grid", "grid-template-columns": "repeat(3, 1fr)", gap: "10px" }}>
-                <div class="field">
-                  <label class="field-label">磁盘软上限 (MB)</label>
-                  <input
-                    class="field-input mono"
-                    type="number"
-                    min={64}
-                    value={diskMB()}
-                    onInput={(e) => setDiskMB(Number(e.currentTarget.value))}
-                  />
-                </div>
-                <div class="field">
-                  <label class="field-label">单命令超时 (秒)</label>
-                  <input
-                    class="field-input mono"
-                    type="number"
-                    min={10}
-                    value={timeoutSecs()}
-                    onInput={(e) => setTimeoutSecs(Number(e.currentTarget.value))}
-                  />
-                </div>
-                <div class="field">
-                  <label class="field-label">连续报错熔断 (次)</label>
-                  <input
-                    class="field-input mono"
-                    type="number"
-                    min={1}
-                    value={maxErrors()}
-                    onInput={(e) => setMaxErrors(Number(e.currentTarget.value))}
-                  />
-                </div>
+            {/* 2. Default Agent & Workspace Mode */}
+            <div style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "10px" }}>
+              <div class="field">
+                <label class="field-label">Default Agent</label>
+                <select
+                  class="field-select"
+                  value={defaultAdapter()}
+                  onChange={(e) =>
+                    setDefaultAdapter(
+                      e.currentTarget.value as "opencode" | "claude_code" | "codex",
+                    )
+                  }
+                >
+                  <option value="codex">
+                    Codex {firstRt()?.codex_available ? "(Ready)" : "(Not Found)"}
+                  </option>
+                  <option value="claude_code">
+                    Claude Code {firstRt()?.claude_available ? "(Ready)" : "(Not Found)"}
+                  </option>
+                  <option value="opencode">
+                    OpenCode {firstRt()?.opencode_available ? "(Ready)" : "(Not Found)"}
+                  </option>
+                </select>
               </div>
 
               <div class="field">
-                <label class="field-label">工作区隔离模式</label>
+                <label class="field-label">Workspace Mode</label>
                 <select
                   class="field-select"
                   value={workspaceMode()}
@@ -339,150 +205,195 @@ export function SettingsModal() {
                     setWorkspaceMode(e.currentTarget.value as "worktree" | "direct")
                   }
                 >
-                  <option value="worktree">始终为任务创建独立 Worktree（推荐）</option>
-                  <option value="direct">单任务直连主目录（并行时自动切 Worktree）</option>
+                  <option value="worktree">Worktree (Isolated)</option>
+                  <option value="direct">Direct Checkout</option>
                 </select>
+              </div>
+            </div>
+
+            {/* 3. Appearance */}
+            <div class="field">
+              <label class="field-label">Appearance</label>
+              <button
+                type="button"
+                class="btn"
+                style={{ "justify-content": "space-between", padding: "0 12px" }}
+                onClick={toggleTheme}
+              >
+                <span>{appStore.theme === "carbon" ? "Dark" : "Light"}</span>
+                <span style={{ color: "var(--text-muted)", "font-size": "12px" }}>Switch</span>
+              </button>
+            </div>
+
+            {/* 4. Optional Workspace Override */}
+            <Show when={appStore.projects.length > 0}>
+              <div class="settings-divider" />
+              <div style={{ display: "grid", "grid-template-columns": "1fr 160px", gap: "10px" }}>
+                <div class="field">
+                  <label class="field-label">Workspace Override</label>
+                  <select
+                    class="field-select"
+                    value={selectedProjectId()}
+                    onChange={(e) => handleProjectChange(e.currentTarget.value)}
+                  >
+                    <For each={appStore.projects}>
+                      {(p) => <option value={p.id}>{p.name}</option>}
+                    </For>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label">Agent Override</label>
+                  <select
+                    class="field-select"
+                    value={adapterOverride()}
+                    onChange={(e) => setAdapterOverride(e.currentTarget.value)}
+                  >
+                    <option value="">Follow Default</option>
+                    <option value="codex">Codex</option>
+                    <option value="claude_code">Claude Code</option>
+                    <option value="opencode">OpenCode</option>
+                  </select>
+                </div>
               </div>
 
               <div class="field">
-                <label class="field-label">自定义高危拦截关键词（逗号分隔）</label>
-                <input
-                  class="field-input mono"
-                  type="text"
-                  value={customVault()}
-                  onInput={(e) => setCustomVault(e.currentTarget.value)}
-                  placeholder="例如：kubectl delete, terraform destroy"
+                <label class="field-label">Workspace Instructions</label>
+                <textarea
+                  class="field-textarea"
+                  rows={2}
+                  value={instructions()}
+                  onInput={(e) => setInstructions(e.currentTarget.value)}
+                  placeholder="Optional repo rules injected into tasks."
                 />
               </div>
+            </Show>
 
-              <label
-                style={{
-                  display: "flex",
-                  gap: "8px",
-                  "align-items": "center",
-                  cursor: "pointer",
-                  "font-size": "12.5px",
-                  color: "var(--text-secondary)",
-                }}
+            {/* 5. Collapsed Advanced Section */}
+            <div>
+              <button
+                type="button"
+                class="timeline-toggle"
+                onClick={() => setShowAdvanced((v) => !v)}
               >
-                <input
-                  type="checkbox"
-                  checked={macosSandbox()}
-                  onChange={(e) => setMacosSandbox(e.currentTarget.checked)}
-                />
-                <span>实验性：启用 macOS sandbox-exec 写隔离（仅允许写当前 Worktree 与 /tmp）</span>
-              </label>
-            </div>
-          </Show>
+                <span>{showAdvanced() ? "▾" : "▸"}</span>
+                <span>Advanced</span>
+              </button>
 
-          <Show when={tab() === "project"}>
-            <div class="settings-pane">
-              <Show
-                when={appStore.projects.length > 0}
-                fallback={
-                  <div style={{ "font-size": "12.5px", color: "var(--text-muted)" }}>
-                    尚未添加仓库。添加本地 Git 仓库后可单独配置项目指令与覆盖 Adapter。
+              <Show when={showAdvanced()}>
+                <div class="settings-advanced-box">
+                  <div style={{ display: "grid", "grid-template-columns": "1fr 1fr 1fr", gap: "8px" }}>
+                    <div class="field">
+                      <label class="field-label">Disk Quota (MB)</label>
+                      <input
+                        class="field-input mono"
+                        type="number"
+                        min={64}
+                        value={diskLimitMb()}
+                        onInput={(e) => setDiskLimitMb(Number(e.currentTarget.value))}
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">Timeout (s)</label>
+                      <input
+                        class="field-input mono"
+                        type="number"
+                        min={10}
+                        value={timeoutSecs()}
+                        onInput={(e) => setTimeoutSecs(Number(e.currentTarget.value))}
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">Max Errors</label>
+                      <input
+                        class="field-input mono"
+                        type="number"
+                        min={1}
+                        value={maxErrors()}
+                        onInput={(e) => setMaxErrors(Number(e.currentTarget.value))}
+                      />
+                    </div>
                   </div>
-                }
-              >
-                <div style={{ display: "grid", "grid-template-columns": "1fr 160px", gap: "10px" }}>
-                  <div class="field">
-                    <label class="field-label">选择仓库</label>
-                    <select
-                      class="field-select"
-                      value={selectedProjectId()}
-                      onChange={(e) => handleProjectChange(e.currentTarget.value)}
-                    >
-                      <For each={appStore.projects}>
-                        {(p) => <option value={p.id}>{p.name}</option>}
-                      </For>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label class="field-label">覆盖默认 CLI</label>
-                    <select
-                      class="field-select"
-                      value={adapterOverride()}
-                      onChange={(e) => setAdapterOverride(e.currentTarget.value)}
-                    >
-                      <option value="">跟随全局</option>
-                      <option value="opencode">OpenCode</option>
-                      <option value="claude_code">Claude Code</option>
-                      <option value="codex">Codex CLI</option>
-                    </select>
-                  </div>
-                </div>
 
-                <div class="field">
-                  <label class="field-label">仓库附加约束（自动附带给该仓库的新任务）</label>
-                  <textarea
-                    class="field-textarea"
-                    rows={2}
-                    value={instructions()}
-                    onInput={(e) => setInstructions(e.currentTarget.value)}
-                    placeholder="例如：优先复用已有工具函数，保持改动最小并附带测试结果。"
-                  />
+                  <div class="settings-toggle-row">
+                    <label class="settings-check">
+                      <input
+                        type="checkbox"
+                        checked={macosSandbox()}
+                        onChange={(e) => setMacosSandbox(e.currentTarget.checked)}
+                      />
+                      <span>macOS Sandbox</span>
+                    </label>
+                    <label class="settings-check">
+                      <input
+                        type="checkbox"
+                        checked={shareCaches()}
+                        onChange={(e) => setShareCaches(e.currentTarget.checked)}
+                      />
+                      <span>Share Package Caches</span>
+                    </label>
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label">Custom Guard Patterns</label>
+                    <input
+                      class="field-input mono"
+                      type="text"
+                      value={customVault()}
+                      onInput={(e) => setCustomVault(e.currentTarget.value)}
+                      placeholder="e.g. kubectl delete, DROP TABLE, prod-"
+                    />
+                  </div>
+
+                  <div style={{ display: "grid", "grid-template-columns": "1fr", gap: "8px" }}>
+                    <div class="field">
+                      <label class="field-label">Codex Binary Path</label>
+                      <input
+                        class="field-input mono"
+                        type="text"
+                        value={codexBin()}
+                        onInput={(e) => setCodexBin(e.currentTarget.value)}
+                        placeholder="Auto-detect"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">Claude Binary Path</label>
+                      <input
+                        class="field-input mono"
+                        type="text"
+                        value={claudeBin()}
+                        onInput={(e) => setClaudeBin(e.currentTarget.value)}
+                        placeholder="Auto-detect"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">OpenCode Binary Path</label>
+                      <input
+                        class="field-input mono"
+                        type="text"
+                        value={opencodeBin()}
+                        onInput={(e) => setOpencodeBin(e.currentTarget.value)}
+                        placeholder="Auto-detect"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="settings-maint-row">
+                    <button
+                      type="button"
+                      class="btn sm"
+                      disabled={cleaning()}
+                      onClick={() => void handleCleanOrphans()}
+                    >
+                      {cleaning() ? "Cleaning…" : "Clean Orphans"}
+                    </button>
+                    <Show when={maintNotice()}>
+                      <span class="settings-maint-note">{maintNotice()}</span>
+                    </Show>
+                  </div>
                 </div>
               </Show>
-
-              <div class="field">
-                <label class="field-label">Worktree 依赖缓存策略</label>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: "8px",
-                    "align-items": "center",
-                    cursor: "pointer",
-                    "font-size": "12.5px",
-                    color: "var(--text-secondary)",
-                    "margin-bottom": "4px",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={shareCaches()}
-                    onChange={(e) => setShareCaches(e.currentTarget.checked)}
-                  />
-                  <span>复用宿主机 pnpm store / UV_CACHE_DIR / Cargo target</span>
-                </label>
-                <select
-                  class="field-select"
-                  value={cargoStrategy()}
-                  onChange={(e) =>
-                    setCargoStrategy(e.currentTarget.value as "shared" | "isolated")
-                  }
-                >
-                  <option value="shared">Cargo 按项目共享 target 缓存（节省磁盘）</option>
-                  <option value="isolated">Cargo 独立目录（完全隔离）</option>
-                </select>
-              </div>
-
-              <div class="field">
-                <label class="field-label">可信初始化程序（仓库外绝对路径，可选）</label>
-                <input
-                  class="field-input mono"
-                  type="text"
-                  value={setupCommand()}
-                  onInput={(e) => setSetupCommand(e.currentTarget.value)}
-                  placeholder="例如：~/.local/bin/kerb-setup"
-                />
-              </div>
-
-              <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap", "align-items": "center" }}>
-                <button class="btn sm" onClick={() => void handleCleanOrphans()}>
-                  清理孤儿 Worktree
-                </button>
-                <button class="btn sm" onClick={() => void handleCompactCold()}>
-                  压缩 30 天冷记录
-                </button>
-                <Show when={maintNotice()}>
-                  <span style={{ "font-size": "12px", color: "var(--sig-done)" }}>
-                    {maintNotice()}
-                  </span>
-                </Show>
-              </div>
             </div>
-          </Show>
+          </div>
 
           <Show when={errorMsg()}>
             <div class="inline-error-box" role="alert">
@@ -492,17 +403,19 @@ export function SettingsModal() {
 
           <div class="modal-footer">
             <button
-              class="btn ghost"
+              type="button"
+              class="btn ghost sm"
               onClick={() => setAppStore("settingsModalOpen", false)}
             >
-              取消
+              Cancel
             </button>
             <button
-              class="btn primary"
+              type="button"
+              class="btn primary sm"
               disabled={saving()}
               onClick={() => void handleSave()}
             >
-              {saving() ? "保存中..." : "保存设置"}
+              {saving() ? "Saving…" : "Save"}
             </button>
           </div>
         </div>

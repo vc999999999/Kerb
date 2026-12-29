@@ -1,12 +1,15 @@
 import { createStore, produce } from "solid-js/store";
 import { kerbApi } from "../api/kerb";
 import type {
+  AcceptanceReadyPayload,
   BlockedKind,
+  DecisionRequiredPayload,
   DiffFileSnapshot,
   GlobalSettings,
   HarnessEvent,
   HubEnvelope,
   PlanPreviewPayload,
+  PlanTaskItem,
   Project,
   RuntimeStatus,
   Task,
@@ -16,6 +19,21 @@ import type {
 
 export interface ToastItem extends ToastAlert {
   paused: boolean;
+}
+
+export type FocusCardItem =
+  | { kind: "decision"; id: string; task: Task; priority: 0 }
+  | { kind: "plan"; id: string; projectId: string; plan: PlanPreviewPayload; priority: 1 }
+  | { kind: "acceptance"; id: string; task: Task; priority: 2 };
+
+export type CapsuleItem =
+  | FocusCardItem
+  | { kind: "running"; id: string; task: Task; priority: 3 };
+
+export interface PlanDraftState {
+  items: PlanTaskItem[];
+  selectedIds: string[];
+  editing: boolean;
 }
 
 export interface AppStoreState {
@@ -33,12 +51,26 @@ export interface AppStoreState {
   tasks: Task[];
   coordinatorEvents: HarnessEvent[];
   taskDetails: Record<string, TaskDetail>;
-  activeId: string | null; // task.id or null (Agent Home / New Conversation)
+  activeId: string | null; // kept for legacy compat; Focus Deck drives UI
   runningCollapsed: boolean;
   archiveCollapsed: boolean;
   paletteOpen: boolean;
+  quickDispatchOpen: boolean;
+  checkpointModalTaskId: string | null;
+  discardConfirmTaskId: string | null;
+  ambientPopover: null | "running" | "repo" | "demo";
+  skippedOrder: Record<string, number>;
+  skipSeq: number;
+  pinnedFrontId: string | null;
+  expandedCardId: string | null;
+  runningPulseTick: number;
+  planDraft: PlanDraftState | null;
+  acceptanceSaveLesson: Record<string, boolean>;
   homeTemplate: string | null;
   homePlanMode: boolean;
+  leadViewSinceSeq: number;
+  hideAskDeckOnCompose: boolean;
+  pendingLeadPrompt: string | null;
   activePlanSession: {
     projectId: string;
     plan: PlanPreviewPayload;
@@ -47,6 +79,7 @@ export interface AppStoreState {
   queuedFollowUps: Record<string, string>;
   repoModalOpen: boolean;
   settingsModalOpen: boolean;
+  settingsInitialTab: "general" | "memory";
   drawerTaskId: string | null;
   drawerFileIdx: number;
   drawerLiveFiles: DiffFileSnapshot[] | null;
@@ -88,12 +121,27 @@ export const [appStore, setAppStore] = createStore<AppStoreState>({
   runningCollapsed: false,
   archiveCollapsed: true,
   paletteOpen: false,
+  quickDispatchOpen: false,
+  checkpointModalTaskId: null,
+  discardConfirmTaskId: null,
+  ambientPopover: null,
+  skippedOrder: {},
+  skipSeq: 0,
+  pinnedFrontId: null,
+  expandedCardId: null,
+  runningPulseTick: 0,
+  planDraft: null,
+  acceptanceSaveLesson: {},
   homeTemplate: null,
   homePlanMode: false,
+  leadViewSinceSeq: 0,
+  hideAskDeckOnCompose: false,
+  pendingLeadPrompt: null,
   activePlanSession: null,
   queuedFollowUps: {},
   repoModalOpen: false,
   settingsModalOpen: false,
+  settingsInitialTab: "general",
   drawerTaskId: null,
   drawerFileIdx: 0,
   drawerLiveFiles: null,
@@ -179,6 +227,403 @@ export function visibleTasks(): Task[] {
   );
 }
 
+export function runningTasks(): Task[] {
+  return scopedTasks().filter(
+    (t) =>
+      t.state === "running" ||
+      t.state === "queued" ||
+      t.state === "reviewing",
+  );
+}
+
+export function decisionTasks(): Task[] {
+  return scopedTasks().filter(
+    (t) => t.state === "blocked" || t.state === "failed",
+  );
+}
+
+export function readyTasks(): Task[] {
+  return scopedTasks().filter((t) => t.state === "done");
+}
+
+export function pendingPlanCount(): number {
+  const s = appStore.activePlanSession;
+  if (!s || s.dispatchedTaskIds) return 0;
+  if (appStore.activeProjectId !== "all" && s.projectId !== appStore.activeProjectId) {
+    return 0;
+  }
+  return 1;
+}
+
+export function focusQueue(): FocusCardItem[] {
+  const items: FocusCardItem[] = [];
+  for (const task of decisionTasks()) {
+    items.push({ kind: "decision", id: `task:${task.id}`, task, priority: 0 });
+  }
+  const s = appStore.activePlanSession;
+  if (
+    s &&
+    !s.dispatchedTaskIds &&
+    (appStore.activeProjectId === "all" || s.projectId === appStore.activeProjectId)
+  ) {
+    items.push({
+      kind: "plan",
+      id: `plan:${s.plan.plan_id}`,
+      projectId: s.projectId,
+      plan: s.plan,
+      priority: 1,
+    });
+  }
+  for (const task of readyTasks()) {
+    items.push({ kind: "acceptance", id: `task:${task.id}`, task, priority: 2 });
+  }
+
+  const pinned = appStore.pinnedFrontId;
+  const skipped = appStore.skippedOrder;
+  return items
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const aPin = a.item.id === pinned ? -1 : 0;
+      const bPin = b.item.id === pinned ? -1 : 0;
+      if (aPin !== bPin) return aPin - bPin;
+
+      const aSkip = skipped[a.item.id];
+      const bSkip = skipped[b.item.id];
+      const aIsSkipped = aSkip !== undefined;
+      const bIsSkipped = bSkip !== undefined;
+      if (aIsSkipped !== bIsSkipped) return aIsSkipped ? 1 : -1;
+      if (aIsSkipped && bIsSkipped) return aSkip - bSkip;
+
+      if (a.item.priority !== b.item.priority) {
+        return a.item.priority - b.item.priority;
+      }
+      return a.idx - b.idx;
+    })
+    .map((x) => x.item);
+}
+
+export function skipCardToBack(cardId: string): void {
+  setAppStore(
+    produce((draft) => {
+      draft.skipSeq += 1;
+      draft.skippedOrder[cardId] = draft.skipSeq;
+      if (draft.pinnedFrontId === cardId) {
+        draft.pinnedFrontId = null;
+      }
+    }),
+  );
+}
+
+export function bringCardToFront(cardId: string): void {
+  setAppStore(
+    produce((draft) => {
+      delete draft.skippedOrder[cardId];
+      draft.pinnedFrontId = cardId;
+    }),
+  );
+}
+
+export function cycleFocusQueueBack(): void {
+  const queue = focusQueue();
+  if (queue.length < 2) return;
+  const last = queue[queue.length - 1];
+  bringCardToFront(last.id);
+}
+
+export function projectTaskCounts(projectId: string): {
+  decision: number;
+  ready: number;
+  running: number;
+} {
+  let decision = 0;
+  let ready = 0;
+  let running = 0;
+  for (const t of appStore.tasks) {
+    if (t.project_id !== projectId) continue;
+    if (t.state === "blocked" || t.state === "failed") decision += 1;
+    else if (t.state === "done") ready += 1;
+    else if (t.state === "running" || t.state === "queued" || t.state === "reviewing") {
+      running += 1;
+    }
+  }
+  const s = appStore.activePlanSession;
+  if (s && !s.dispatchedTaskIds && s.projectId === projectId) {
+    decision += 1;
+  }
+  return { decision, ready, running };
+}
+
+export function allCapsules(): CapsuleItem[] {
+  const list: CapsuleItem[] = [];
+  const s = appStore.activePlanSession;
+  if (
+    s &&
+    !s.dispatchedTaskIds &&
+    (appStore.activeProjectId === "all" || s.projectId === appStore.activeProjectId)
+  ) {
+    list.push({
+      kind: "plan",
+      id: `plan:${s.plan.plan_id}`,
+      projectId: s.projectId,
+      plan: s.plan,
+      priority: 1,
+    });
+  }
+  for (const task of decisionTasks()) {
+    list.push({ kind: "decision", id: `task:${task.id}`, task, priority: 0 });
+  }
+  for (const task of readyTasks()) {
+    list.push({ kind: "acceptance", id: `task:${task.id}`, task, priority: 2 });
+  }
+  for (const task of runningTasks()) {
+    list.push({ kind: "running", id: `task:${task.id}`, task, priority: 3 });
+  }
+  return list;
+}
+
+export function expandedCapsule(): CapsuleItem | null {
+  const id = appStore.expandedCardId;
+  if (!id) return null;
+  return allCapsules().find((c) => c.id === id) ?? null;
+}
+
+export function toggleExpandCard(cardId: string): void {
+  if (appStore.expandedCardId === cardId) {
+    setAppStore("expandedCardId", null);
+    return;
+  }
+  setAppStore("expandedCardId", cardId);
+  if (cardId.startsWith("task:")) {
+    const taskId = cardId.slice(5);
+    void ensureTaskDetail(taskId).then(() => {
+      const task = appStore.tasks.find((t) => t.id === taskId);
+      if (task?.unread_alert && document.hasFocus()) {
+        void kerbApi.ackTaskAlert(taskId).then(upsertTask).catch(() => {});
+      }
+    });
+  }
+}
+
+export function collapseExpandedCard(): void {
+  setAppStore("expandedCardId", null);
+}
+
+export function cycleExpandedCard(delta: 1 | -1): void {
+  const list = allCapsules();
+  if (list.length === 0) return;
+  const curIdx = list.findIndex((c) => c.id === appStore.expandedCardId);
+  if (curIdx === -1) {
+    const target = delta === 1 ? list[0] : list[list.length - 1];
+    toggleExpandCard(target.id);
+    return;
+  }
+  const nextIdx = (curIdx + delta + list.length) % list.length;
+  const next = list[nextIdx];
+  setAppStore("expandedCardId", next.id);
+  if (next.id.startsWith("task:")) {
+    void ensureTaskDetail(next.id.slice(5));
+  }
+}
+
+export async function focusTaskCard(taskId: string): Promise<void> {
+  const existing = appStore.tasks.find((t) => t.id === taskId);
+  if (
+    existing &&
+    appStore.activeProjectId !== "all" &&
+    appStore.activeProjectId !== existing.project_id
+  ) {
+    setAppStore("activeProjectId", "all");
+  }
+  bringCardToFront(`task:${taskId}`);
+  setAppStore({
+    expandedCardId: `task:${taskId}`,
+    ambientPopover: null,
+  });
+  await ensureTaskDetail(taskId);
+  const task = appStore.tasks.find((t) => t.id === taskId);
+  if (task?.unread_alert && document.hasFocus()) {
+    const updated = await kerbApi.ackTaskAlert(taskId);
+    upsertTask(updated);
+  }
+}
+
+export function focusFirstByKind(kind: "decision" | "acceptance"): void {
+  const queue = focusQueue();
+  const target =
+    kind === "decision"
+      ? queue.find((c) => c.kind === "decision" || c.kind === "plan")
+      : queue.find((c) => c.kind === "acceptance");
+  if (target) {
+    bringCardToFront(target.id);
+  }
+  setAppStore("ambientPopover", null);
+}
+
+export function openQuickDispatch(opts?: {
+  template?: string | null;
+  planMode?: boolean;
+}): void {
+  setAppStore({
+    ambientPopover: null,
+    homeTemplate: opts?.template !== undefined ? opts.template : appStore.homeTemplate,
+    homePlanMode: opts?.planMode !== undefined ? opts.planMode : appStore.homePlanMode,
+    quickDispatchOpen: true,
+  });
+}
+
+export function closeQuickDispatch(): void {
+  setAppStore("quickDispatchOpen", false);
+}
+
+export function bumpRunningPulse(): void {
+  setAppStore("runningPulseTick", (n) => n + 1);
+}
+
+export function setActivePlan(projectId: string, plan: PlanPreviewPayload): void {
+  setAppStore({
+    activePlanSession: {
+      projectId,
+      plan,
+      dispatchedTaskIds: null,
+    },
+    planDraft: {
+      items: plan.items.map((it) => ({ ...it })),
+      selectedIds: plan.items.map((it) => it.id),
+      editing: false,
+    },
+    pinnedFrontId: `plan:${plan.plan_id}`,
+  });
+}
+
+export async function confirmActivePlan(): Promise<Task[]> {
+  const s = appStore.activePlanSession;
+  const draft = appStore.planDraft;
+  if (!s || !draft) return [];
+  const chosen = draft.items.filter((it) => draft.selectedIds.includes(it.id));
+  if (chosen.length === 0) return [];
+  const created = await confirmPlanItems(s.projectId, chosen, s.plan.plan_id);
+  setAppStore(
+    produce((st) => {
+      if (st.pinnedFrontId === `plan:${s.plan.plan_id}`) {
+        st.pinnedFrontId = null;
+      }
+      if (st.expandedCardId === `plan:${s.plan.plan_id}`) {
+        st.expandedCardId = null;
+      }
+      delete st.skippedOrder[`plan:${s.plan.plan_id}`];
+      st.activePlanSession = null;
+      st.planDraft = null;
+    }),
+  );
+  bumpRunningPulse();
+  return created;
+}
+
+export async function cancelActivePlan(): Promise<void> {
+  const s = appStore.activePlanSession;
+  if (s) {
+    try {
+      await cancelPlan(s.projectId, s.plan.plan_id);
+    } catch {
+      // ignore cancel errors so the UI always exits cleanly
+    }
+  }
+  setAppStore(
+    produce((st) => {
+      if (s && st.pinnedFrontId === `plan:${s.plan.plan_id}`) {
+        st.pinnedFrontId = null;
+      }
+      if (s && st.expandedCardId === `plan:${s.plan.plan_id}`) {
+        st.expandedCardId = null;
+      }
+      if (s) {
+        delete st.skippedOrder[`plan:${s.plan.plan_id}`];
+      }
+      st.activePlanSession = null;
+      st.planDraft = null;
+    }),
+  );
+}
+
+export function getUnresolvedDecision(taskId: string): DecisionRequiredPayload | null {
+  const detail = appStore.taskDetails[taskId];
+  if (!detail) return null;
+  const resolved = new Set<string>();
+  for (const ev of detail.events) {
+    if (ev.kind === "decision_resolved" && typeof ev.payload.card_id === "string") {
+      resolved.add(ev.payload.card_id);
+    }
+  }
+  for (let i = detail.events.length - 1; i >= 0; i--) {
+    const ev = detail.events[i];
+    if (ev.kind !== "decision_required" && ev.kind !== "error") continue;
+    const p = ev.payload as unknown as DecisionRequiredPayload;
+    if (p?.card_id && !resolved.has(p.card_id)) return p;
+  }
+  return null;
+}
+
+export function getLatestAcceptance(taskId: string): AcceptanceReadyPayload | null {
+  const detail = appStore.taskDetails[taskId];
+  if (!detail) return null;
+  for (let i = detail.events.length - 1; i >= 0; i--) {
+    const ev = detail.events[i];
+    if (ev.kind === "acceptance_ready") {
+      return ev.payload as unknown as AcceptanceReadyPayload;
+    }
+  }
+  return null;
+}
+
+export function getLatestConflictFiles(taskId: string): string[] {
+  const detail = appStore.taskDetails[taskId];
+  if (!detail) return [];
+  for (let i = detail.events.length - 1; i >= 0; i--) {
+    const ev = detail.events[i];
+    if (ev.kind === "conflict_detected") {
+      const files = ev.payload.conflict_files;
+      if (Array.isArray(files)) {
+        return files.map((f) => String(f));
+      }
+      return [];
+    }
+  }
+  return [];
+}
+
+export function shouldSaveAcceptanceLesson(taskId: string): boolean {
+  const v = appStore.acceptanceSaveLesson[taskId];
+  return v !== false;
+}
+
+export function setSaveAcceptanceLesson(taskId: string, save: boolean): void {
+  setAppStore("acceptanceSaveLesson", taskId, save);
+}
+
+export async function mergeAcceptanceTask(taskId: string): Promise<void> {
+  if (appStore.mode === "live" && shouldSaveAcceptanceLesson(taskId)) {
+    const acc = getLatestAcceptance(taskId);
+    const lesson = acc?.experience_suggestion;
+    const task = appStore.tasks.find((t) => t.id === taskId);
+    if (lesson && task && lesson.suggested_memory.trim()) {
+      try {
+        await kerbApi.createMemory({
+          project_id: task.project_id,
+          category: lesson.suggested_category ?? "metric",
+          content: lesson.suggested_memory.trim(),
+          source: "experience",
+          source_task_id: task.id,
+        });
+      } catch (err) {
+        showActionError(err);
+      }
+    }
+  }
+  const envs = await kerbApi.mergeTask(taskId);
+  for (const env of envs) applyEnvelope(env);
+  closeMergeModal();
+}
+
 export function scopedCoordinatorEvents(): HarnessEvent[] {
   if (appStore.activeProjectId === "all") {
     return appStore.coordinatorEvents;
@@ -228,15 +673,7 @@ export function openNewConversation(opts?: {
   template?: string | null;
   planMode?: boolean;
 }): void {
-  setAppStore({
-    activeId: null,
-    homeTemplate: opts?.template ?? null,
-    homePlanMode: Boolean(opts?.planMode),
-    activePlanSession: null,
-  });
-  queueMicrotask(() => {
-    document.getElementById("agentComposer")?.focus();
-  });
+  openQuickDispatch(opts);
 }
 
 export function openNewTaskModal(opts?: {
@@ -347,6 +784,11 @@ export function dismissToast(toastId: string): void {
 function upsertTask(task: Task): void {
   setAppStore(
     produce((draft) => {
+      if (task.state === "deleted") {
+        draft.tasks = draft.tasks.filter((t) => t.id !== task.id);
+        delete draft.taskDetails[task.id];
+        return;
+      }
       const idx = draft.tasks.findIndex((t) => t.id === task.id);
       if (idx === -1) {
         draft.tasks.unshift(task);
@@ -370,6 +812,9 @@ const latestSequence = new Map<string, number>();
 export function applyEnvelope(env: HubEnvelope): void {
   const key = env.event.task_id ?? "coordinator";
   const latest = latestSequence.get(key) ?? -1;
+  const prevState = env.task
+    ? appStore.tasks.find((t) => t.id === env.task!.id)?.state
+    : undefined;
   if (env.event.seq > latest) latestSequence.set(key, env.event.seq);
   if (env.task && env.event.seq > latest) {
     upsertTask(env.task);
@@ -423,6 +868,61 @@ export function applyEnvelope(env: HubEnvelope): void {
 
   if (env.toast && env.event.seq > latest) {
     pushToast(env.toast);
+  }
+
+  // Keep capsule expansion, queue ordering and modal cleanup in sync with task transitions
+  if (env.task) {
+    const tid = env.task.id;
+    const cardId = `task:${tid}`;
+    const groupOf = (state: string | undefined) => {
+      if (state === "blocked" || state === "failed") return "decision";
+      if (state === "done") return "ready";
+      if (state === "running" || state === "queued" || state === "reviewing") return "running";
+      return "gone";
+    };
+    const prevGroup = prevState ? groupOf(prevState) : null;
+    const nextGroup = groupOf(env.task.state);
+
+    if (
+      env.task.state === "blocked" ||
+      env.task.state === "failed" ||
+      env.task.state === "done"
+    ) {
+      setAppStore(
+        produce((draft) => {
+          delete draft.skippedOrder[cardId];
+          if (draft.expandedCardId === cardId && prevGroup && prevGroup !== nextGroup) {
+            draft.expandedCardId = null;
+          }
+        }),
+      );
+      if (!appStore.taskDetails[tid]) {
+        void ensureTaskDetail(tid);
+      }
+    } else if (
+      env.task.state === "merged" ||
+      env.task.state === "archived" ||
+      env.task.state === "deleted"
+    ) {
+      setAppStore(
+        produce((draft) => {
+          delete draft.skippedOrder[cardId];
+          delete draft.acceptanceSaveLesson[tid];
+          if (draft.pinnedFrontId === cardId) draft.pinnedFrontId = null;
+          if (draft.expandedCardId === cardId) draft.expandedCardId = null;
+          if (draft.checkpointModalTaskId === tid) draft.checkpointModalTaskId = null;
+          if (draft.discardConfirmTaskId === tid) draft.discardConfirmTaskId = null;
+        }),
+      );
+    } else if (prevGroup && prevGroup !== nextGroup) {
+      setAppStore(
+        produce((draft) => {
+          if (draft.expandedCardId === cardId) {
+            draft.expandedCardId = null;
+          }
+        }),
+      );
+    }
   }
 
   // Drain any queued follow-up once an active task pauses or finishes
@@ -486,9 +986,9 @@ export async function bootstrapApp(): Promise<void> {
           boot.global_settings.default_adapter === "opencode" &&
           !boot.global_settings.opencode_bin.trim() &&
           !rt.opencode_available &&
-          (rt.claude_available || rt.codex_available)
+          (rt.codex_available || rt.claude_available)
         ) {
-          const picked = rt.claude_available ? "claude_code" : "codex";
+          const picked = rt.codex_available ? "codex" : "claude_code";
           const res = await kerbApi.updateGlobalSettings({
             ...boot.global_settings,
             default_adapter: picked,
@@ -505,21 +1005,11 @@ export async function bootstrapApp(): Promise<void> {
       }
     }
 
-    // Always land on Agent Home if there are multiple Needs You blockers (for Ask Deck),
-    // otherwise open the single active task or stay on clean Agent Home.
-    const attention = boot.tasks.filter(
-      (t) => t.state === "blocked" || t.state === "failed",
-    );
-    if (attention.length >= 2) {
-      setAppStore("activeId", null);
-    } else if (attention.length === 1) {
-      await selectTask(attention[0].id, false);
-    } else {
-      const firstDone = boot.tasks.find((t) => t.state === "done");
-      if (firstDone) {
-        await selectTask(firstDone.id, false);
-      } else {
-        setAppStore("activeId", null);
+    // Keep all capsules collapsed by default; preload Decision/Ready details for compact summaries.
+    setAppStore({ activeId: null, expandedCardId: null });
+    for (const item of focusQueue()) {
+      if (item.kind !== "plan") {
+        void ensureTaskDetail(item.task.id);
       }
     }
   } catch (err) {
@@ -554,7 +1044,7 @@ export async function selectTask(taskId: string, autoAck = true): Promise<void> 
   setAppStore("activeId", taskId);
   await ensureTaskDetail(taskId);
   requestAnimationFrame(() => {
-    const streamEl = document.querySelector(".stream");
+    const streamEl = document.querySelector(".transcript");
     if (streamEl) {
       streamEl.scrollTop = streamEl.scrollHeight;
     }
@@ -589,7 +1079,7 @@ export async function toggleMute(taskId: string): Promise<void> {
 export async function dispatchNewTask(
   prompt: string,
   explicitProjectId?: string,
-): Promise<Task[]> {
+) {
   let targetProjectId = explicitProjectId ?? effectiveDispatchProject()?.id;
   let cleanPrompt = prompt.trim();
 
@@ -610,53 +1100,15 @@ export async function dispatchNewTask(
   }
 
   if (!targetProjectId) throw new Error("请先添加本地 Git 仓库");
-  if (!cleanPrompt) return [];
-  const created = await kerbApi.sendCoordinatorMessage(targetProjectId, cleanPrompt);
-  for (const task of created) {
-    if (!latestSequence.has(task.id)) upsertTask(task);
-    await ensureTaskDetail(task.id);
-  }
-  return created;
-}
-
-export async function requestPlanPreview(
-  projectId: string,
-  prompt: string,
-): Promise<PlanPreviewPayload | null> {
-  const clean = prompt.trim();
-  if (!clean) return null;
-  const knownIds = new Set(
-    appStore.coordinatorEvents
-      .filter((e) => e.kind === "plan_proposed")
-      .map((e) => e.event_id),
-  );
-  const cmd = clean.startsWith("/plan") ? clean : `/plan ${clean}`;
-  await kerbApi.sendCoordinatorMessage(projectId, cmd);
-
-  // Pull from live events first (broadcast arrives asynchronously), fallback to bootstrap snapshot
-  const findLatest = (events: HarnessEvent[]): PlanPreviewPayload | null => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i];
-      if (ev.kind === "plan_proposed" && !knownIds.has(ev.event_id) && ev.payload.plan) {
-        return ev.payload.plan as unknown as PlanPreviewPayload;
-      }
+  if (!cleanPrompt) throw new Error("请输入任务描述");
+  const reply = await kerbApi.sendCoordinatorMessage(targetProjectId, cleanPrompt);
+  if (reply.kind === "tasks") {
+    for (const task of reply.tasks) {
+      if (!latestSequence.has(task.id)) upsertTask(task);
+      await ensureTaskDetail(task.id);
     }
-    for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i];
-      if (ev.kind === "plan_proposed" && ev.payload.plan) {
-        return ev.payload.plan as unknown as PlanPreviewPayload;
-      }
-    }
-    return null;
-  };
-
-  let found = findLatest(appStore.coordinatorEvents);
-  if (!found) {
-    const boot = await kerbApi.getBootstrapState();
-    setAppStore("coordinatorEvents", boot.coordinator_events);
-    found = findLatest(boot.coordinator_events);
   }
-  return found;
+  return reply;
 }
 
 export async function ackActiveIfFocused(): Promise<void> {
@@ -704,6 +1156,18 @@ export async function archiveCurrentTask(taskId: string): Promise<void> {
   try {
     const envs = await kerbApi.archiveTask(taskId);
     for (const env of envs) applyEnvelope(env);
+    if (appStore.activeId === taskId) {
+      selectNextAttentionTask(taskId);
+    }
+  } catch (err) {
+    showActionError(err);
+  }
+}
+
+export async function deleteTaskConversation(taskId: string): Promise<void> {
+  try {
+    const env = await kerbApi.deleteTask(taskId);
+    applyEnvelope(env);
     if (appStore.activeId === taskId) {
       selectNextAttentionTask(taskId);
     }
@@ -890,7 +1354,6 @@ export async function confirmMergeTask(taskId: string): Promise<void> {
   const envs = await kerbApi.mergeTask(taskId);
   for (const env of envs) applyEnvelope(env);
   closeMergeModal();
-  selectNextAttentionTask(taskId);
 }
 
 export async function addNewProject(repoPath: string): Promise<Project> {
@@ -902,6 +1365,27 @@ export async function addNewProject(repoPath: string): Promise<Project> {
       draft.dispatchProjectId = res.project.id;
     }),
   );
+  return res.project;
+}
+
+export async function quickInitWorkspace(): Promise<Project> {
+  const res = await kerbApi.quickInitWorkspace();
+  setAppStore(
+    produce((draft) => {
+      const idx = draft.projects.findIndex((p) => p.id === res.project.id);
+      if (idx === -1) {
+        draft.projects.push(res.project);
+      } else {
+        draft.projects[idx] = res.project;
+      }
+      draft.globalSettings = res.global_settings;
+      draft.defaultRuntimeStatus = res.runtime_status;
+      draft.runtimeStatuses[res.project.id] = res.runtime_status;
+      draft.activeProjectId = res.project.id;
+      draft.dispatchProjectId = res.project.id;
+    }),
+  );
+  await refreshAllRuntimeStatuses();
   return res.project;
 }
 
@@ -950,9 +1434,24 @@ export async function deleteProjectById(projectId: string): Promise<void> {
   );
 }
 
+export function openSettings(
+  tab: "general" | "memory" = "general",
+): void {
+  setAppStore({ settingsInitialTab: tab, settingsModalOpen: true });
+}
+
 export async function cancelActiveTask(taskId: string): Promise<void> {
   try {
     const env = await kerbApi.cancelTask(taskId);
+    applyEnvelope(env);
+  } catch (err) {
+    showActionError(err);
+  }
+}
+
+export async function steerTaskToSampling(taskId: string, token: string): Promise<void> {
+  try {
+    const env = await kerbApi.steerTaskSampling(taskId, token);
     applyEnvelope(env);
   } catch (err) {
     showActionError(err);

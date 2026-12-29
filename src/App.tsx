@@ -1,31 +1,39 @@
 import { onCleanup, onMount, Show } from "solid-js";
+import { produce } from "solid-js/store";
 import { kerbApi } from "./api/kerb";
-import { CommandPalette } from "./components/CommandPalette";
+import { AmbientPill } from "./components/AmbientPill";
+import { CheckpointModal } from "./components/CheckpointModal";
 import { DiffDrawer } from "./components/DiffDrawer";
-import { MainCanvas } from "./components/MainCanvas";
+import { DiscardConfirmModal } from "./components/DiscardConfirmModal";
+import { FocusDeck } from "./components/FocusDeck";
+import { QuickDispatchModal } from "./components/QuickDispatchModal";
 import { RepoConfigModal } from "./components/RepoConfigModal";
 import { SettingsModal } from "./components/SettingsModal";
-import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/ToastStack";
-import { TopBar } from "./components/TopBar";
 import {
-  ackActiveIfFocused,
+  allCapsules,
   applyEnvelope,
   appStore,
   bootstrapApp,
+  cancelActivePlan,
   closeDiffDrawer,
-  confirmMergeTask,
+  closeQuickDispatch,
+  collapseExpandedCard,
+  confirmActivePlan,
+  cycleExpandedCard,
+  deleteTaskConversation,
+  expandedCapsule,
+  focusTaskCard,
+  getUnresolvedDecision,
+  mergeAcceptanceTask,
   openDiffDrawer,
-  openNewConversation,
+  openQuickDispatch,
   resolveDecision,
-  scopedTasks,
-  selectTask,
+  retryFailedTask,
   setAppStore,
   showActionError,
   toggleTheme,
-  visibleTasks,
 } from "./store/appStore";
-import type { DecisionRequiredPayload } from "./types/protocol";
 
 export function App() {
   onMount(() => {
@@ -43,7 +51,7 @@ export function App() {
       });
     void kerbApi
       .onFocusTask((taskId) => {
-        void selectTask(taskId, true);
+        void focusTaskCard(taskId);
       })
       .then((fn) => {
         unlistenFocus = fn;
@@ -59,23 +67,42 @@ export function App() {
         tag === "SELECT" ||
         Boolean(activeEl?.isContentEditable);
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      // ⌘N / ⌘K — Quick Dispatch Modal
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        (e.key.toLowerCase() === "n" || e.key.toLowerCase() === "k")
+      ) {
         e.preventDefault();
-        setAppStore("paletteOpen", (v) => !v);
-        return;
-      }
-
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
-        if (appStore.projects.length > 0) {
-          e.preventDefault();
-          openNewConversation();
+        if (appStore.quickDispatchOpen) {
+          closeQuickDispatch();
+        } else if (appStore.projects.length > 0 || appStore.mode === "demo") {
+          openQuickDispatch();
+        } else {
+          setAppStore("repoModalOpen", true);
         }
         return;
       }
 
+      // Layered Esc dismissal
       if (e.key === "Escape") {
         if (appStore.draftCommentLine !== null) {
           setAppStore("draftCommentLine", null);
+          return;
+        }
+        if (appStore.discardConfirmTaskId !== null) {
+          setAppStore("discardConfirmTaskId", null);
+          return;
+        }
+        if (appStore.checkpointModalTaskId !== null) {
+          setAppStore("checkpointModalTaskId", null);
+          return;
+        }
+        if (appStore.drawerTaskId !== null) {
+          closeDiffDrawer();
+          return;
+        }
+        if (appStore.quickDispatchOpen) {
+          closeQuickDispatch();
           return;
         }
         if (appStore.settingsModalOpen) {
@@ -86,13 +113,51 @@ export function App() {
           setAppStore("repoModalOpen", false);
           return;
         }
-        if (appStore.paletteOpen) {
-          setAppStore("paletteOpen", false);
+        if (appStore.ambientPopover !== null) {
+          setAppStore("ambientPopover", null);
           return;
         }
-        if (appStore.drawerTaskId !== null) {
-          closeDiffDrawer();
+        const open = expandedCapsule();
+        if (open?.kind === "plan" && appStore.planDraft?.editing) {
+          setAppStore(
+            produce((st) => {
+              if (st.planDraft) st.planDraft.editing = false;
+            }),
+          );
           return;
+        }
+        if (appStore.expandedCardId !== null) {
+          collapseExpandedCard();
+          return;
+        }
+        return;
+      }
+
+      // Discard confirmation shortcuts (X / Enter)
+      if (appStore.discardConfirmTaskId !== null) {
+        const key = e.key.toLowerCase();
+        if (key === "x" || e.key === "Enter") {
+          e.preventDefault();
+          const tid = appStore.discardConfirmTaskId;
+          setAppStore("discardConfirmTaskId", null);
+          void deleteTaskConversation(tid);
+        }
+        return;
+      }
+
+      // Diff Drawer open shortcuts (Space / D to close when not typing)
+      if (appStore.drawerTaskId !== null) {
+        if (
+          !inInput &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          appStore.draftCommentLine === null
+        ) {
+          if (e.key === " " || e.key.toLowerCase() === "d") {
+            e.preventDefault();
+            closeDiffDrawer();
+          }
         }
         return;
       }
@@ -102,7 +167,8 @@ export function App() {
         e.ctrlKey ||
         e.altKey ||
         inInput ||
-        appStore.paletteOpen ||
+        appStore.quickDispatchOpen ||
+        appStore.checkpointModalTaskId !== null ||
         appStore.settingsModalOpen ||
         appStore.repoModalOpen
       ) {
@@ -110,104 +176,118 @@ export function App() {
       }
 
       const key = e.key.toLowerCase();
-      if (appStore.drawerTaskId !== null) {
-        if (key === "d" && appStore.draftCommentLine === null) {
-          e.preventDefault();
-          closeDiffDrawer();
-        }
-        return;
-      }
+
+      // Theme toggle
       if (key === "t") {
+        e.preventDefault();
         toggleTheme();
         return;
       }
-      if (key === "1") {
-        const first = scopedTasks().find(
-          (t) => t.state === "blocked" || t.state === "failed",
-        );
-        if (first) void selectTask(first.id);
-        return;
-      }
-      if (key === "2") {
-        const first = scopedTasks().find(
-          (t) =>
-            t.state === "running" ||
-            t.state === "queued" ||
-            t.state === "reviewing",
-        );
-        if (first) void selectTask(first.id);
-        return;
-      }
-      if (key === "3") {
-        const first = scopedTasks().find((t) => t.state === "done");
-        if (first) void selectTask(first.id);
-        return;
-      }
 
-      if (key === "j" || key === "k") {
-        const list = visibleTasks();
-        if (list.length === 0) return;
-        const curIdx = list.findIndex((t) => t.id === appStore.activeId);
-        const nextIdx =
-          key === "j"
-            ? (curIdx + 1) % list.length
-            : (curIdx - 1 + list.length) % list.length;
-        void selectTask(list[nextIdx].id);
-        return;
-      }
-
-      // Resolve active decision card via Y/E/N (works on active thread OR front card on Home Ask Deck)
-      const cur =
-        appStore.tasks.find((t) => t.id === appStore.activeId) ??
-        scopedTasks().find((t) => t.state === "blocked" || t.state === "failed");
-
-      if (appStore.activeId && cur) {
-        if (key === "d") {
+      // Accordion cycling across three-state capsules
+      if (allCapsules().length > 0) {
+        if (e.key === "Tab") {
           e.preventDefault();
-          void openDiffDrawer(cur.id, 0);
+          cycleExpandedCard(e.shiftKey ? -1 : 1);
           return;
         }
-        if (key === "m" && cur.state === "done") {
+        if (e.key === "ArrowDown") {
           e.preventDefault();
-          void confirmMergeTask(cur.id).catch((err) => {
+          cycleExpandedCard(1);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          cycleExpandedCard(-1);
+          return;
+        }
+      }
+
+      // Single-key actions apply only to the currently expanded capsule
+      const active = expandedCapsule();
+      if (!active) return;
+
+      // P1 Plan Gate shortcuts
+      if (active.kind === "plan") {
+        if (key === "y") {
+          e.preventDefault();
+          void confirmActivePlan().catch(showActionError);
+          return;
+        }
+        if (key === "e") {
+          e.preventDefault();
+          setAppStore(
+            produce((st) => {
+              if (st.planDraft) st.planDraft.editing = !st.planDraft.editing;
+            }),
+          );
+          return;
+        }
+        if (key === "x") {
+          e.preventDefault();
+          void cancelActivePlan();
+        }
+        return;
+      }
+
+      const task = active.task;
+      if (key === "x") {
+        e.preventDefault();
+        setAppStore("discardConfirmTaskId", task.id);
+        return;
+      }
+      if (key === "b") {
+        const cps = appStore.taskDetails[task.id]?.checkpoints ?? [];
+        if (cps.length > 0) {
+          e.preventDefault();
+          setAppStore("checkpointModalTaskId", task.id);
+        }
+        return;
+      }
+
+      // Ready (Acceptance) shortcuts
+      if (active.kind === "acceptance") {
+        if (key === "m") {
+          e.preventDefault();
+          void mergeAcceptanceTask(task.id).catch((err) => {
             const msg = err instanceof Error ? err.message : String(err);
             if (!msg.includes("合并冲突")) showActionError(err);
           });
           return;
         }
+        if (
+          (key === "d" || (e.key === " " && tag !== "BUTTON" && activeEl?.getAttribute("role") !== "button")) &&
+          task.branch_name !== "local"
+        ) {
+          e.preventDefault();
+          void openDiffDrawer(task.id, 0);
+          return;
+        }
+        return;
       }
 
-      if (!cur) return;
-      const detail = appStore.taskDetails[cur.id];
-      if (!detail) return;
-      const resolvedIds = new Set<string>();
-      for (const ev of detail.events) {
-        if (ev.kind === "decision_resolved" && typeof ev.payload.card_id === "string") {
-          resolvedIds.add(ev.payload.card_id);
+      // Decision shortcuts
+      if (active.kind === "decision") {
+        const dec = getUnresolvedDecision(task.id);
+        if (dec) {
+          const match = (dec.actions ?? []).find(
+            (a) => a.key && a.key.toLowerCase() === key,
+          );
+          if (match) {
+            e.preventDefault();
+            void resolveDecision(task.id, dec.card_id, dec.kind, match.id, match.label);
+          }
+          return;
         }
-      }
-      for (let i = detail.events.length - 1; i >= 0; i--) {
-        const ev = detail.events[i];
-        if (ev.kind !== "decision_required" && ev.kind !== "error") continue;
-        const p = ev.payload as unknown as DecisionRequiredPayload;
-        if (!p?.card_id || resolvedIds.has(p.card_id)) continue;
-        const match = (p.actions ?? []).find(
-          (a) => a.key && a.key.toLowerCase() === key,
-        );
-        if (match) {
-          void resolveDecision(cur.id, p.card_id, p.kind, match.id, match.label);
+        if (key === "y" && task.state === "failed") {
+          e.preventDefault();
+          void retryFailedTask(task.id);
         }
-        break;
       }
     };
 
-    const onFocus = () => {
-      void ackActiveIfFocused();
-    };
-    window.addEventListener("focus", onFocus);
     document.addEventListener("keydown", onKeyDown);
     onCleanup(() => {
-      window.removeEventListener("focus", onFocus);
       document.removeEventListener("keydown", onKeyDown);
       unlisten?.();
       unlistenFocus?.();
@@ -217,24 +297,23 @@ export function App() {
   return (
     <Show
       when={!appStore.loading}
-      fallback={<div class="loading-screen">正在加载 Kerb...</div>}
+      fallback={<div class="loading-screen">Loading Kerb…</div>}
     >
       <Show
         when={!appStore.error}
         fallback={
           <div class="loading-screen" style={{ color: "var(--sig-blocked)" }}>
-            启动失败：{appStore.error}
+            Startup failed: {appStore.error}
           </div>
         }
       >
-        <div class="app">
-          <TopBar />
-          <div class="workspace">
-            <Sidebar />
-            <MainCanvas />
-          </div>
+        <div class="app blackbox-shell">
+          <AmbientPill />
+          <FocusDeck />
+          <QuickDispatchModal />
           <DiffDrawer />
-          <CommandPalette />
+          <CheckpointModal />
+          <DiscardConfirmModal />
           <Show when={appStore.mode === "live"}>
             <RepoConfigModal />
             <SettingsModal />
@@ -243,10 +322,11 @@ export function App() {
             <div class="action-error" role="alert">
               <span>{appStore.actionError}</span>
               <button
+                type="button"
                 class="btn ghost sm"
                 onClick={() => setAppStore("actionError", null)}
               >
-                关闭
+                Close
               </button>
             </div>
           </Show>

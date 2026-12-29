@@ -63,11 +63,11 @@ export function DiffDrawer() {
               <div>
                 <div class="drawer-title">
                   {isCheckpointMode()
-                    ? `快照对比 · ${appStore.drawerCheckpoint!.label}`
-                    : `代码改动 · ${t().title}`}
+                    ? `Snapshot · ${appStore.drawerCheckpoint!.label}`
+                    : `Changes · ${t().title}`}
                 </div>
                 <div class="drawer-subtitle">
-                  {isCheckpointMode() ? "只读快照对比" : "支持悬停代码行点击 + 添加批注"}
+                  {isCheckpointMode() ? "Read-only snapshot diff" : "Hover a line and click + to comment"}
                 </div>
               </div>
               <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
@@ -76,11 +76,11 @@ export function DiffDrawer() {
                     class="btn danger sm"
                     onClick={() => void submitAllReviewComments(t().id)}
                   >
-                    打包 {draftCount()} 条批注打回修改
+                    Send {draftCount()} {draftCount() === 1 ? "Comment" : "Comments"}
                   </button>
                 </Show>
                 <button class="btn ghost sm" onClick={closeDiffDrawer}>
-                  关闭 <span class="kbd">ESC</span>
+                  Close <span class="kbd">ESC</span>
                 </button>
               </div>
             </div>
@@ -91,7 +91,7 @@ export function DiffDrawer() {
                 files={files()}
                 initialFileIdx={appStore.drawerFileIdx}
                 readOnly={isCheckpointMode()}
-                title={isCheckpointMode() ? "快照差异" : "文件改动"}
+                title={isCheckpointMode() ? "Snapshot Diff" : "Changed Files"}
                 onRefreshLive={!isCheckpointMode() && appStore.mode === "live" ? () => void handleRefreshLive() : undefined}
                 refreshing={refreshing()}
               />

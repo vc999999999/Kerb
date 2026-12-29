@@ -7,6 +7,7 @@ refs/alma/
 refs/herdr/
 refs/opencode/
 refs/orca/
+refs/paseo/
 refs/t3code/
 *.db
 *.db-wal

@@ -265,10 +265,8 @@ impl RuntimeManager {
         let active_tasks = self.active_tasks.clone();
         let pending_decisions = self.pending_decisions.clone();
         let vault_approvals = self.vault_approvals.clone();
-        let max_rework = crate::harness::verify_gate::project_verify_max_rework(
-            &self.store,
-            &task.project_id,
-        );
+        let max_rework =
+            crate::harness::verify_gate::project_verify_max_rework(&self.store, &task.project_id);
         let initial_cwd = initial_spawn.cwd.clone();
         handle.spawn(async move {
             let _guard = guard;
@@ -763,7 +761,10 @@ mod tests {
             .collect();
         assert_eq!(accept_events.len(), 1);
         assert_eq!(accept_events[0].payload["test_status"], "passed");
-        assert_eq!(accept_events[0].payload["verify_gate_report"]["passed"], true);
+        assert_eq!(
+            accept_events[0].payload["verify_gate_report"]["passed"],
+            true
+        );
 
         drop(runtime);
         drop(store);

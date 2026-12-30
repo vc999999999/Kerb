@@ -1,3 +1,5 @@
+import { TaskActions } from "./TaskActions";
+import { errorMessage } from "../../utils/errors";
 import { MoreHorizontal } from "lucide-solid";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { kerbApi } from "../../api/kerb";
@@ -10,15 +12,10 @@ import {
   projectById,
   projectName,
   sendMessageToTask,
-  setAppStore,
   showActionError,
 } from "../../store/appStore";
-import {
-  formatMB,
-  type DiffLineItem,
-  type MergeSafetyStatus,
-  type Task,
-} from "../../types/protocol";
+import type { DiffLineItem, MergeSafetyStatus, Task } from "../../types/protocol";
+import { formatMB } from "../../utils/format";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
 import { PhIcon } from "../ui/PhIcon";
@@ -76,7 +73,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
         if (!cancelled) setMergeSafety(res);
       })
       .catch((err) => {
-        if (!cancelled) setMergeError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) setMergeError(errorMessage(err));
       });
     return () => {
       cancelled = true;
@@ -95,7 +92,6 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
   });
 
   const acc = () => getLatestAcceptance(props.task.id);
-  const checkpoints = () => appStore.taskDetails[props.task.id]?.checkpoints ?? [];
   const targetBranch = () => projectById(props.task.project_id)?.default_branch ?? "main";
   const isLocalDir = () => props.task.branch_name === "local";
 
@@ -145,7 +141,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
       mergeResetTimer = window.setTimeout(() => setMergeState("idle"), 650);
     } catch (err) {
       setMergeState("idle");
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       if (!msg.includes("合并冲突")) setMergeError(msg);
     } finally {
       setMerging(false);
@@ -351,29 +347,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
         </div>
 
         <div class="focus-actions-util">
-          <Show when={checkpoints().length > 0}>
-            <button
-              type="button"
-              class="btn ghost sm"
-              onClick={() => setAppStore("checkpointModalTaskId", props.task.id)}
-              title={t("Rollback to checkpoint (B)", "回滚到检查点 (B)")}
-            >
-              <PhIcon name="rollback" size={13.5} class="ph-anim-ccw" />
-              <span>{t("Rollback", "回滚")}</span>
-              <span class="kbd">B</span>
-            </button>
-          </Show>
-
-          <button
-            type="button"
-            class="btn ghost sm"
-            onClick={() => setAppStore("discardConfirmTaskId", props.task.id)}
-            title={t("Discard changes (X)", "丢弃改动 (X)")}
-          >
-            <PhIcon name="trash" size={13.5} class="ph-anim-wiggle" />
-            <span>{t("Discard", "丢弃")}</span>
-            <span class="kbd">X</span>
-          </button>
+          <TaskActions taskId={props.task.id} discardTitle={t("Discard changes (X)", "丢弃改动 (X)")} />
 
           <div class="more-menu-wrap" ref={menuRef}>
             <button

@@ -1,17 +1,17 @@
+import { TaskActions } from "./TaskActions";
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import {
-  appStore,
   getLatestConflictFiles,
   getUnresolvedDecision,
   projectName,
   replyCustomToDecision,
   resolveDecision,
   retryFailedTask,
-  setAppStore,
   showActionError,
 } from "../../store/appStore";
 import { t } from "../../i18n";
-import { formatMB, type DecisionAction, type Task } from "../../types/protocol";
+import type { DecisionAction, Task } from "../../types/protocol";
+import { formatMB } from "../../utils/format";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
 import { PhIcon } from "../ui/PhIcon";
@@ -135,7 +135,6 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
   const kind = () => decision()?.kind ?? props.task.blocked_kind ?? "error";
   const isQuota = () => kind() === "quota";
 
-  const checkpoints = () => appStore.taskDetails[props.task.id]?.checkpoints ?? [];
 
   const contextPreview = () => {
     const raw = decision()?.context_preview?.trim();
@@ -264,28 +263,7 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
         </div>
 
         <div class="focus-actions-util">
-          <Show when={checkpoints().length > 0}>
-            <button
-              type="button"
-              class="btn ghost sm"
-              onClick={() => setAppStore("checkpointModalTaskId", props.task.id)}
-              title={t("Rollback to checkpoint (B)", "回滚到检查点 (B)")}
-            >
-              <PhIcon name="rollback" size={13.5} class="ph-anim-ccw" />
-              <span>{t("Rollback", "回滚")}</span>
-              <span class="kbd">B</span>
-            </button>
-          </Show>
-          <button
-            type="button"
-            class="btn ghost sm"
-            onClick={() => setAppStore("discardConfirmTaskId", props.task.id)}
-            title={t("Discard task (X)", "丢弃任务 (X)")}
-          >
-            <PhIcon name="trash" size={13.5} class="ph-anim-wiggle" />
-            <span>{t("Discard", "丢弃")}</span>
-            <span class="kbd">X</span>
-          </button>
+          <TaskActions taskId={props.task.id} discardTitle={t("Discard task (X)", "丢弃任务 (X)")} />
         </div>
       </div>
 

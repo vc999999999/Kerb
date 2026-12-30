@@ -4,6 +4,7 @@ import type {
   BlockedKind,
   BootstrapState,
   CompactionReport,
+  CoordinatorReply,
   DiffFileSnapshot,
   ExternalOpenTarget,
   GlobalSettings,
@@ -16,7 +17,6 @@ import type {
   MergeSafetyStatus,
   OrphanWorktreeInfo,
   PlanTaskItem,
-  PlanPreviewPayload,
   Project,
   QuickInitResult,
   ReviewComment,
@@ -29,12 +29,6 @@ import type {
 
 export const HARNESS_EVENT_CHANNEL = "kerb://harness-event";
 export const FOCUS_TASK_CHANNEL = "kerb://focus-task";
-
-type CoordinatorReply =
-  | { kind: "tasks"; tasks: Task[] }
-  | { kind: "plan"; plan: PlanPreviewPayload }
-  | { kind: "status"; text: string }
-  | { kind: "reply"; text: string };
 
 export const kerbApi = {
   getBootstrapState(): Promise<BootstrapState> {

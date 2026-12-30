@@ -1,3 +1,4 @@
+import { errorMessage } from "../utils/errors";
 import { Clock, Play, Plus, Trash2 } from "lucide-solid";
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
@@ -52,7 +53,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
       const list = await invoke<Autopilot[]>("list_autopilots");
       setItems(list);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -88,7 +89,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
       setPrecheckCmd("");
       await load();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setCreating(false);
     }
@@ -129,7 +130,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
       }
       props.onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     }
   };
 

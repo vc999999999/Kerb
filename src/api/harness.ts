@@ -9,8 +9,8 @@ import type {
   HarnessRuleCreateInput,
   HarnessRuleKind,
   ProbeResult,
-  SquadCoordinatorReply,
 } from "../types/extensions";
+import type { CoordinatorReply } from "../types/protocol";
 
 const OPEN_EVENT = "kerb:open-dna";
 const CHANGED_EVENT = "kerb:dna-changed";
@@ -99,8 +99,8 @@ export const harnessApi = {
     projectId: string,
     message: string,
     squadAdapters?: string[],
-  ): Promise<SquadCoordinatorReply> =>
-    invoke<SquadCoordinatorReply>("send_coordinator_message", {
+  ): Promise<CoordinatorReply> =>
+    invoke<CoordinatorReply>("send_coordinator_message", {
       projectId,
       message,
       squadAdapters: squadAdapters && squadAdapters.length > 0 ? squadAdapters : null,

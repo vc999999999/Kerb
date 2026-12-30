@@ -26,7 +26,12 @@ fn normalize_durability(category: &str, raw: Option<&str>) -> String {
     if category == "temporary" {
         return "temporary".to_string();
     }
-    match raw.unwrap_or("permanent").trim().to_ascii_lowercase().as_str() {
+    match raw
+        .unwrap_or("permanent")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "temporary" | "temp" => "temporary".to_string(),
         _ => "permanent".to_string(),
     }
@@ -228,9 +233,32 @@ fn is_cjk(ch: char) -> bool {
 fn has_data_cues(query: &str) -> bool {
     let low = query.to_ascii_lowercase();
     [
-        "sql", "select", "from", "where", "join", "psql", "mysql", "duckdb", "clickhouse",
-        "hive", "trino", "查数", "查询", "报表", "口径", "统计", "汇总", "指标", "表", "分区",
-        "订单", "转化", "急报", "汇报", "快数", "数据",
+        "sql",
+        "select",
+        "from",
+        "where",
+        "join",
+        "psql",
+        "mysql",
+        "duckdb",
+        "clickhouse",
+        "hive",
+        "trino",
+        "查数",
+        "查询",
+        "报表",
+        "口径",
+        "统计",
+        "汇总",
+        "指标",
+        "表",
+        "分区",
+        "订单",
+        "转化",
+        "急报",
+        "汇报",
+        "快数",
+        "数据",
     ]
     .iter()
     .any(|kw| low.contains(kw))
@@ -272,16 +300,18 @@ fn score_memory(
         }
     }
     if !cjk_bigrams.is_empty() {
-        let overlap=if cjk_bigrams.len()<12 {
-            cjk_bigrams.iter().filter(|p|hay.contains(p.as_str())).count()
-        }else{
+        let overlap = if cjk_bigrams.len() < 12 {
+            cjk_bigrams
+                .iter()
+                .filter(|p| hay.contains(p.as_str()))
+                .count()
+        } else {
             cjk_bigrams.intersection(&extract_cjk_bigrams(&hay)).count()
         };
         if overlap > 0 {
             relevance += (overlap as f64) * 1.1;
         }
     }
-
 
     if relevance <= 0.0 {
         return 0.0;
@@ -355,7 +385,9 @@ fn active_rows(
     }
     sql.push_str(" AND (project_id = ?2 OR project_id IS NULL)");
     if expr.is_empty() {
-        sql.push_str(" AND (instr(lower(content), lower(?4)) > 0 OR instr(lower(tags), lower(?4)) > 0)");
+        sql.push_str(
+            " AND (instr(lower(content), lower(?4)) > 0 OR instr(lower(tags), lower(?4)) > 0)",
+        );
     }
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(&args[..4], row_to_memory)?;
@@ -772,9 +804,10 @@ impl EventStore {
                  ORDER BY importance DESC, updated_at DESC LIMIT ?3"
             )) {
                 let now_utc = format_utc_rfc3339(Utc::now());
-                if let Ok(rows) =
-                    stmt.query_map(params![project_id, now_utc, limit.min(3) as i64], row_to_memory)
-                {
+                if let Ok(rows) = stmt.query_map(
+                    params![project_id, now_utc, limit.min(3) as i64],
+                    row_to_memory,
+                ) {
                     chosen = rows.flatten().collect();
                 }
             }
@@ -920,7 +953,13 @@ mod tests {
             .unwrap();
         assert_eq!(dup.id, created.id);
         assert!(dup.tags.contains(&"partition".to_string()));
-        assert_eq!(store.list_memories(Some("p1"), None, None,0).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_memories(Some("p1"), None, None, 0)
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Update + archive + restore
         let updated = store
@@ -938,14 +977,17 @@ mod tests {
         assert!(updated.content.contains("dws_orders_7d"));
 
         store.archive_memory(&created.id, "manual").unwrap();
-        assert!(store.list_memories(Some("p1"), None, None,0).unwrap().is_empty());
-        let arch = store.list_memory_archive(Some("p1"),0).unwrap();
+        assert!(store
+            .list_memories(Some("p1"), None, None, 0)
+            .unwrap()
+            .is_empty());
+        let arch = store.list_memory_archive(Some("p1"), 0).unwrap();
         assert_eq!(arch.len(), 1);
         assert_eq!(arch[0].archived_reason, "manual");
 
         let restored = store.restore_memory_from_archive(&arch[0].id).unwrap();
         assert!(restored.content.contains("dws_orders_7d"));
-        assert!(store.list_memory_archive(Some("p1"),0).unwrap().is_empty());
+        assert!(store.list_memory_archive(Some("p1"), 0).unwrap().is_empty());
     }
 
     #[test]
@@ -1288,7 +1330,9 @@ mod tests {
             .list_memories(Some("p1"), None, Some("new_token_beta"), 0)
             .unwrap()
             .is_empty());
-        let arch_id = store.list_memory_archive(Some("p1"), 0).unwrap()[0].id.clone();
+        let arch_id = store.list_memory_archive(Some("p1"), 0).unwrap()[0]
+            .id
+            .clone();
         store.restore_memory_from_archive(&arch_id).unwrap();
         assert_eq!(
             store
@@ -1352,7 +1396,10 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(
-            hits[0].expires_at.as_deref().is_some_and(|s| s.ends_with('Z')),
+            hits[0]
+                .expires_at
+                .as_deref()
+                .is_some_and(|s| s.ends_with('Z')),
             "v6 migration should normalize expires_at to UTC Z"
         );
         drop(store);

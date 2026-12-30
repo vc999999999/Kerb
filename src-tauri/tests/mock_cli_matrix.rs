@@ -440,7 +440,7 @@ async fn mock_codex_three_error_breaker_and_conflict_keep_manual() {
             "run tests".to_string(),
             Some(AcpSpawnConfig {
                 program: PathBuf::from("node"),
-                args: vec![mock_breaker.to_string_lossy().to_string(),"breaker".into()],
+                args: vec![mock_breaker.to_string_lossy().to_string(), "breaker".into()],
                 cwd: wt.path.clone(),
                 env: Vec::new(),
             }),
@@ -563,10 +563,7 @@ async fn mock_claude_is_error_guard_and_codex_timeout_flags_and_post_checkpoint(
         false,
         false,
     );
-    assert_eq!(
-        init_cfg.args,
-        vec!["app-server","--stdio"]
-    );
+    assert_eq!(init_cfg.args, vec!["app-server", "--stdio"]);
     let resume_cfg = kerb_lib::adapters::codex::build_codex_spawn(
         PathBuf::from("codex"),
         repo.clone(),
@@ -575,10 +572,7 @@ async fn mock_claude_is_error_guard_and_codex_timeout_flags_and_post_checkpoint(
         false,
         false,
     );
-    assert_eq!(
-        resume_cfg.args,
-        vec!["app-server","--stdio"]
-    );
+    assert_eq!(resume_cfg.args, vec!["app-server", "--stdio"]);
 
     let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
     let hub = Arc::new(EventHub::new(64));
@@ -682,7 +676,10 @@ process.exit(0);
             "write codex_cp.txt".to_string(),
             Some(AcpSpawnConfig {
                 program: PathBuf::from("node"),
-                args: vec![mock_codex_ok.to_string_lossy().to_string(),"checkpoint".into()],
+                args: vec![
+                    mock_codex_ok.to_string_lossy().to_string(),
+                    "checkpoint".into(),
+                ],
                 cwd: wt2.path.clone(),
                 env: Vec::new(),
             }),

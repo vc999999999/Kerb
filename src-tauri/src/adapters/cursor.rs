@@ -2,27 +2,27 @@
 //! Maps Cursor NDJSON stream events onto Kerb's unified HarnessEvent bus with
 //! Shadow Checkpoints, QuotaTracker, and Vault Guard interception.
 
+use super::{
+    process,
+    turn::{self, SessionAnchor},
+};
 use crate::adapters::opencode_acp::AcpSpawnConfig;
 use crate::adapters::{
     emit_quota_breach_card, resolve_named_binary, AdapterCapabilities, AdapterRunContext,
     AgentAdapter, TurnOutcome,
 };
-use crate::attention::evaluate_toast;
-use crate::coordinator;
 use crate::event_hub::EventHub;
-use crate::protocol::{new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task};
-use crate::quota::{QuotaBreach, QuotaLimits, QuotaTracker};
+use crate::protocol::{GlobalSettings, Task};
+use crate::quota::QuotaBreach;
 use crate::security::{sandbox, vault_guard};
 use crate::store::EventStore;
-use crate::worktree;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 pub struct CursorAdapter;
@@ -134,46 +134,6 @@ pub fn build_cursor_spawn(
     }
 }
 
-fn emit_event(store: &EventStore, hub: &EventHub, new_ev: NewEvent) {
-    if let Ok((event, task)) = store.append_event(new_ev) {
-        let toast = evaluate_toast(&event, task.as_ref());
-        hub.publish(HubEnvelope {
-            event: event.clone(),
-            task: task.clone(),
-            toast,
-        });
-        coordinator::report_task_transition(store, hub, &event, task.as_ref());
-    }
-}
-
-fn emit_guard_card(store: &EventStore, hub: &EventHub, task: &Task, risk: &vault_guard::VaultRisk) {
-    let summary = format!(
-        "已尝试中止，操作可能已经执行，请先核对结果。{}",
-        risk.reason
-    );
-    emit_event(
-        store,
-        hub,
-        NewEvent {
-            task_id: Some(task.id.clone()),
-            project_id: task.project_id.clone(),
-            source: EventSource::Harness,
-            kind: EventKind::DecisionRequired,
-            payload: json!({
-                "card_id": new_id(),
-                "kind": "permission",
-                "vault_rule": risk.rule_key,
-                "summary": summary,
-                "context_preview": risk.detail,
-                "actions": [
-                    { "id": "reject", "label": "拒绝并换方案", "key": "Y", "style": "primary" },
-                    { "id": "abort", "label": "停止", "key": "N", "style": "ghost" }
-                ]
-            }),
-        },
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_cursor_turn(
     task: Task,
@@ -185,98 +145,34 @@ async fn run_cursor_turn(
     verify_rework_remaining: u8,
     verify_rework_round: u8,
 ) -> Result<TurnOutcome, String> {
-    if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
-        let existing = store.list_checkpoints(&task.id).unwrap_or_default();
-        let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
-        let cp_id = new_id();
-        if let Ok(snap) = worktree::checkpoint::capture_shadow_checkpoint(
-            &spawn.cwd,
-            &task.id,
-            &cp_id,
-            prev_oid.as_deref(),
-        ) {
-            if prev_oid.as_deref() != Some(snap.git_tree_oid.as_str()) {
-                emit_event(
-                    &store,
-                    &hub,
-                    NewEvent {
-                        task_id: Some(task.id.clone()),
-                        project_id: task.project_id.clone(),
-                        source: EventSource::Harness,
-                        kind: EventKind::CheckpointCreated,
-                        payload: json!({
-                            "checkpoint_id": cp_id,
-                            "sequence_num": (existing.len() + 1) as i64,
-                            "label": "开始修改前",
-                            "git_tree_oid": snap.git_tree_oid,
-                            "session_anchor": task.session_id.clone(),
-                            "changed_files_count": snap.changed_files_count,
-                            "disk_delta_bytes": snap.disk_delta_bytes
-                        }),
-                    },
-                );
-            }
-        }
-    }
-
-    let baseline = worktree::estimate_dir_bytes(&spawn.cwd, 6);
-    let mut quota = QuotaTracker::new(
-        QuotaLimits {
-            disk_limit_bytes: task.quota_disk_limit_bytes,
-            command_timeout_secs: task.quota_timeout_secs,
-            max_consecutive_errors: task.quota_max_errors,
-        },
-        baseline,
+    turn::capture_checkpoint(
+        &store,
+        &hub,
+        &task,
+        &spawn.cwd,
+        "开始修改前",
+        SessionAnchor::Current,
     );
 
-    let mut cmd = Command::new(&spawn.program);
-    cmd.args(&spawn.args)
-        .current_dir(&spawn.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in &spawn.env {
-        cmd.env(k, v);
-    }
+    let mut quota = turn::quota_tracker(&task, &spawn.cwd);
 
-    let mut child = super::process::ManagedChild::spawn(&mut cmd).map_err(|e| {
-        let msg = format!("启动 Cursor Agent 失败 ({}): {e}", spawn.program.display());
-        emit_event(
-            &store,
-            &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Harness,
-                kind: EventKind::Error,
-                payload: json!({
-                    "card_id": new_id(),
-                    "kind": "error",
-                    "summary": msg,
-                    "context_preview": "",
-                    "actions": [{ "id": "dismiss", "label": "知道了", "key": "N", "style": "ghost" }]
-                }),
-            },
-        );
-        msg
-    })?;
-
-    let stdout = child.stdout.take().ok_or("failed to capture cursor stdout")?;
-    let stderr = child.stderr.take().ok_or("failed to capture cursor stderr")?;
-    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let stderr_bg = stderr_tail.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(mut q) = stderr_bg.lock() {
-                if q.len() >= 20 {
-                    q.pop_front();
-                }
-                q.push_back(line);
-            }
-        }
-    });
+    let mut child = turn::spawn_cli(
+        &store,
+        &hub,
+        &task,
+        &spawn,
+        Stdio::null(),
+        "启动 Cursor Agent 失败",
+    )?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("failed to capture cursor stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("failed to capture cursor stderr")?;
+    let stderr_tail = process::capture_stderr(stderr);
 
     let mut lines = BufReader::new(stdout).lines();
     let custom_vault = vault_guard::GuardRules::load(&store, &task.project_id)?;
@@ -290,30 +186,8 @@ async fn run_cursor_turn(
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let flush_batch = |items: &mut Vec<Value>| {
-        if items.is_empty() {
-            return;
-        }
-        let count = items.len();
-        let taken = std::mem::take(items);
-        emit_event(
-            &store,
-            &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Other("adapter:cursor".to_string()),
-                kind: EventKind::ToolCallBatch,
-                payload: json!({
-                    "count": count,
-                    "label": format!("{count:02} TOOLS · cursor"),
-                    "duration_ms": 0,
-                    "summary": format!("cursor×{count}"),
-                    "items": taken
-                }),
-            },
-        );
-    };
+    let flush_batch =
+        |items: &mut Vec<Value>| turn::ToolBatch::Cursor.flush(&store, &hub, &task, items);
 
     loop {
         let line_opt = tokio::select! {
@@ -408,7 +282,7 @@ async fn run_cursor_turn(
                                         if !approved {
                                             flush_batch(&mut tool_items);
                                             let _ = child.kill().await;
-                                            emit_guard_card(&store, &hub, &task, &risk);
+                                            turn::emit_guard_card(&store, &hub, &task, &risk);
                                             halted_by_guard = true;
                                             break;
                                         }
@@ -449,7 +323,8 @@ async fn run_cursor_turn(
                         .and_then(|s| s.get("args"))
                         .and_then(|a| a.get("path"))
                         .and_then(Value::as_str);
-                    let paths: Vec<String> = file_path.map(|p| vec![p.to_string()]).unwrap_or_default();
+                    let paths: Vec<String> =
+                        file_path.map(|p| vec![p.to_string()]).unwrap_or_default();
                     let bypass_guard = store
                         .get_global_settings()
                         .permission_policy
@@ -463,7 +338,7 @@ async fn run_cursor_turn(
                             if !approved {
                                 flush_batch(&mut tool_items);
                                 let _ = child.kill().await;
-                                emit_guard_card(&store, &hub, &task, &risk);
+                                turn::emit_guard_card(&store, &hub, &task, &risk);
                                 halted_by_guard = true;
                                 break;
                             }
@@ -485,7 +360,10 @@ async fn run_cursor_turn(
                 }
             }
             "result" => {
-                if msg.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                if msg
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
                     || msg
                         .get("subtype")
                         .and_then(Value::as_str)
@@ -517,39 +395,14 @@ async fn run_cursor_turn(
         return Ok(TurnOutcome::default());
     };
     if status.success() && !result_is_error {
-        if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
-            let existing = store.list_checkpoints(&task.id).unwrap_or_default();
-            let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
-            let cp_id = new_id();
-            if let Ok(snap) = worktree::checkpoint::capture_shadow_checkpoint(
-                &spawn.cwd,
-                &task.id,
-                &cp_id,
-                prev_oid.as_deref(),
-            ) {
-                if prev_oid.as_deref() != Some(snap.git_tree_oid.as_str()) {
-                    emit_event(
-                        &store,
-                        &hub,
-                        NewEvent {
-                            task_id: Some(task.id.clone()),
-                            project_id: task.project_id.clone(),
-                            source: EventSource::Harness,
-                            kind: EventKind::CheckpointCreated,
-                            payload: json!({
-                                "checkpoint_id": cp_id,
-                                "sequence_num": (existing.len() + 1) as i64,
-                                "label": "本轮修改完成",
-                                "git_tree_oid": snap.git_tree_oid,
-                                "session_anchor": task.session_id.clone(),
-                                "changed_files_count": snap.changed_files_count,
-                                "disk_delta_bytes": snap.disk_delta_bytes
-                            }),
-                        },
-                    );
-                }
-            }
-        }
+        turn::capture_checkpoint(
+            &store,
+            &hub,
+            &task,
+            &spawn.cwd,
+            "本轮修改完成",
+            SessionAnchor::Current,
+        );
         crate::harness::verify_gate::complete_turn_or_rework(
             &store,
             &hub,
@@ -561,43 +414,12 @@ async fn run_cursor_turn(
         )
         .await
     } else {
-        let mut stderr_str = stderr_tail
-            .lock()
-            .map(|q| q.iter().cloned().collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
-        if !assistant_text.trim().is_empty() {
-            if !stderr_str.is_empty() {
-                stderr_str.push('\n');
-            }
-            stderr_str.push_str(assistant_text.trim());
-        }
         let headline = if result_is_error {
             "Cursor Agent 执行返回错误。"
         } else {
             "Cursor Agent 异常退出。"
         };
-        let (summary, excerpt) =
-            coordinator::summarizer::summarize_failure(headline, &stderr_str, &[]);
-        emit_event(
-            &store,
-            &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Harness,
-                kind: EventKind::Error,
-                payload: json!({
-                    "card_id": new_id(),
-                    "kind": "error",
-                    "summary": summary,
-                    "context_preview": excerpt,
-                    "actions": [
-                        { "id": "retry", "label": "重试", "key": "Y", "style": "primary" },
-                        { "id": "dismiss", "label": "暂缓", "key": "N", "style": "ghost" }
-                    ]
-                }),
-            },
-        );
+        turn::report_failure(&store, &hub, &task, headline, &stderr_tail, &assistant_text);
         Ok(TurnOutcome::default())
     }
 }

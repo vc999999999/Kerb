@@ -1,3 +1,4 @@
+import { errorMessage } from "../utils/errors";
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { kerbApi } from "../api/kerb";
 import { openHarnessDnaModal } from "../api/harness";
@@ -46,7 +47,7 @@ export function RepoConfigModal() {
         setAppStore("repoModalOpen", false);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -59,7 +60,7 @@ export function RepoConfigModal() {
         await addPath(picked);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     }
   };
 
@@ -71,7 +72,7 @@ export function RepoConfigModal() {
         setErrorMsg(null);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     }
   };
 
@@ -84,7 +85,7 @@ export function RepoConfigModal() {
       await bindProjectRepo(projectId, val);
       setEditingId(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -96,7 +97,7 @@ export function RepoConfigModal() {
     try {
       await deleteProjectById(projectId);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setSaving(false);
     }

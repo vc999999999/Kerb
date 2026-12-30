@@ -49,29 +49,30 @@ fn proposal_from_row(row: &Row<'_>) -> rusqlite::Result<HarnessProposal> {
     })
 }
 
-pub(super) fn insert_friction_row(
-    store: &EventStore,
-    project_id: &str,
-    task_id: Option<&str>,
-    kind: &str,
-    adapter_kind: &str,
-    scope_tag: &str,
-    fingerprint: &str,
-    detail: &str,
-) {
+pub(super) struct FrictionSignal<'a> {
+    pub project_id: &'a str,
+    pub task_id: Option<&'a str>,
+    pub kind: &'a str,
+    pub adapter_kind: &'a str,
+    pub scope_tag: &'a str,
+    pub fingerprint: &'a str,
+    pub detail: &'a str,
+}
+
+pub(super) fn insert_friction_row(store: &EventStore, signal: &FrictionSignal<'_>) {
     let _ = store.conn().execute(
         "INSERT INTO friction_events
          (id, project_id, task_id, kind, adapter_kind, scope_tag, fingerprint, detail, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             new_id(),
-            project_id,
-            task_id,
-            kind,
-            adapter_kind,
-            scope_tag,
-            fingerprint,
-            detail,
+            signal.project_id,
+            signal.task_id,
+            signal.kind,
+            signal.adapter_kind,
+            signal.scope_tag,
+            signal.fingerprint,
+            signal.detail,
             now_rfc3339()
         ],
     );
@@ -135,16 +136,24 @@ pub(super) fn task_had_rework_or_failure(store: &EventStore, task_id: &str) -> b
     count > 0
 }
 
+pub(super) enum RouteOutcome {
+    Merged { first_pass: bool },
+    Rework,
+    Failed,
+}
+
 pub(super) fn upsert_route_stat(
     store: &EventStore,
     project_id: &str,
     scope: &str,
     adapter: &str,
-    merged: i64,
-    first_pass: i64,
-    rework: i64,
-    failed: i64,
+    outcome: RouteOutcome,
 ) {
+    let (merged, first_pass, rework, failed) = match outcome {
+        RouteOutcome::Merged { first_pass } => (1, i64::from(first_pass), 0, 0),
+        RouteOutcome::Rework => (0, 0, 1, 0),
+        RouteOutcome::Failed => (0, 0, 0, 1),
+    };
     let _ = store.conn().execute(
         "INSERT INTO agent_route_stats
          (project_id, scope_tag, adapter_kind, merged_count, first_pass_count, rework_count, failed_count, updated_at)
@@ -187,7 +196,11 @@ pub(super) fn query_route_stat(
         .flatten()
 }
 
-pub(super) fn query_top_pitfalls(store: &EventStore, project_id: &str, limit: usize) -> Vec<String> {
+pub(super) fn query_top_pitfalls(
+    store: &EventStore,
+    project_id: &str,
+    limit: usize,
+) -> Vec<String> {
     let conn = store.conn();
     let Ok(mut stmt) = conn.prepare(
         "SELECT pattern FROM harness_rules
@@ -276,7 +289,10 @@ pub fn create_harness_proposal(
     })
 }
 
-pub fn list_harness_rules(store: &EventStore, project_id: &str) -> Result<Vec<HarnessRule>, String> {
+pub fn list_harness_rules(
+    store: &EventStore,
+    project_id: &str,
+) -> Result<Vec<HarnessRule>, String> {
     let sql = format!(
         "SELECT {RULE_COLS} FROM harness_rules
          WHERE project_id = ?1
@@ -447,7 +463,11 @@ pub fn create_harness_rule(
     );
     store
         .conn()
-        .query_row(&sql, params![input.project_id, kind, pattern], rule_from_row)
+        .query_row(
+            &sql,
+            params![input.project_id, kind, pattern],
+            rule_from_row,
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -518,7 +538,10 @@ pub fn resolve_harness_proposal(
     get_proposal(store, proposal_id)
 }
 
-pub fn load_learned_guard_rules(store: &EventStore, project_id: &str) -> (Vec<String>, Vec<String>) {
+pub fn load_learned_guard_rules(
+    store: &EventStore,
+    project_id: &str,
+) -> (Vec<String>, Vec<String>) {
     let conn = store.conn();
     let Ok(mut stmt) = conn.prepare(
         "SELECT kind, pattern FROM harness_rules
@@ -580,6 +603,7 @@ pub fn export_harness_file(store: &EventStore, project_id: &str) -> Result<Strin
     let dir = repo.root.join(".kerb");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 .kerb 目录失败: {e}"))?;
     let path = dir.join("harness.json");
-    std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("写入 harness.json 失败: {e}"))?;
+    std::fs::write(&path, format!("{text}\n"))
+        .map_err(|e| format!("写入 harness.json 失败: {e}"))?;
     Ok(path.to_string_lossy().to_string())
 }

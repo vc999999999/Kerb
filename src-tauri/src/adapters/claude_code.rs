@@ -2,29 +2,27 @@
 //! Maps tool_use/tool_result/result stream events onto Kerb's unified HarnessEvent bus
 //! with Shadow Checkpoints, QuotaTracker circuit breakers, and Vault Guard risk interception.
 
+use super::{
+    emit_event, process,
+    turn::{self, SessionAnchor},
+};
 use crate::adapters::opencode_acp::AcpSpawnConfig;
 use crate::adapters::{
     emit_quota_breach_card, resolve_named_binary, AdapterCapabilities, AdapterRunContext,
     AgentAdapter, TurnOutcome,
 };
-use crate::attention::evaluate_toast;
-use crate::coordinator;
 use crate::event_hub::EventHub;
-use crate::protocol::{
-    new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task,
-};
-use crate::quota::{self, QuotaBreach, QuotaLimits, QuotaTracker};
+use crate::protocol::{new_id, EventKind, EventSource, GlobalSettings, NewEvent, Task};
+use crate::quota::{self, QuotaBreach};
 use crate::security::{sandbox, vault_guard};
 use crate::store::EventStore;
-use crate::worktree;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 pub struct ClaudeCodeAdapter;
@@ -65,7 +63,12 @@ impl AgentAdapter for ClaudeCodeAdapter {
             false,
             settings.macos_sandbox_enabled,
         );
-        match settings.permission_policy.trim().to_ascii_lowercase().as_str() {
+        match settings
+            .permission_policy
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "strict" => {}
             "bypass" => {
                 if let Some(pos) = cfg.args.iter().position(|a| a == "--") {
@@ -145,18 +148,6 @@ pub fn build_claude_spawn(
     }
 }
 
-fn emit_event(store: &EventStore, hub: &EventHub, new_ev: NewEvent) {
-    if let Ok((event, task)) = store.append_event(new_ev) {
-        let toast = evaluate_toast(&event, task.as_ref());
-        hub.publish(HubEnvelope {
-            event: event.clone(),
-            task: task.clone(),
-            toast,
-        });
-        coordinator::report_task_transition(store, hub, &event, task.as_ref());
-    }
-}
-
 fn emit_guard_card(store: &EventStore, hub: &EventHub, task: &Task, risk: &vault_guard::VaultRisk) {
     let is_data_guard = risk.category == "data_guard";
     let summary = format!(
@@ -230,83 +221,25 @@ pub async fn run_claude_turn_with_gate(
     verify_rework_remaining: u8,
     verify_rework_round: u8,
 ) -> Result<TurnOutcome, String> {
-    if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
-        let existing = store.list_checkpoints(&task.id).unwrap_or_default();
-        let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
-        let cp_id = new_id();
-        if let Ok(snap) = worktree::checkpoint::capture_shadow_checkpoint(
-            &spawn.cwd,
-            &task.id,
-            &cp_id,
-            prev_oid.as_deref(),
-        ) {
-            if prev_oid.as_deref() != Some(snap.git_tree_oid.as_str()) {
-                emit_event(
-                    &store,
-                    &hub,
-                    NewEvent {
-                        task_id: Some(task.id.clone()),
-                        project_id: task.project_id.clone(),
-                        source: EventSource::Harness,
-                        kind: EventKind::CheckpointCreated,
-                        payload: json!({
-                            "checkpoint_id": cp_id,
-                            "sequence_num": (existing.len() + 1) as i64,
-                            "label": "开始修改前",
-                            "git_tree_oid": snap.git_tree_oid,
-                            "session_anchor": task.session_id.clone(),
-                            "changed_files_count": snap.changed_files_count,
-                            "disk_delta_bytes": snap.disk_delta_bytes
-                        }),
-                    },
-                );
-            }
-        }
-    }
-
-    let baseline = worktree::estimate_dir_bytes(&spawn.cwd, 6);
-    let mut quota = QuotaTracker::new(
-        QuotaLimits {
-            disk_limit_bytes: task.quota_disk_limit_bytes,
-            command_timeout_secs: task.quota_timeout_secs,
-            max_consecutive_errors: task.quota_max_errors,
-        },
-        baseline,
+    turn::capture_checkpoint(
+        &store,
+        &hub,
+        &task,
+        &spawn.cwd,
+        "开始修改前",
+        SessionAnchor::Current,
     );
 
-    let mut cmd = Command::new(&spawn.program);
-    cmd.args(&spawn.args)
-        .current_dir(&spawn.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in &spawn.env {
-        cmd.env(k, v);
-    }
+    let mut quota = turn::quota_tracker(&task, &spawn.cwd);
 
-    let mut child = super::process::ManagedChild::spawn(&mut cmd).map_err(|e| {
-        let msg = format!("启动 Claude Code 子进程失败 ({}): {e}", spawn.program.display());
-        emit_event(
-            &store,
-            &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Harness,
-                kind: EventKind::Error,
-                payload: json!({
-                    "card_id": new_id(),
-                    "kind": "error",
-                    "summary": msg,
-                    "context_preview": "",
-                    "actions": [{ "id": "dismiss", "label": "知道了", "key": "N", "style": "ghost" }]
-                }),
-            },
-        );
-        msg
-    })?;
-
+    let mut child = turn::spawn_cli(
+        &store,
+        &hub,
+        &task,
+        &spawn,
+        Stdio::null(),
+        "启动 Claude Code 子进程失败",
+    )?;
     let stdout = child
         .stdout
         .take()
@@ -316,19 +249,7 @@ pub async fn run_claude_turn_with_gate(
         .take()
         .ok_or("failed to capture claude stderr")?;
 
-    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let stderr_bg = stderr_tail.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(mut q) = stderr_bg.lock() {
-                if q.len() >= 20 {
-                    q.pop_front();
-                }
-                q.push_back(line);
-            }
-        }
-    });
+    let stderr_tail = process::capture_stderr(stderr);
 
     let mut lines = BufReader::new(stdout).lines();
     let mut saw_result = false;
@@ -348,34 +269,8 @@ pub async fn run_claude_turn_with_gate(
     monitor_tick.tick().await;
     let mut tick_count: u64 = 0;
 
-    let flush_batch = |items: &mut Vec<Value>| {
-        if items.is_empty() {
-            return;
-        }
-        let count = items.len();
-        let total_ms: i64 = items
-            .iter()
-            .filter_map(|it| it.get("duration_ms").and_then(Value::as_i64))
-            .sum();
-        let taken = std::mem::take(items);
-        emit_event(
-            &store,
-            &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Other("adapter:claude_code".to_string()),
-                kind: EventKind::ToolCallBatch,
-                payload: json!({
-                    "count": count,
-                    "label": format!("{count:02} TOOLS · claude"),
-                    "duration_ms": total_ms,
-                    "summary": format!("claude tool_use×{count}"),
-                    "items": taken
-                }),
-            },
-        );
-    };
+    let flush_batch =
+        |items: &mut Vec<Value>| turn::ToolBatch::Claude.flush(&store, &hub, &task, items);
 
     loop {
         let next = tokio::select! {
@@ -647,39 +542,14 @@ pub async fn run_claude_turn_with_gate(
         return Err("Claude Code 输出提前结束，未收到明确完成结果".into());
     }
     if ok {
-        if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
-            let existing = store.list_checkpoints(&task.id).unwrap_or_default();
-            let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
-            let cp_id = new_id();
-            if let Ok(snap) = worktree::checkpoint::capture_shadow_checkpoint(
-                &spawn.cwd,
-                &task.id,
-                &cp_id,
-                prev_oid.as_deref(),
-            ) {
-                if prev_oid.as_deref() != Some(snap.git_tree_oid.as_str()) {
-                    emit_event(
-                        &store,
-                        &hub,
-                        NewEvent {
-                            task_id: Some(task.id.clone()),
-                            project_id: task.project_id.clone(),
-                            source: EventSource::Harness,
-                            kind: EventKind::CheckpointCreated,
-                            payload: json!({
-                                "checkpoint_id": cp_id,
-                                "sequence_num": (existing.len() + 1) as i64,
-                                "label": "本轮修改完成",
-                                "git_tree_oid": snap.git_tree_oid,
-                                "session_anchor": task.session_id.clone(),
-                                "changed_files_count": snap.changed_files_count,
-                                "disk_delta_bytes": snap.disk_delta_bytes
-                            }),
-                        },
-                    );
-                }
-            }
-        }
+        turn::capture_checkpoint(
+            &store,
+            &hub,
+            &task,
+            &spawn.cwd,
+            "本轮修改完成",
+            SessionAnchor::Current,
+        );
 
         crate::harness::verify_gate::complete_turn_or_rework(
             &store,
@@ -692,44 +562,19 @@ pub async fn run_claude_turn_with_gate(
         )
         .await
     } else {
-        let mut stderr_str = stderr_tail
-            .lock()
-            .map(|q| q.iter().cloned().collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
-        if !assistant_text.trim().is_empty() {
-            if !stderr_str.is_empty() {
-                stderr_str.push('\n');
-            }
-            stderr_str.push_str(assistant_text.trim());
-        }
         let headline = if result_is_error {
             "Claude Code 执行返回错误。"
         } else {
             "Claude Code 异常退出。"
         };
-        let (summary, excerpt) =
-            coordinator::summarizer::summarize_failure(headline, &stderr_str, &[]);
-        emit_event(
+        Err(turn::report_failure(
             &store,
             &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Harness,
-                kind: EventKind::Error,
-                payload: json!({
-                    "card_id": new_id(),
-                    "kind": "error",
-                    "summary": summary,
-                    "context_preview": excerpt,
-                    "actions": [
-                        { "id": "retry", "label": "重试", "key": "Y", "style": "primary" },
-                        { "id": "dismiss", "label": "暂缓", "key": "N", "style": "ghost" }
-                    ]
-                }),
-            },
-        );
-        Err(summary)
+            &task,
+            headline,
+            &stderr_tail,
+            &assistant_text,
+        ))
     }
 }
 
@@ -739,6 +584,7 @@ mod tests {
     use crate::adapters::runtime::RuntimeManager;
     use crate::protocol::TaskState;
     use crate::quota::DEFAULT_DISK_LIMIT_BYTES;
+    use crate::worktree;
     use std::process::Command as StdCommand;
     use std::time::Duration;
 

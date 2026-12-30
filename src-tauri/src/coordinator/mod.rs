@@ -194,9 +194,7 @@ fn build_plan_preview(
                             idx,
                         )
                     } else {
-                        crate::harness::dna::resolve_routed_adapter(
-                            st, proj, settings, &body, None,
-                        )
+                        crate::harness::dna::resolve_routed_adapter(st, proj, settings, &body, None)
                     }
                     .to_string(),
                 ),
@@ -387,8 +385,7 @@ pub async fn try_llm_plan_preview(
             .and_then(|v| v.as_str())
             .map(normalize_adapter_kind)
             .filter(|k| {
-                squad_pool.is_empty()
-                    || squad_pool.iter().any(|p| normalize_adapter_kind(p) == *k)
+                squad_pool.is_empty() || squad_pool.iter().any(|p| normalize_adapter_kind(p) == *k)
             });
         let assigned = requested_adapter.unwrap_or_else(|| {
             if !squad_pool.is_empty() {
@@ -806,6 +803,16 @@ fn publish_coord_msg(
     }
 }
 
+fn publish_user_message(store: &EventStore, hub: &EventHub, project_id: &str, text: &str) {
+    publish_coord_msg(
+        store,
+        hub,
+        project_id,
+        EventSource::User,
+        json!({ "role": "user", "text": text }),
+    );
+}
+
 pub fn build_prompt_with_instructions(instructions: &str, task_prompt: &str) -> String {
     let trimmed = instructions.trim();
     if trimmed.is_empty() {
@@ -921,6 +928,38 @@ fn spec_to_plan_item(spec: brain::LeadTaskSpec, settings: &GlobalSettings) -> Pl
     }
 }
 
+fn build_squad_dispatch_items(
+    store: &EventStore,
+    project: &Project,
+    settings: &GlobalSettings,
+    parts: Vec<String>,
+    squad_pool: &[String],
+) -> Vec<PlanTaskItem> {
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            let (tpl, body) = templates::parse_template_prefix(&raw);
+            let (disk_mb, timeout_secs, max_errors) =
+                templates::effective_limits(tpl.as_ref(), settings);
+            let assigned = crate::harness::dna::choose_adapter_from_pool(
+                store, project, settings, &body, "", squad_pool, idx,
+            );
+            PlanTaskItem {
+                id: new_id(),
+                title: body.chars().take(28).collect(),
+                prompt: body,
+                template: tpl.map(|t| t.id),
+                adapter_kind: Some(assigned.to_string()),
+                scope_hint: String::new(),
+                disk_limit_mb: disk_mb,
+                timeout_secs,
+                max_errors,
+            }
+        })
+        .collect()
+}
+
 pub async fn handle_coordinator_chat_async(
     store: &EventStore,
     hub: &EventHub,
@@ -963,13 +1002,7 @@ pub async fn handle_coordinator_chat_with_squad(
         if let Some(decision) = brain::lead_decide(store, &project, trimmed).await {
             match decision {
                 brain::LeadDecision::Reply { text } => {
-                    publish_coord_msg(
-                        store,
-                        hub,
-                        project_id,
-                        EventSource::User,
-                        json!({ "role": "user", "text": trimmed }),
-                    );
+                    publish_user_message(store, hub, project_id, trimmed);
                     publish_coord_msg(
                         store,
                         hub,
@@ -984,13 +1017,7 @@ pub async fn handle_coordinator_chat_with_squad(
                     tasks,
                     conflict_notes,
                 } => {
-                    publish_coord_msg(
-                        store,
-                        hub,
-                        project_id,
-                        EventSource::User,
-                        json!({ "role": "user", "text": trimmed }),
-                    );
+                    publish_user_message(store, hub, project_id, trimmed);
                     let items: Vec<PlanTaskItem> = tasks
                         .into_iter()
                         .map(|s| spec_to_plan_item(s, &settings))
@@ -1015,13 +1042,7 @@ pub async fn handle_coordinator_chat_with_squad(
                     return Ok(CoordinatorReply::Plan { plan });
                 }
                 brain::LeadDecision::Dispatch { reply, tasks } => {
-                    publish_coord_msg(
-                        store,
-                        hub,
-                        project_id,
-                        EventSource::User,
-                        json!({ "role": "user", "text": trimmed }),
-                    );
+                    publish_user_message(store, hub, project_id, trimmed);
                     let items: Vec<PlanTaskItem> = tasks
                         .into_iter()
                         .map(|s| spec_to_plan_item(s, &settings))
@@ -1051,13 +1072,7 @@ pub async fn handle_coordinator_chat_with_squad(
                             && !target.state.is_hidden_archive()
                             && !runtime.is_task_running(&task_id)
                         {
-                            publish_coord_msg(
-                                store,
-                                hub,
-                                project_id,
-                                EventSource::User,
-                                json!({ "role": "user", "text": trimmed }),
-                            );
+                            publish_user_message(store, hub, project_id, trimmed);
                             if let Ok((ev, updated)) = store.append_event(NewEvent {
                                 task_id: Some(task_id.clone()),
                                 project_id: project_id.to_string(),
@@ -1123,68 +1138,30 @@ pub async fn handle_coordinator_chat_with_squad(
     }
 
     if let CoordinatorAction::PlanRequest(raw_prompt) = action {
-        publish_coord_msg(
-            store,
-            hub,
-            project_id,
-            EventSource::User,
-            json!({ "role": "user", "text": raw_prompt.trim() }),
-        );
+        publish_user_message(store, hub, project_id, raw_prompt.trim());
         let repo_root = worktree::expand_tilde(&project.repo_path);
-        let plan =
-            match try_llm_plan_preview(&project, store, &raw_prompt, &settings, &squad_pool).await {
-                Some(p) => p,
-                None => build_plan_preview(
-                    Some(store),
-                    Some(project_id),
-                    &repo_root,
-                    &raw_prompt,
-                    &settings,
-                    &squad_pool,
-                ),
-            };
+        let plan = match try_llm_plan_preview(&project, store, &raw_prompt, &settings, &squad_pool)
+            .await
+        {
+            Some(p) => p,
+            None => build_plan_preview(
+                Some(store),
+                Some(project_id),
+                &repo_root,
+                &raw_prompt,
+                &settings,
+                &squad_pool,
+            ),
+        };
         publish_plan_proposed(store, hub, project_id, &plan);
         return Ok(CoordinatorReply::Plan { plan });
     }
 
     if let CoordinatorAction::DispatchTasks(parts) = action {
         if !squad_pool.is_empty() {
-            publish_coord_msg(
-                store,
-                hub,
-                project_id,
-                EventSource::User,
-                json!({ "role": "user", "text": trimmed }),
-            );
-            let plan_items: Vec<PlanTaskItem> = parts
-                .into_iter()
-                .enumerate()
-                .map(|(idx, raw)| {
-                    let (tpl, body) = templates::parse_template_prefix(&raw);
-                    let (disk_mb, timeout_secs, max_errors) =
-                        templates::effective_limits(tpl.as_ref(), &settings);
-                    let assigned = crate::harness::dna::choose_adapter_from_pool(
-                        store,
-                        &project,
-                        &settings,
-                        &body,
-                        "",
-                        &squad_pool,
-                        idx,
-                    );
-                    PlanTaskItem {
-                        id: new_id(),
-                        title: body.chars().take(28).collect(),
-                        prompt: body,
-                        template: tpl.map(|t| t.id),
-                        adapter_kind: Some(assigned.to_string()),
-                        scope_hint: String::new(),
-                        disk_limit_mb: disk_mb,
-                        timeout_secs,
-                        max_errors,
-                    }
-                })
-                .collect();
+            publish_user_message(store, hub, project_id, trimmed);
+            let plan_items =
+                build_squad_dispatch_items(store, &project, &settings, parts, &squad_pool);
             let tasks = dispatch_plan_items_inner::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
                 store,
                 hub,
@@ -1228,13 +1205,7 @@ where
 
     match classify_and_split_input(message) {
         CoordinatorAction::StatusQuery => {
-            publish_coord_msg(
-                store,
-                hub,
-                project_id,
-                EventSource::User,
-                json!({ "role": "user", "text": message.trim() }),
-            );
+            publish_user_message(store, hub, project_id, message.trim());
             let summary = build_status_summary(store, project_id);
             publish_coord_msg(
                 store,
@@ -1246,13 +1217,7 @@ where
             Ok(Vec::new())
         }
         CoordinatorAction::PlanRequest(raw_prompt) => {
-            publish_coord_msg(
-                store,
-                hub,
-                project_id,
-                EventSource::User,
-                json!({ "role": "user", "text": raw_prompt.trim() }),
-            );
+            publish_user_message(store, hub, project_id, raw_prompt.trim());
             let repo_root = worktree::expand_tilde(&project.repo_path);
             let plan = build_plan_preview(
                 Some(store),
@@ -1266,13 +1231,7 @@ where
             Ok(Vec::new())
         }
         CoordinatorAction::DispatchTasks(items) => {
-            publish_coord_msg(
-                store,
-                hub,
-                project_id,
-                EventSource::User,
-                json!({ "role": "user", "text": message.trim() }),
-            );
+            publish_user_message(store, hub, project_id, message.trim());
             let plan_items: Vec<PlanTaskItem> = items
                 .into_iter()
                 .map(|raw| {
@@ -1308,7 +1267,17 @@ pub fn dispatch_plan_items<F>(
 where
     F: Fn(&Task, usize) -> Option<AcpSpawnConfig>,
 {
-    dispatch_plan_items_inner(store, hub, runtime, project_id, items, spawn_factory, None, None, &[])
+    dispatch_plan_items_inner(
+        store,
+        hub,
+        runtime,
+        project_id,
+        items,
+        spawn_factory,
+        None,
+        None,
+        &[],
+    )
 }
 
 pub fn dispatch_plan_items_with_adapter<F>(
@@ -1396,7 +1365,8 @@ where
         {
             return Err("工作目录或当前分支与项目绑定不一致".into());
         }
-        if spawn_factory.is_none() && !is_adapter_binary_available(default_adapter_kind, &settings) {
+        if spawn_factory.is_none() && !is_adapter_binary_available(default_adapter_kind, &settings)
+        {
             return Err(format!(
                 "未找到可执行的 {default_adapter_kind} CLI，请检查全局设置"
             ));
@@ -1641,10 +1611,19 @@ mod tests {
 
     #[test]
     fn parse_multi_task_dispatch_and_status_query() {
-        for input in ["/brief 统计订单、退款和净收入","/data 统计 GMV，同时给出近七天分渠道退款数量趋势"]{
-            assert_eq!(classify_and_split_input(input),CoordinatorAction::DispatchTasks(vec![input.into()]));
+        for input in [
+            "/brief 统计订单、退款和净收入",
+            "/data 统计 GMV，同时给出近七天分渠道退款数量趋势",
+        ] {
+            assert_eq!(
+                classify_and_split_input(input),
+                CoordinatorAction::DispatchTasks(vec![input.into()])
+            );
         }
-        assert_eq!(classify_and_split_input("/data 并行：查订单；查退款"), CoordinatorAction::DispatchTasks(vec!["/data 查订单".into(),"/data 查退款".into()]));
+        assert_eq!(
+            classify_and_split_input("/data 并行：查订单；查退款"),
+            CoordinatorAction::DispatchTasks(vec!["/data 查订单".into(), "/data 查退款".into()])
+        );
         assert_eq!(
             classify_and_split_input("查进度"),
             CoordinatorAction::StatusQuery
@@ -2038,7 +2017,12 @@ rl.on("line", (line) => {
         let hub = Arc::new(EventHub::new(32));
         let runtime = RuntimeManager::new(store.clone(), hub.clone());
         let proj = store
-            .create_project("data-folder", canon.to_str().unwrap(), "local", DEFAULT_INSTRUCTIONS)
+            .create_project(
+                "data-folder",
+                canon.to_str().unwrap(),
+                "local",
+                DEFAULT_INSTRUCTIONS,
+            )
             .unwrap();
         let item = PlanTaskItem {
             id: new_id(),
@@ -2076,7 +2060,10 @@ rl.on("line", (line) => {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!runtime.is_task_running(&created[0].id));
-        assert_eq!(store.get_task(&created[0].id).unwrap().state, TaskState::Done);
+        assert_eq!(
+            store.get_task(&created[0].id).unwrap().state,
+            TaskState::Done
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

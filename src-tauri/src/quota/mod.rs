@@ -380,7 +380,7 @@ mod tests {
             },
             0,
         );
-        tracker.on_tool_start("build","cargo test");
+        tracker.on_tool_start("build", "cargo test");
         tracker.on_command_start("sql-1", "psql SELECT * FROM orders");
         std::thread::sleep(Duration::from_millis(1050));
         let first = tracker

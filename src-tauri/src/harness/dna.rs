@@ -14,13 +14,12 @@ pub use super::store::{
 
 use super::store::{
     count_friction, has_rule_or_proposal, insert_friction_row, query_route_pref, query_route_stat,
-    query_top_pitfalls, task_had_rework_or_failure, upsert_route_stat,
+    query_top_pitfalls, task_had_rework_or_failure, upsert_route_stat, FrictionSignal,
+    RouteOutcome,
 };
 use crate::adapters::normalize_adapter_kind;
 use crate::coordinator;
-use crate::protocol::{
-    EventKind, GlobalSettings, HarnessProposalCreateInput, Project, Task,
-};
+use crate::protocol::{EventKind, GlobalSettings, HarnessProposalCreateInput, Project, Task};
 use crate::store::EventStore;
 use serde_json::Value;
 
@@ -41,66 +40,48 @@ pub fn record_friction(
         return;
     }
     let clean_detail = truncate_chars(detail, 400);
-    insert_friction_row(
-        store,
+    let signal = FrictionSignal {
         project_id,
         task_id,
         kind,
         adapter_kind,
         scope_tag,
-        &fp,
-        &clean_detail,
-    );
-    distill_proposals_for_signal(store, project_id, kind, &fp, &clean_detail);
+        fingerprint: &fp,
+        detail: &clean_detail,
+    };
+    insert_friction_row(store, &signal);
+    distill_proposals_for_signal(store, &signal);
 }
 
-fn maybe_propose(
-    store: &EventStore,
-    project_id: &str,
-    kind: &str,
-    pattern: &str,
-    value: String,
-    title: String,
-    rationale: String,
-    evidence_count: i64,
-) {
-    if has_rule_or_proposal(store, project_id, kind, pattern) {
-        return;
+fn maybe_propose(store: &EventStore, input: HarnessProposalCreateInput) {
+    if !has_rule_or_proposal(store, &input.project_id, &input.kind, &input.pattern) {
+        let _ = create_harness_proposal(store, input);
     }
-    let _ = create_harness_proposal(
-        store,
-        HarnessProposalCreateInput {
-            project_id: project_id.to_string(),
-            kind: kind.to_string(),
-            pattern: pattern.to_string(),
-            value,
-            title,
-            rationale,
-            evidence_count: Some(evidence_count),
-        },
-    );
 }
 
-fn distill_proposals_for_signal(
-    store: &EventStore,
-    project_id: &str,
-    kind: &str,
-    fingerprint: &str,
-    detail: &str,
-) {
+fn distill_proposals_for_signal(store: &EventStore, signal: &FrictionSignal<'_>) {
+    let FrictionSignal {
+        project_id,
+        kind,
+        fingerprint,
+        detail,
+        ..
+    } = *signal;
     match kind {
         "permission_approved" if !is_safety_floor_pattern(fingerprint) => {
             let count = count_friction(store, project_id, kind, fingerprint);
             if count >= 3 {
                 maybe_propose(
                     store,
-                    project_id,
-                    "guard_allow",
-                    fingerprint,
-                    format!("Approved {count}x"),
-                    format!("Auto-allow `{fingerprint}`"),
-                    format!("Manually approved {count} times in this workspace"),
-                    count,
+                    HarnessProposalCreateInput {
+                        project_id: project_id.to_string(),
+                        kind: "guard_allow".into(),
+                        pattern: fingerprint.to_string(),
+                        value: format!("Approved {count}x"),
+                        title: format!("Auto-allow `{fingerprint}`"),
+                        rationale: format!("Manually approved {count} times in this workspace"),
+                        evidence_count: Some(count),
+                    },
                 );
             }
         }
@@ -109,32 +90,43 @@ fn distill_proposals_for_signal(
             if count >= 2 {
                 maybe_propose(
                     store,
-                    project_id,
-                    "guard_deny",
-                    fingerprint,
-                    format!("Rejected {count}x"),
-                    format!("Auto-deny `{fingerprint}`"),
-                    format!("Manually rejected {count} times in this workspace"),
-                    count,
+                    HarnessProposalCreateInput {
+                        project_id: project_id.to_string(),
+                        kind: "guard_deny".into(),
+                        pattern: fingerprint.to_string(),
+                        value: format!("Rejected {count}x"),
+                        title: format!("Auto-deny `{fingerprint}`"),
+                        rationale: format!("Manually rejected {count} times in this workspace"),
+                        evidence_count: Some(count),
+                    },
                 );
             }
         }
         "error_hit" | "verify_failed" => {
             let count = count_friction(store, project_id, kind, fingerprint);
             let rule_text = truncate_chars(
-                if detail.trim().is_empty() { fingerprint } else { detail },
+                if detail.trim().is_empty() {
+                    fingerprint
+                } else {
+                    detail
+                },
                 120,
             );
             if count >= 2 && rule_text.chars().count() >= 4 {
                 maybe_propose(
                     store,
-                    project_id,
-                    "pitfall",
-                    &rule_text,
-                    format!("Observed {count}x ({kind})"),
-                    format!("Avoid: {}", truncate_chars(&rule_text, 48)),
-                    format!("Repeated {kind} ({count}×): {}", truncate_chars(fingerprint, 80)),
-                    count,
+                    HarnessProposalCreateInput {
+                        project_id: project_id.to_string(),
+                        kind: "pitfall".into(),
+                        pattern: rule_text.clone(),
+                        value: format!("Observed {count}x ({kind})"),
+                        title: format!("Avoid: {}", truncate_chars(&rule_text, 48)),
+                        rationale: format!(
+                            "Repeated {kind} ({count}×): {}",
+                            truncate_chars(fingerprint, 80)
+                        ),
+                        evidence_count: Some(count),
+                    },
                 );
             }
         }
@@ -144,13 +136,15 @@ fn distill_proposals_for_signal(
                 let count = count_friction(store, project_id, kind, fingerprint).max(1);
                 maybe_propose(
                     store,
-                    project_id,
-                    "pitfall",
-                    &rule_text,
-                    "From review comment".to_string(),
-                    format!("Remember: {}", truncate_chars(&rule_text, 48)),
-                    format!("Reviewer requested correction ({count}×)"),
-                    count,
+                    HarnessProposalCreateInput {
+                        project_id: project_id.to_string(),
+                        kind: "pitfall".into(),
+                        pattern: rule_text.clone(),
+                        value: "From review comment".to_string(),
+                        title: format!("Remember: {}", truncate_chars(&rule_text, 48)),
+                        rationale: format!("Reviewer requested correction ({count}×)"),
+                        evidence_count: Some(count),
+                    },
                 );
             }
         }
@@ -168,13 +162,15 @@ pub fn record_task_outcome(
 ) {
     let scope = classify_scope(&task.title, changed_paths);
     let adapter = normalize_adapter_kind(&task.adapter_kind);
-    let (merged, first_pass, rework, failed) = match outcome {
-        "merged" => (1, i64::from(!task_had_rework_or_failure(store, &task.id)), 0, 0),
-        "rework" => (0, 0, 1, 0),
-        "failed" => (0, 0, 0, 1),
+    let result = match outcome {
+        "merged" => RouteOutcome::Merged {
+            first_pass: !task_had_rework_or_failure(store, &task.id),
+        },
+        "rework" => RouteOutcome::Rework,
+        "failed" => RouteOutcome::Failed,
         _ => return,
     };
-    upsert_route_stat(store, &task.project_id, &scope, adapter, merged, first_pass, rework, failed);
+    upsert_route_stat(store, &task.project_id, &scope, adapter, result);
 
     if outcome == "merged" {
         if let Some((total, fp)) = query_route_stat(store, &task.project_id, &scope, adapter) {
@@ -182,13 +178,15 @@ pub fn record_task_outcome(
                 let pct = (fp * 100) / total.max(1);
                 maybe_propose(
                     store,
-                    &task.project_id,
-                    "route_pref",
-                    &scope,
-                    adapter.to_string(),
-                    format!("Route `{scope}` → {adapter}"),
-                    format!("{fp}/{total} merged first-pass ({pct}%)"),
-                    total,
+                    HarnessProposalCreateInput {
+                        project_id: task.project_id.clone(),
+                        kind: "route_pref".into(),
+                        pattern: scope.to_string(),
+                        value: adapter.to_string(),
+                        title: format!("Route `{scope}` → {adapter}"),
+                        rationale: format!("{fp}/{total} merged first-pass ({pct}%)"),
+                        evidence_count: Some(total),
+                    },
                 );
             }
         }
@@ -279,7 +277,9 @@ pub fn record_merge_outcome(store: &EventStore, task: &Task) {
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|item| item.get("path").and_then(Value::as_str).map(String::from))
+                        .filter_map(|item| {
+                            item.get("path").and_then(Value::as_str).map(String::from)
+                        })
                         .collect()
                 })
         })
@@ -375,9 +375,11 @@ pub fn choose_adapter_from_pool(
         return valid[0];
     }
 
-    let hint_slice = (!scope_hint.trim().is_empty() && scope_hint != "自动探测")
-        .then(|| vec![scope_hint.to_string()])
-        .unwrap_or_default();
+    let hint_slice = if scope_hint.trim().is_empty() || scope_hint == "自动探测" {
+        Vec::new()
+    } else {
+        vec![scope_hint.to_string()]
+    };
     let scope = classify_scope(prompt, &hint_slice);
     let candidates: [&str; 2] = if scope == "general" {
         ["general", "general"]
@@ -446,7 +448,10 @@ mod tests {
             "cmd:rm_rf",
             "secret:.env",
         ] {
-            assert!(is_safety_floor_pattern(pat), "expected floor block for {pat}");
+            assert!(
+                is_safety_floor_pattern(pat),
+                "expected floor block for {pat}"
+            );
             assert!(create_harness_rule(
                 &store,
                 HarnessRuleCreateInput {
@@ -472,10 +477,21 @@ mod tests {
             )
             .is_err());
             for _ in 0..5 {
-                record_friction(&store, &proj.id, None, "permission_approved", "codex", "rust", pat, pat);
+                record_friction(
+                    &store,
+                    &proj.id,
+                    None,
+                    "permission_approved",
+                    "codex",
+                    "rust",
+                    pat,
+                    pat,
+                );
             }
         }
-        assert!(list_pending_proposals(&store, Some(&proj.id)).unwrap().is_empty());
+        assert!(list_pending_proposals(&store, Some(&proj.id))
+            .unwrap()
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -487,7 +503,16 @@ mod tests {
             .unwrap();
 
         for _ in 0..4 {
-            record_friction(&store, &proj.id, None, "permission_approved", "codex", "frontend", "pnpm test", "pnpm test --run");
+            record_friction(
+                &store,
+                &proj.id,
+                None,
+                "permission_approved",
+                "codex",
+                "frontend",
+                "pnpm test",
+                "pnpm test --run",
+            );
         }
         let allow_props: Vec<_> = list_pending_proposals(&store, Some(&proj.id))
             .unwrap()
@@ -497,11 +522,22 @@ mod tests {
         assert_eq!(allow_props.len(), 1);
         resolve_harness_proposal(&store, &allow_props[0].id, true).unwrap();
         let rules = vault_guard::GuardRules::load(&store, &proj.id).unwrap();
-        assert!(rules.matches_learned_allow(Some("pnpm test logging")).is_some());
+        assert!(rules
+            .matches_learned_allow(Some("pnpm test logging"))
+            .is_some());
         assert!(rules.matches_learned_allow(Some("rm -rf /")).is_none());
 
         for _ in 0..2 {
-            record_friction(&store, &proj.id, None, "permission_rejected", "codex", "frontend", "npm install", "npm install lodash");
+            record_friction(
+                &store,
+                &proj.id,
+                None,
+                "permission_rejected",
+                "codex",
+                "frontend",
+                "npm install",
+                "npm install lodash",
+            );
         }
         let deny_prop = list_pending_proposals(&store, Some(&proj.id))
             .unwrap()
@@ -510,12 +546,30 @@ mod tests {
             .expect("guard_deny proposal");
         resolve_harness_proposal(&store, &deny_prop.id, true).unwrap();
         let rules = vault_guard::GuardRules::load(&store, &proj.id).unwrap();
-        assert_eq!(rules.inspect("bash", Some("npm install foo"), &[], &dir).unwrap().category, "dna_deny");
+        assert_eq!(
+            rules
+                .inspect("bash", Some("npm install foo"), &[], &dir)
+                .unwrap()
+                .category,
+            "dna_deny"
+        );
 
         for _ in 0..2 {
-            record_friction(&store, &proj.id, None, "error_hit", "codex", "rust", "cargo lock", "Use cargo test --offline when registry unreachable");
+            record_friction(
+                &store,
+                &proj.id,
+                None,
+                "error_hit",
+                "codex",
+                "rust",
+                "cargo lock",
+                "Use cargo test --offline when registry unreachable",
+            );
         }
-        assert!(list_pending_proposals(&store, Some(&proj.id)).unwrap().iter().any(|p| p.kind == "pitfall"));
+        assert!(list_pending_proposals(&store, Some(&proj.id))
+            .unwrap()
+            .iter()
+            .any(|p| p.kind == "pitfall"));
 
         for i in 0..7 {
             create_harness_rule(
@@ -530,7 +584,12 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(format_pitfalls_for_prompt(&store, &proj.id, 5).lines().count(), 6);
+        assert_eq!(
+            format_pitfalls_for_prompt(&store, &proj.id, 5)
+                .lines()
+                .count(),
+            6
+        );
         let hit_sum: i64 = list_harness_rules(&store, &proj.id)
             .unwrap()
             .into_iter()
@@ -563,12 +622,21 @@ mod tests {
             .into_iter()
             .find(|p| p.kind == "route_pref")
             .expect("route_pref proposal");
-        assert_eq!((route_prop.pattern.as_str(), route_prop.value.as_str()), ("rust", "codex"));
+        assert_eq!(
+            (route_prop.pattern.as_str(), route_prop.value.as_str()),
+            ("rust", "codex")
+        );
         resolve_harness_proposal(&store, &route_prop.id, true).unwrap();
 
         let mut settings = store.get_global_settings();
         settings.default_adapter = "opencode".into();
-        let routed = resolve_routed_adapter(&store, &proj, &settings, "Fix src-tauri cargo compile error", None);
+        let routed = resolve_routed_adapter(
+            &store,
+            &proj,
+            &settings,
+            "Fix src-tauri cargo compile error",
+            None,
+        );
         if coordinator::is_adapter_binary_available("codex", &settings) {
             assert_eq!(routed, "codex");
         } else {
@@ -587,7 +655,11 @@ mod tests {
             .create_project("squad", dir.to_str().unwrap(), "main", "")
             .unwrap();
         let settings = store.get_global_settings();
-        let pool = vec!["codex".to_string(), "opencode".to_string(), "pi".to_string()];
+        let pool = vec![
+            "codex".to_string(),
+            "opencode".to_string(),
+            "pi".to_string(),
+        ];
 
         // Single-item pool short-circuits even in non-demo if present (or falls back cleanly)
         let solo = choose_adapter_from_pool(
@@ -605,18 +677,55 @@ mod tests {
 
         // In demo mode all pool adapters are treated as available for routing verification
         let demo_store = EventStore::demo().unwrap();
-        let demo_proj = demo_store.list_projects().unwrap().into_iter().next().unwrap();
+        let demo_proj = demo_store
+            .list_projects()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
         let ds = demo_store.get_global_settings();
 
         // Round-robin on neutral "general" scope when no route_pref/stats match
-        let r0 = choose_adapter_from_pool(&demo_store, &demo_proj, &ds, "refactor helper", "", &pool, 0);
-        let r1 = choose_adapter_from_pool(&demo_store, &demo_proj, &ds, "refactor helper", "", &pool, 1);
-        let r2 = choose_adapter_from_pool(&demo_store, &demo_proj, &ds, "refactor helper", "", &pool, 2);
+        let r0 = choose_adapter_from_pool(
+            &demo_store,
+            &demo_proj,
+            &ds,
+            "refactor helper",
+            "",
+            &pool,
+            0,
+        );
+        let r1 = choose_adapter_from_pool(
+            &demo_store,
+            &demo_proj,
+            &ds,
+            "refactor helper",
+            "",
+            &pool,
+            1,
+        );
+        let r2 = choose_adapter_from_pool(
+            &demo_store,
+            &demo_proj,
+            &ds,
+            "refactor helper",
+            "",
+            &pool,
+            2,
+        );
         assert_eq!((r0, r1, r2), ("codex", "opencode", "pi"));
 
         // Seeded route stats: frontend -> opencode (100% first-pass)
         assert_eq!(
-            choose_adapter_from_pool(&demo_store, &demo_proj, &ds, "polish button css", "", &pool, 0),
+            choose_adapter_from_pool(
+                &demo_store,
+                &demo_proj,
+                &ds,
+                "polish button css",
+                "",
+                &pool,
+                0
+            ),
             "opencode"
         );
 
@@ -633,7 +742,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            choose_adapter_from_pool(&demo_store, &demo_proj, &ds, "polish button css", "", &pool, 0),
+            choose_adapter_from_pool(
+                &demo_store,
+                &demo_proj,
+                &ds,
+                "polish button css",
+                "",
+                &pool,
+                0
+            ),
             "pi"
         );
 

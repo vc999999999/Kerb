@@ -8,6 +8,7 @@ import {
   projectName,
   setAppStore,
   showActionError,
+  togglePlanEditing,
 } from "../../store/appStore";
 import type { ExtendedPlanTaskItem } from "../../types/extensions";
 import type { PlanPreviewPayload } from "../../types/protocol";
@@ -58,15 +59,6 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
         if (!st.planDraft) return;
         st.planDraft.items = st.planDraft.items.filter((it) => it.id !== id);
         st.planDraft.selectedIds = st.planDraft.selectedIds.filter((x) => x !== id);
-      }),
-    );
-  };
-
-  const toggleEditing = () => {
-    setAppStore(
-      produce((st) => {
-        if (!st.planDraft) return;
-        st.planDraft.editing = !st.planDraft.editing;
       }),
     );
   };
@@ -192,7 +184,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
           <button
             type="button"
             class={`btn sm ${editing() ? "active-toggle" : ""}`}
-            onClick={toggleEditing}
+            onClick={togglePlanEditing}
           >
             <PhIcon name="pencil" size={13} class="ph-anim-tilt" />
             <span>{editing() ? t("Done Editing", "完成编辑") : t("Edit Plan", "编辑计划")}</span>

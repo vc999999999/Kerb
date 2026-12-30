@@ -43,8 +43,13 @@ fn send_request(payload: Value) -> Result<Value, String> {
     let path = sock_path();
     let mut stream = std::os::unix::net::UnixStream::connect(&path)
         .map_err(|e| format!("无法连接 Kerb 控制套接字 {}: {e}", path.display()))?;
-    let line = format!("{}\n", serde_json::to_string(&payload).map_err(|e| e.to_string())?);
-    stream.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+    let line = format!(
+        "{}\n",
+        serde_json::to_string(&payload).map_err(|e| e.to_string())?
+    );
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();

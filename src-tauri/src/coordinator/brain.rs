@@ -110,7 +110,10 @@ impl MagpieConfig {
 
 /// Parses strictly loopback `http://127.0.0.1[:port][/base]` or `http://localhost[:port][/base]`.
 fn parse_loopback_url(base_url: &str) -> Option<(String, u16, String)> {
-    let rest = base_url.trim().trim_end_matches('/').strip_prefix("http://")?;
+    let rest = base_url
+        .trim()
+        .trim_end_matches('/')
+        .strip_prefix("http://")?;
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -204,7 +207,12 @@ async fn post_chat_completion(
         "temperature": 0.2,
         "stream": false
     });
-    if let Some(effort) = cfg.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(effort) = cfg
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         payload["reasoning_effort"] = json!(effort);
     }
     let body_bytes = serde_json::to_vec(&payload).ok()?;
@@ -306,7 +314,12 @@ fn extract_json_object(raw: &str) -> Option<Value> {
 }
 
 fn normalize_template(raw: Option<&str>) -> Option<String> {
-    match raw?.trim().trim_start_matches('/').to_ascii_lowercase().as_str() {
+    match raw?
+        .trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "brief" | "data" | "bug" | "feat" | "refactor" | "test" => {
             Some(raw?.trim().trim_start_matches('/').to_ascii_lowercase())
         }
@@ -462,7 +475,11 @@ fn build_lead_context(store: &EventStore, project: &Project, user_message: &str)
                 .into_iter()
                 .rev()
                 .filter_map(|e| {
-                    let role = e.payload.get("role").and_then(Value::as_str).unwrap_or("bot");
+                    let role = e
+                        .payload
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("bot");
                     let text = e
                         .payload
                         .get("text")
@@ -518,7 +535,14 @@ pub async fn lead_decide(
     let cfg = MagpieConfig::load()?;
     let user_prompt = build_lead_context(store, project, user_message);
     let session = format!("kerb-lead-{}", project.id);
-    let raw = post_chat_completion(&cfg, &session, LEAD_SYSTEM_PROMPT, &user_prompt, TRIAGE_TIMEOUT_SECS).await?;
+    let raw = post_chat_completion(
+        &cfg,
+        &session,
+        LEAD_SYSTEM_PROMPT,
+        &user_prompt,
+        TRIAGE_TIMEOUT_SECS,
+    )
+    .await?;
     parse_lead_decision(&raw)
 }
 
@@ -560,9 +584,14 @@ pub async fn verify_worker_output(
         task.task_template.as_deref().unwrap_or("无")
     );
     let session = format!("kerb-review-{}", task.id);
-    let Some(raw) =
-        post_chat_completion(&cfg, &session, REVIEW_SYSTEM_PROMPT, &user_prompt, REVIEW_TIMEOUT_SECS)
-            .await
+    let Some(raw) = post_chat_completion(
+        &cfg,
+        &session,
+        REVIEW_SYSTEM_PROMPT,
+        &user_prompt,
+        REVIEW_TIMEOUT_SECS,
+    )
+    .await
     else {
         return fallback;
     };
@@ -635,8 +664,8 @@ mod tests {
             _ => panic!("expected Dispatch"),
         }
 
-        let r = parse_lead_decision(r#"{"action":"reply","reply":"dwd_orders 按 dt 分区。"}"#)
-            .unwrap();
+        let r =
+            parse_lead_decision(r#"{"action":"reply","reply":"dwd_orders 按 dt 分区。"}"#).unwrap();
         assert!(matches!(r, LeadDecision::Reply { .. }));
     }
 

@@ -1,3 +1,4 @@
+import { errorMessage } from "../utils/errors";
 import { Copy, Plus, X } from "lucide-solid";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { PhIcon } from "./ui/PhIcon";
@@ -37,7 +38,7 @@ export function HarnessDnaModal(props: { projectId: string | null; onClose: () =
     try {
       setSnap(await harnessApi.getDna(pid));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -62,7 +63,7 @@ export function HarnessDnaModal(props: { projectId: string | null; onClose: () =
         emitHarnessDnaChanged();
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       if (key) setBusyId(null);
     }
@@ -81,7 +82,7 @@ export function HarnessDnaModal(props: { projectId: string | null; onClose: () =
         emitHarnessDnaChanged();
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setBusyId(null);
     }

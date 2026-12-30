@@ -295,7 +295,10 @@ fn bounded_filter(expr: &Expr) -> bool {
 
 /// Only simple projections can use a small output cap as evidence of sampling.
 /// Unknown dialects, multiple statements and complex plans require review.
-fn detect_unbounded_sql_query(cmd: &str, strict_tables: &[String]) -> Option<(&'static str, String)> {
+fn detect_unbounded_sql_query(
+    cmd: &str,
+    strict_tables: &[String],
+) -> Option<(&'static str, String)> {
     let start = query_start(cmd)?;
     let mut prefix = cmd[..start].trim_end();
     let mut sql = &cmd[start..];
@@ -357,7 +360,10 @@ fn detect_unbounded_sql_query(cmd: &str, strict_tables: &[String]) -> Option<(&'
     {
         return risk;
     }
-    let table = name.to_string().replace(['`', '"'], "").to_ascii_lowercase();
+    let table = name
+        .to_string()
+        .replace(['`', '"'], "")
+        .to_ascii_lowercase();
     if table == "sqlite_master"
         || ["information_schema.", "pg_catalog.", "system."]
             .iter()
@@ -563,7 +569,7 @@ fn inspect_with_rules(
             }
         }
 
-        if let Some((rule_key, reason)) = detect_unbounded_sql_query(cmd,strict_tables) {
+        if let Some((rule_key, reason)) = detect_unbounded_sql_query(cmd, strict_tables) {
             return Some(VaultRisk {
                 rule_key: rule_key.to_string(),
                 category: "data_guard".to_string(),
@@ -894,29 +900,47 @@ mod tests {
         }
 
         // EXPLAIN followed by a second statement must still be blocked
-        assert!(
-            inspect_tool_call("bash", Some("EXPLAIN SELECT * FROM orders; SELECT * FROM orders"), &[], wt)
-                .is_some()
-        );
+        assert!(inspect_tool_call(
+            "bash",
+            Some("EXPLAIN SELECT * FROM orders; SELECT * FROM orders"),
+            &[],
+            wt
+        )
+        .is_some());
     }
 
     #[test]
     fn project_sql_guard_scopes_strict_sampling_limit_to_project_and_table() {
         let wt = Path::new("/tmp/kerb-wt/data-repo");
         let strict = vec!["orders".to_string()];
-        assert!(
-            inspect_with_rules("bash", Some("SELECT * FROM orders LIMIT 200"), &[], wt, &[], &strict)
-                .is_none()
-        );
-        assert!(
-            inspect_with_rules("bash", Some("SELECT * FROM orders LIMIT 201"), &[], wt, &[], &strict)
-                .is_some()
-        );
+        assert!(inspect_with_rules(
+            "bash",
+            Some("SELECT * FROM orders LIMIT 200"),
+            &[],
+            wt,
+            &[],
+            &strict
+        )
+        .is_none());
+        assert!(inspect_with_rules(
+            "bash",
+            Some("SELECT * FROM orders LIMIT 201"),
+            &[],
+            wt,
+            &[],
+            &strict
+        )
+        .is_some());
         // Other project without strict guard still allows LIMIT 500
-        assert!(
-            inspect_with_rules("bash", Some("SELECT * FROM orders LIMIT 500"), &[], wt, &[], &[])
-                .is_none()
-        );
+        assert!(inspect_with_rules(
+            "bash",
+            Some("SELECT * FROM orders LIMIT 500"),
+            &[],
+            wt,
+            &[],
+            &[]
+        )
+        .is_none());
         // Non-SQL command mentioning table name is never blocked
         assert!(
             inspect_with_rules("bash", Some("git status orders.txt"), &[], wt, &[], &strict)

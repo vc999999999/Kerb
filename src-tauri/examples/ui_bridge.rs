@@ -26,11 +26,7 @@ fn main() {
     let mut events = hub.subscribe();
     let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
     let app = mock_builder()
-        .manage(AppState {
-            store,
-            hub,
-            runtime,
-        })
+        .manage(AppState::new(store, hub, runtime))
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_state,
             commands::get_runtime_status,

@@ -134,8 +134,3 @@ export interface ExtendedPlanTaskItem {
   timeout_secs: number;
   max_errors: number;
 }
-
-export type SquadCoordinatorReply =
-  | { kind: "tasks"; tasks: unknown[] }
-  | { kind: "plan"; plan: unknown }
-  | { kind: "status" | "reply"; text: string };

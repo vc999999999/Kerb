@@ -1,11 +1,56 @@
 //! Reap the leader independently of its pipes. An inherited stdout in a grandchild
 //! must never keep an adapter alive after the CLI exits.
+use super::opencode_acp::AcpSpawnConfig;
+use std::{
+    collections::VecDeque,
+    process::Stdio,
+    sync::{Arc, Mutex},
+};
 use std::{io, process::ExitStatus, time::Duration};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::{
     process::{ChildStderr, ChildStdin, ChildStdout, Command},
     sync::oneshot,
     task::JoinHandle,
 };
+
+pub(super) fn adapter_command(spawn: &AcpSpawnConfig, stdin: Stdio) -> Command {
+    let mut cmd = Command::new(&spawn.program);
+    cmd.args(&spawn.args)
+        .current_dir(&spawn.cwd)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .envs(spawn.env.iter().map(|(name, value)| (name, value)));
+    cmd
+}
+
+pub(super) type StderrTail = Arc<Mutex<VecDeque<String>>>;
+
+pub(super) fn capture_stderr(stderr: ChildStderr) -> StderrTail {
+    const MAX_LINES: usize = 20;
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
+    let writer = Arc::clone(&tail);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(mut buffer) = writer.lock() {
+                if buffer.len() >= MAX_LINES {
+                    buffer.pop_front();
+                }
+                buffer.push_back(line);
+            }
+        }
+    });
+    tail
+}
+
+pub(super) fn read_stderr(buf: &Mutex<VecDeque<String>>) -> String {
+    buf.lock()
+        .map(|q| q.iter().cloned().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
+}
 
 #[cfg(unix)]
 struct ProcessGroup(i32);

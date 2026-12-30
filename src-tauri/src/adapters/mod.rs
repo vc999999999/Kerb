@@ -8,6 +8,7 @@ pub mod opencode_acp;
 pub mod pi_cli;
 mod process;
 pub mod runtime;
+mod turn;
 
 use crate::adapters::opencode_acp::AcpSpawnConfig;
 use crate::attention::evaluate_toast;
@@ -162,20 +163,28 @@ pub fn emit_quota_breach_card(
         }),
     };
 
-    if let Ok((event, updated)) = store.append_event(NewEvent {
-        task_id: Some(task.id.clone()),
-        project_id: task.project_id.clone(),
-        source: EventSource::Harness,
-        kind: EventKind::DecisionRequired,
-        payload,
-    }) {
-        let toast = evaluate_toast(&event, updated.as_ref());
+    emit_event(
+        store,
+        hub,
+        NewEvent {
+            task_id: Some(task.id.clone()),
+            project_id: task.project_id.clone(),
+            source: EventSource::Harness,
+            kind: EventKind::DecisionRequired,
+            payload,
+        },
+    );
+}
+
+fn emit_event(store: &EventStore, hub: &EventHub, new_ev: NewEvent) {
+    if let Ok((event, task)) = store.append_event(new_ev) {
+        let toast = evaluate_toast(&event, task.as_ref());
         hub.publish(HubEnvelope {
             event: event.clone(),
-            task: updated.clone(),
+            task: task.clone(),
             toast,
         });
-        coordinator::report_task_transition(store, hub, &event, updated.as_ref());
+        coordinator::report_task_transition(store, hub, &event, task.as_ref());
     }
 }
 

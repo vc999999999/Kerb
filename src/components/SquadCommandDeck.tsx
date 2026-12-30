@@ -1,18 +1,12 @@
+import { errorMessage } from "../utils/errors";
 import { AlertTriangle, Check, Layers } from "lucide-solid";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { PhIcon } from "./ui/PhIcon";
-import {
-  classifyPromptScope,
-  harnessApi,
-  loadSquadPool,
-  openHarnessDnaModal,
-  saveSquadPool,
-} from "../api/harness";
+import { harnessApi, openHarnessDnaModal } from "../api/harness";
 import { t } from "../i18n";
 import {
   appStore,
   bootstrapApp,
-  bumpRunningPulse,
   effectiveDispatchProject,
   isProjectLive,
   runningTasks,
@@ -20,19 +14,11 @@ import {
   setAppStore,
   toggleExpandCard,
 } from "../store/appStore";
-import type { AdapterKind, HarnessRule } from "../types/extensions";
-import type { PlanPreviewPayload, Task } from "../types/protocol";
-import { availableAdaptersForProject, SquadAgentPicker } from "./dna/SquadAgentPicker";
+import { buildDispatchMessage, SLASH_ITEMS } from "../utils/dispatch";
+import { createSquadSelection } from "./dna/createSquadSelection";
+import { SquadAgentPicker } from "./dna/SquadAgentPicker";
 import { agentDisplayName } from "./ui/AgentIcon";
 import { LaunchButton, type LaunchState } from "./ui/LaunchButton";
-
-const SLASH_ITEMS = [
-  { key: "bug", labelEn: "Bug Fix", labelZh: "修 Bug" },
-  { key: "feat", labelEn: "Feature", labelZh: "新功能" },
-  { key: "refactor", labelEn: "Refactor", labelZh: "重构" },
-  { key: "test", labelEn: "Tests", labelZh: "补测试" },
-  { key: "plan", labelEn: "Plan First", labelZh: "先出计划" },
-];
 
 export function SquadCommandDeck() {
   const [text, setText] = createSignal("");
@@ -42,8 +28,6 @@ export function SquadCommandDeck() {
   const [slashOpen, setSlashOpen] = createSignal(false);
   const [planMode, setPlanMode] = createSignal(false);
   const [tpl, setTpl] = createSignal<string | null>(null);
-  const [pool, setPool] = createSignal<AdapterKind[]>([]);
-  const [routeRules, setRouteRules] = createSignal<HarnessRule[]>([]);
   let textareaRef: HTMLTextAreaElement | undefined;
   let resetTimer: number | undefined;
 
@@ -51,44 +35,17 @@ export function SquadCommandDeck() {
     if (resetTimer !== undefined) window.clearTimeout(resetTimer);
   });
 
-  const targetProject = () => effectiveDispatchProject();
-
-  createEffect(() => {
-    const pid = targetProject()?.id;
-    if (!pid) return;
-    const avail = availableAdaptersForProject(pid);
-    setPool((cur) => {
-      const kept = (cur.length > 0 ? cur : loadSquadPool(pid)).filter((k) => avail.includes(k));
-      return kept.length > 0 ? kept : [avail[0]];
-    });
-  });
-
-  createEffect(() => {
-    const pid = targetProject()?.id;
-    if (!pid) return;
-    void harnessApi
-      .getDna(pid)
-      .then((s) => setRouteRules(s.rules.filter((r) => r.kind === "route_pref" && r.enabled)))
-      .catch(() => setRouteRules([]));
-  });
-
-  const handlePoolChange = (next: AdapterKind[]) => {
-    setPool(next);
-    const pid = targetProject()?.id;
-    if (pid) saveSquadPool(pid, next);
-  };
-
-  const matchedAgent = createMemo(() => {
-    if (pool().length < 2 || !routeRules().length) return null;
-    const scope = classifyPromptScope(text());
-    const found =
-      routeRules().find((r) => r.pattern === scope)?.value ??
-      routeRules().find((r) => r.pattern === "general")?.value ??
-      null;
-    return found && pool().includes(found as AdapterKind) ? (found as AdapterKind) : null;
-  });
-
+  const targetProject = effectiveDispatchProject;
+  const { pool, handlePoolChange, preferredAdapter } = createSquadSelection(
+    () => targetProject()?.id,
+  );
   const isSquadMode = () => pool().length >= 2;
+  const matchedAgent = createMemo(() => {
+    if (!isSquadMode()) return null;
+    const preferred = preferredAdapter(text());
+    return pool().find((adapter) => adapter === preferred) ?? null;
+  });
+
   const runCount = () => runningTasks().length;
   const slotCap = () => Math.max(4, runCount());
 
@@ -124,23 +81,19 @@ export function SquadCommandDeck() {
     setNoticeMsg(null);
     setSlashOpen(false);
     try {
-      const withTpl = tpl() && !trimmed.startsWith("/") ? `/${tpl()} ${trimmed}` : trimmed;
-      const msg =
-        planMode() && !/^\/plan(?:\s|:|：)/.test(withTpl) ? `/plan ${withTpl}` : withTpl;
-      const reply = await harnessApi.dispatchSquad(proj.id, msg, pool());
+      const message = buildDispatchMessage(trimmed, tpl(), planMode());
+      const reply = await harnessApi.dispatchSquad(proj.id, message, pool());
       if (reply.kind === "plan") {
-        setActivePlan(proj.id, reply.plan as PlanPreviewPayload);
+        setActivePlan(proj.id, reply.plan);
         setText("");
         setTpl(null);
         setPlanMode(false);
         autoResize();
       } else if (reply.kind === "tasks") {
-        const list = (reply.tasks ?? []) as Task[];
         setText("");
         setTpl(null);
-        bumpRunningPulse();
         autoResize();
-        if (list.length > 0 && appStore.mode === "live") {
+        if (reply.tasks?.length && appStore.mode === "live") {
           void bootstrapApp();
         }
       } else {
@@ -151,7 +104,7 @@ export function SquadCommandDeck() {
       setLaunchState("done");
       resetTimer = window.setTimeout(() => setLaunchState("idle"), 950);
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      setErrMsg(errorMessage(err));
       setLaunchState("idle");
     }
   };
@@ -313,7 +266,9 @@ export function SquadCommandDeck() {
                 {(ag) => (
                   <span class="squad-route-badge mono">
                     <PhIcon name="sparkle" size={12} />
-                    <span>{t("DNA", "DNA")} → {agentDisplayName(ag())}</span>
+                    <span>
+                      {t("DNA", "DNA")} → {agentDisplayName(ag())}
+                    </span>
                   </span>
                 )}
               </Show>
@@ -328,7 +283,9 @@ export function SquadCommandDeck() {
                   ? [t("Lead planning…", "总指挥拆解中…"), t("Assigning slots…", "分配槽位…")]
                   : [t("Launching…", "启动中…"), t("Preparing worktree…", "准备工作区…")]
               }
-              doneLabel={isSquadMode() ? t("Squad Deployed", "小队已出动") : t("Dispatched", "已派发")}
+              doneLabel={
+                isSquadMode() ? t("Squad Deployed", "小队已出动") : t("Dispatched", "已派发")
+              }
               disabled={!targetProject() || (launchState() === "idle" && !text().trim())}
               onClick={() => void handleSubmit()}
             />
@@ -336,7 +293,9 @@ export function SquadCommandDeck() {
         </div>
 
         <Show when={errMsg()}>
-          <div class="composer-inline-error" role="alert">{errMsg()}</div>
+          <div class="composer-inline-error" role="alert">
+            {errMsg()}
+          </div>
         </Show>
         <Show when={noticeMsg()}>
           <div class="composer-inline-notice">{noticeMsg()}</div>
@@ -386,9 +345,13 @@ export function SquadCommandDeck() {
         </Show>
 
         <div class="squad-deck-hints">
-          <span><span class="kbd">↑</span> <span class="kbd">↓</span> {t("inspect", "查看任务")}</span>
+          <span>
+            <span class="kbd">↑</span> <span class="kbd">↓</span> {t("inspect", "查看任务")}
+          </span>
           <span>·</span>
-          <span><span class="kbd">⌘N</span> {t("quick modal", "快捷弹窗")}</span>
+          <span>
+            <span class="kbd">⌘N</span> {t("quick modal", "快捷弹窗")}
+          </span>
         </div>
       </div>
     </div>

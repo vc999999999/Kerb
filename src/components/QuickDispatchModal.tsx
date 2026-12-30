@@ -1,34 +1,21 @@
+import { errorMessage } from "../utils/errors";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import {
-  classifyPromptScope,
-  harnessApi,
-  loadSquadPool,
-  saveSquadPool,
-} from "../api/harness";
+import { harnessApi } from "../api/harness";
 import { t } from "../i18n";
 import {
   appStore,
-  bumpRunningPulse,
   closeQuickDispatch,
   effectiveDispatchProject,
   isProjectLive,
   setActivePlan,
   setAppStore,
 } from "../store/appStore";
-import type { AdapterKind, HarnessRule } from "../types/extensions";
-import type { PlanPreviewPayload, Task } from "../types/protocol";
-import { availableAdaptersForProject, SquadAgentPicker } from "./dna/SquadAgentPicker";
+import { buildDispatchMessage, SLASH_ITEMS } from "../utils/dispatch";
+import { createSquadSelection } from "./dna/createSquadSelection";
+import { SquadAgentPicker } from "./dna/SquadAgentPicker";
 import { AgentIcon, agentDisplayName } from "./ui/AgentIcon";
 import { LaunchButton, type LaunchState } from "./ui/LaunchButton";
 import { PhIcon } from "./ui/PhIcon";
-
-const SLASH_ITEMS = [
-  { key: "bug", labelEn: "Bug Fix", labelZh: "修 Bug", descEn: "Reproduce, apply minimal fix, add regression test", descZh: "复现问题、最小化修复并补回归测试" },
-  { key: "feat", labelEn: "Feature", labelZh: "新功能", descEn: "Follow module boundaries and self-test", descZh: "遵循模块边界并完成自测" },
-  { key: "refactor", labelEn: "Refactor", labelZh: "重构", descEn: "Keep behavior equivalent in small steps", descZh: "小步重构并保持行为等价" },
-  { key: "test", labelEn: "Tests", labelZh: "补测试", descEn: "Add or update unit tests only", descZh: "仅新增或更新单元测试" },
-  { key: "plan", labelEn: "Plan First", labelZh: "先出计划", descEn: "Generate a reviewable multi-task plan before running", descZh: "执行前先生成可审核的多任务计划" },
-];
 
 function templateLabel(key: string): string {
   switch (key) {
@@ -53,8 +40,6 @@ export function QuickDispatchModal() {
   const [inlineNotice, setInlineNotice] = createSignal<string | null>(null);
   const [slashOpen, setSlashOpen] = createSignal(false);
   const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
-  const [routeRules, setRouteRules] = createSignal<HarnessRule[]>([]);
-  const [pool, setPool] = createSignal<AdapterKind[]>([]);
   let textareaRef: HTMLTextAreaElement | undefined;
   let closeTimer: number | undefined;
 
@@ -90,44 +75,12 @@ export function QuickDispatchModal() {
     }
   });
 
-  createEffect(() => {
-    const pid = dispatchProject()?.id;
-    if (!appStore.quickDispatchOpen || !pid) return;
-    const avail = availableAdaptersForProject(pid);
-    setPool((cur) => {
-      const kept = (cur.length > 0 ? cur : loadSquadPool(pid)).filter((k) => avail.includes(k));
-      return kept.length > 0 ? kept : [avail[0]];
-    });
-  });
-
-  createEffect(() => {
-    const pid = dispatchProject()?.id;
-    if (appStore.quickDispatchOpen && pid) {
-      void harnessApi
-        .getDna(pid)
-        .then((s) => setRouteRules(s.rules.filter((r) => r.kind === "route_pref" && r.enabled)))
-        .catch(() => setRouteRules([]));
-    }
-  });
-
-  const handlePoolChange = (next: AdapterKind[]) => {
-    setPool(next);
-    const pid = dispatchProject()?.id;
-    if (pid) saveSquadPool(pid, next);
-  };
-
-  const matchedRouteAdapter = createMemo(() => {
-    const rules = routeRules();
-    if (!rules.length) return null;
-    const scope = classifyPromptScope(text());
-    return (
-      rules.find((r) => r.pattern === scope)?.value ??
-      rules.find((r) => r.pattern === "general")?.value ??
-      null
-    );
-  });
-
-  const dispatchProject = () => effectiveDispatchProject();
+  const dispatchProject = effectiveDispatchProject;
+  const { pool, handlePoolChange, preferredAdapter } = createSquadSelection(
+    () => dispatchProject()?.id,
+    () => appStore.quickDispatchOpen,
+  );
+  const matchedRouteAdapter = createMemo(() => preferredAdapter(text()));
   const effectiveAdapter = () =>
     matchedRouteAdapter() ||
     dispatchProject()?.adapter_override?.trim() ||
@@ -165,16 +118,10 @@ export function QuickDispatchModal() {
     setInlineNotice(null);
     setSlashOpen(false);
     try {
-      const tpl = appStore.homeTemplate;
-      const body = tpl && !trimmed.startsWith("/") ? `/${tpl} ${trimmed}` : trimmed;
-      const message =
-        appStore.homePlanMode && !/^\/plan(?:\s|:|：)/.test(body)
-          ? `/plan ${body}`
-          : body;
-
+      const message = buildDispatchMessage(trimmed, appStore.homeTemplate, appStore.homePlanMode);
       const reply = await harnessApi.dispatchSquad(proj.id, message, pool());
       if (reply.kind === "plan") {
-        const plan = reply.plan as PlanPreviewPayload;
+        const { plan } = reply;
         if (!plan.items.length) throw new Error("Plan is empty. Please refine your request.");
         setActivePlan(proj.id, plan);
         setText("");
@@ -184,11 +131,9 @@ export function QuickDispatchModal() {
         clearCloseTimer();
         closeTimer = window.setTimeout(() => closeQuickDispatch(), 360);
       } else if (reply.kind === "tasks") {
-        const tasks = reply.tasks as Task[];
-        if (!tasks.length) throw new Error("No tasks were created.");
+        if (!reply.tasks.length) throw new Error("No tasks were created.");
         setText("");
         setAppStore("homeTemplate", null);
-        bumpRunningPulse();
         setDispatchState("done");
         clearCloseTimer();
         closeTimer = window.setTimeout(() => closeQuickDispatch(), 360);
@@ -199,7 +144,7 @@ export function QuickDispatchModal() {
       }
     } catch (err) {
       setDispatchState("idle");
-      setInlineErr(err instanceof Error ? err.message : String(err));
+      setInlineErr(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -222,7 +167,9 @@ export function QuickDispatchModal() {
           <div class="quick-dispatch-head">
             <span class="quick-dispatch-title">{t("Quick Dispatch", "快速派发")}</span>
             <span class="quick-dispatch-hint">
-              {t("Runs in background · ", "后台静默执行 · ")}<span class="kbd">ESC</span>{t(" to close", " 关闭")}
+              {t("Runs in background · ", "后台静默执行 · ")}
+              <span class="kbd">ESC</span>
+              {t(" to close", " 关闭")}
             </span>
           </div>
 
@@ -230,11 +177,7 @@ export function QuickDispatchModal() {
             <div class="quick-slash-list" role="menu">
               <For each={SLASH_ITEMS}>
                 {(item) => (
-                  <button
-                    type="button"
-                    class="menu-item"
-                    onClick={() => applySlash(item.key)}
-                  >
+                  <button type="button" class="menu-item" onClick={() => applySlash(item.key)}>
                     <div style={{ display: "flex", "flex-direction": "column", gap: "1px" }}>
                       <span style={{ "font-weight": "500" }}>
                         /{item.key} · {t(item.labelEn, item.labelZh)}
@@ -279,8 +222,14 @@ export function QuickDispatchModal() {
               disabledNew()
                 ? t("Add a local folder or Git repo first", "请先添加本地目录或 Git 仓库")
                 : appStore.homePlanMode
-                  ? t("Describe a goal to split into parallel tasks…", "描述目标，自动拆分为并行任务…")
-                  : t("Describe a task to run… (type / for templates, @repo to route)", "输入任务描述…（输入 / 选模板，@repo 指定仓库）")
+                  ? t(
+                      "Describe a goal to split into parallel tasks…",
+                      "描述目标，自动拆分为并行任务…",
+                    )
+                  : t(
+                      "Describe a task to run… (type / for templates, @repo to route)",
+                      "输入任务描述…（输入 / 选模板，@repo 指定仓库）",
+                    )
             }
           />
 
@@ -409,7 +358,10 @@ export function QuickDispatchModal() {
                 class={`ai-composer-chip ${appStore.homePlanMode ? "active" : ""}`}
                 disabled={disabledNew()}
                 onClick={() => setAppStore("homePlanMode", (v) => !v)}
-                title={t("Split into a reviewable plan before running", "执行前先拆分为可审核的计划")}
+                title={t(
+                  "Split into a reviewable plan before running",
+                  "执行前先拆分为可审核的计划",
+                )}
               >
                 <span class="chip-led" aria-hidden="true" />
                 <PhIcon name="git-branch" size={13} class="ph-anim-nudge" />
@@ -430,16 +382,12 @@ export function QuickDispatchModal() {
                       t("Splitting subtasks…", "拆分并行子任务…"),
                     ]
                   : pool().length >= 2
-                    ? [
-                        t("Assembling squad…", "集结小队…"),
-                        t("Assigning slots…", "分配槽位…"),
-                      ]
-                    : [
-                        t("Booting agent…", "唤醒 Agent…"),
-                        t("Preparing slot…", "准备槽位…"),
-                      ]
+                    ? [t("Assembling squad…", "集结小队…"), t("Assigning slots…", "分配槽位…")]
+                    : [t("Booting agent…", "唤醒 Agent…"), t("Preparing slot…", "准备槽位…")]
               }
-              doneLabel={appStore.homePlanMode ? t("Plan Ready", "计划已生成") : t("Dispatched", "已派发")}
+              doneLabel={
+                appStore.homePlanMode ? t("Plan Ready", "计划已生成") : t("Dispatched", "已派发")
+              }
               disabled={disabledNew() || !text().trim()}
               onClick={() => void handleDispatch()}
             />

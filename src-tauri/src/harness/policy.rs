@@ -63,12 +63,20 @@ pub fn normalize_command_fingerprint(raw: &str) -> Option<String> {
         return None;
     }
     let mut parts = vec![bin];
-    if let Some(sub) = rest.get(1).map(|s| strip_tok(s)).filter(|s| !s.is_empty() && !s.starts_with('-')) {
+    if let Some(sub) = rest
+        .get(1)
+        .map(|s| strip_tok(s))
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+    {
         let sub_low = sub.to_ascii_lowercase();
         let takes_third = matches!(sub_low.as_str(), "run" | "exec");
         parts.push(sub_low);
         if takes_third {
-            if let Some(sub2) = rest.get(2).map(|s| strip_tok(s)).filter(|s| !s.is_empty() && !s.starts_with('-')) {
+            if let Some(sub2) = rest
+                .get(2)
+                .map(|s| strip_tok(s))
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            {
                 parts.push(sub2.to_ascii_lowercase());
             }
         }
@@ -83,9 +91,14 @@ pub fn classify_scope(prompt: &str, changed_paths: &[String]) -> String {
         let (mut rust, mut frontend, mut tests, mut docs) = (0usize, 0usize, 0usize, 0usize);
         for raw in changed_paths {
             let p = raw.to_ascii_lowercase();
-            if p.contains("tests/") || p.contains("_test.") || p.contains(".spec.") || p.contains(".test.") {
+            if p.contains("tests/")
+                || p.contains("_test.")
+                || p.contains(".spec.")
+                || p.contains(".test.")
+            {
                 tests += 1;
-            } else if p.starts_with("src-tauri/") || p.ends_with(".rs") || p.ends_with("cargo.toml") {
+            } else if p.starts_with("src-tauri/") || p.ends_with(".rs") || p.ends_with("cargo.toml")
+            {
                 rust += 1;
             } else if p.ends_with(".tsx")
                 || p.ends_with(".jsx")
@@ -115,16 +128,34 @@ pub fn classify_scope(prompt: &str, changed_paths: &[String]) -> String {
     }
 
     let low = prompt.to_ascii_lowercase();
-    if ["cargo", "rust", "tauri", "src-tauri", ".rs"].iter().any(|k| low.contains(k)) {
-        "rust"
-    } else if ["css", "tsx", "ui", "component", "frontend", "前端", "界面", "样式"]
+    if ["cargo", "rust", "tauri", "src-tauri", ".rs"]
         .iter()
         .any(|k| low.contains(k))
     {
+        "rust"
+    } else if [
+        "css",
+        "tsx",
+        "ui",
+        "component",
+        "frontend",
+        "前端",
+        "界面",
+        "样式",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
         "frontend"
-    } else if ["test", "pytest", "playwright", "测试"].iter().any(|k| low.contains(k)) {
+    } else if ["test", "pytest", "playwright", "测试"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
         "tests"
-    } else if ["readme", "docs", ".md", "文档"].iter().any(|k| low.contains(k)) {
+    } else if ["readme", "docs", ".md", "文档"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
         "docs"
     } else {
         "general"

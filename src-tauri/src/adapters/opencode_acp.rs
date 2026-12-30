@@ -10,20 +10,21 @@
 //! - Automatic Shadow Git Tree Checkpoints before and after each live turn (`refs/kerb/checkpoints/...`)
 //! - Real-time Quota-as-Attention circuit breakers (disk delta, command timeout, consecutive errors)
 
-use crate::attention::evaluate_toast;
+use super::{
+    emit_event, process,
+    turn::{self, SessionAnchor},
+};
 use crate::event_hub::EventHub;
-use crate::protocol::{new_id, EventKind, EventSource, HubEnvelope, NewEvent, Task};
-use crate::quota::{QuotaBreach, QuotaLimits, QuotaTracker};
+use crate::protocol::{new_id, EventKind, EventSource, NewEvent, Task};
+use crate::quota::{QuotaBreach, QuotaTracker};
 use crate::store::EventStore;
-use crate::worktree;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 const TOOL_BATCH_MAX_ITEMS: usize = 6;
@@ -215,18 +216,6 @@ fn build_batch_summary(items: &[Value]) -> String {
         .join(" · ")
 }
 
-fn emit_event(store: &EventStore, hub: &EventHub, new_ev: NewEvent) {
-    if let Ok((event, task)) = store.append_event(new_ev) {
-        let toast = evaluate_toast(&event, task.as_ref());
-        hub.publish(HubEnvelope {
-            event: event.clone(),
-            task: task.clone(),
-            toast,
-        });
-        crate::coordinator::report_task_transition(store, hub, &event, task.as_ref());
-    }
-}
-
 fn truncate_chars(input: &str, max_chars: usize) -> String {
     if input.chars().count() <= max_chars {
         input.to_string()
@@ -306,50 +295,6 @@ fn map_permission_actions(options: &[Value]) -> Vec<Value> {
         mapped.push(json!({ "id": "reject", "label": "拒绝", "key": "N", "style": "ghost" }));
     }
     mapped
-}
-
-fn capture_and_emit_checkpoint(
-    store: &EventStore,
-    hub: &EventHub,
-    task: &Task,
-    cwd: &std::path::Path,
-    label: &str,
-    only_if_changed: bool,
-) {
-    if !worktree::is_real_worktree(&cwd.to_string_lossy()) {
-        return;
-    }
-    let existing = store.list_checkpoints(&task.id).unwrap_or_default();
-    let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
-    let cp_id = new_id();
-    let Ok(snap) =
-        worktree::checkpoint::capture_shadow_checkpoint(cwd, &task.id, &cp_id, prev_oid.as_deref())
-    else {
-        return;
-    };
-    if only_if_changed && prev_oid.as_deref() == Some(snap.git_tree_oid.as_str()) {
-        return;
-    }
-    let seq_num = (existing.len() + 1) as i64;
-    emit_event(
-        store,
-        hub,
-        NewEvent {
-            task_id: Some(task.id.clone()),
-            project_id: task.project_id.clone(),
-            source: EventSource::Harness,
-            kind: EventKind::CheckpointCreated,
-            payload: json!({
-                "checkpoint_id": cp_id,
-                "sequence_num": seq_num,
-                "label": label,
-                "git_tree_oid": snap.git_tree_oid,
-                "session_anchor": task.session_id.clone(),
-                "changed_files_count": snap.changed_files_count,
-                "disk_delta_bytes": snap.disk_delta_bytes
-            }),
-        },
-    );
 }
 
 fn emit_quota_breach(store: &EventStore, hub: &EventHub, task: &Task, breach: QuotaBreach) {
@@ -589,30 +534,19 @@ pub async fn run_acp_turn_with_vault_and_gate(
     } else {
         "开始修改前"
     };
-    capture_and_emit_checkpoint(&store, &hub, &task, &spawn.cwd, pre_label, true);
+    turn::capture_checkpoint(
+        &store,
+        &hub,
+        &task,
+        &spawn.cwd,
+        pre_label,
+        SessionAnchor::Current,
+    );
 
-    let baseline_bytes = worktree::estimate_dir_bytes(&spawn.cwd, 6);
-    let quota_tracker = Arc::new(Mutex::new(QuotaTracker::new(
-        QuotaLimits {
-            disk_limit_bytes: task.quota_disk_limit_bytes,
-            command_timeout_secs: task.quota_timeout_secs,
-            max_consecutive_errors: task.quota_max_errors,
-        },
-        baseline_bytes,
-    )));
+    let quota_tracker = Arc::new(Mutex::new(turn::quota_tracker(&task, &spawn.cwd)));
     let (breach_tx, mut breach_rx) = mpsc::channel::<QuotaBreach>(1);
 
-    let mut cmd = Command::new(&spawn.program);
-    cmd.args(&spawn.args)
-        .current_dir(&spawn.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in &spawn.env {
-        cmd.env(k, v);
-    }
-
+    let mut cmd = process::adapter_command(&spawn, Stdio::piped());
     let mut child = super::process::ManagedChild::spawn(&mut cmd).map_err(|e| {
         let msg = format!("启动 ACP 子进程失败 ({}): {e}", spawn.program.display());
         emit_error(&store, &hub, &task, &msg, "");
@@ -623,19 +557,7 @@ pub async fn run_acp_turn_with_vault_and_gate(
     let stdout = child.stdout.take().ok_or("failed to capture ACP stdout")?;
     let stderr = child.stderr.take().ok_or("failed to capture ACP stderr")?;
 
-    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let stderr_tail_bg = stderr_tail.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(mut buf) = stderr_tail_bg.lock() {
-                if buf.len() >= 20 {
-                    buf.pop_front();
-                }
-                buf.push_back(line);
-            }
-        }
-    });
+    let stderr_tail = process::capture_stderr(stderr);
 
     let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
@@ -666,7 +588,7 @@ pub async fn run_acp_turn_with_vault_and_gate(
     let store_r = store.clone();
     let vault_r = vault_approvals.clone();
     let cwd_r = spawn.cwd.clone();
-    let custom_vault_r = crate::security::vault_guard::GuardRules::load(&store,&task.project_id)?;
+    let custom_vault_r = crate::security::vault_guard::GuardRules::load(&store, &task.project_id)?;
     let hub_r = hub.clone();
     let task_r = task.clone();
     let write_tx_r = write_tx.clone();
@@ -756,7 +678,8 @@ pub async fn run_acp_turn_with_vault_and_gate(
                                 .unwrap_or("tool"),
                             Some(summary_title),
                             &raw_paths,
-                            &cwd_r);
+                            &cwd_r,
+                        );
                         let permission_policy = store_r.get_global_settings().permission_policy;
                         let policy = match permission_policy.trim().to_ascii_lowercase().as_str() {
                             "strict" => "strict",
@@ -807,7 +730,9 @@ pub async fn run_acp_turn_with_vault_and_gate(
                                 || vault_r.is_allowed(&task_r.id, &risk.rule_key)
                                 || store_r.has_task_permission_grant(&task_r.id, &risk.rule_key)
                         } else {
-                            policy == "bypass" || policy == "guardrail" || learned_allow_match.is_some()
+                            policy == "bypass"
+                                || policy == "guardrail"
+                                || learned_allow_match.is_some()
                         };
                         if pre_approved {
                             if let Some(pat) = learned_allow_match {
@@ -1065,7 +990,7 @@ pub async fn run_acp_turn_with_vault_and_gate(
         }
     };
     if let Err(err) = init_res.and_then(|r| r.map_err(|e| e.to_string())) {
-        let tail = read_stderr(&stderr_tail);
+        let tail = process::read_stderr(&stderr_tail);
         flush_tools(&batch_buf, &store, &hub, &task, true);
         emit_error(
             &store,
@@ -1130,14 +1055,14 @@ pub async fn run_acp_turn_with_vault_and_gate(
                 let val = match new_res {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) => {
-                        let tail = read_stderr(&stderr_tail);
+                        let tail = process::read_stderr(&stderr_tail);
                         let msg = format!("ACP session/new 失败: {e}");
                         emit_error(&store, &hub, &task, &msg, &tail);
                         let _ = child.kill().await;
                         return Err(msg);
                     }
                     Err(_) => {
-                        let tail = read_stderr(&stderr_tail);
+                        let tail = process::read_stderr(&stderr_tail);
                         let msg = "ACP 子进程在 session/new 期间意外退出".to_string();
                         emit_error(&store, &hub, &task, &msg, &tail);
                         let _ = child.kill().await;
@@ -1210,7 +1135,14 @@ pub async fn run_acp_turn_with_vault_and_gate(
         });
     let outcome = match turn {
         Ok(_turn_result) => {
-            capture_and_emit_checkpoint(&store, &hub, &task, &spawn.cwd, "本轮修改完成", true);
+            turn::capture_checkpoint(
+                &store,
+                &hub,
+                &task,
+                &spawn.cwd,
+                "本轮修改完成",
+                SessionAnchor::Current,
+            );
             let raw_summary = assistant_text
                 .lock()
                 .map(|s| s.trim().to_string())
@@ -1227,7 +1159,7 @@ pub async fn run_acp_turn_with_vault_and_gate(
             .await
         }
         Err(err) => {
-            let tail = read_stderr(&stderr_tail);
+            let tail = process::read_stderr(&stderr_tail);
             let (summary, excerpt) = crate::coordinator::summarizer::summarize_failure(
                 &format!("ACP 回合执行失败: {err}"),
                 &tail,
@@ -1359,12 +1291,6 @@ fn flush_tools(
     }
 }
 
-fn read_stderr(buf: &Mutex<VecDeque<String>>) -> String {
-    buf.lock()
-        .map(|q| q.iter().cloned().collect::<Vec<_>>().join("\n"))
-        .unwrap_or_default()
-}
-
 fn emit_error(store: &EventStore, hub: &EventHub, task: &Task, summary: &str, context: &str) {
     emit_event(
         store,
@@ -1393,6 +1319,7 @@ mod tests {
     use crate::adapters::runtime::RuntimeManager;
     use crate::protocol::TaskState;
     use crate::quota::DEFAULT_DISK_LIMIT_BYTES;
+    use crate::worktree;
     use std::process::Command as StdCommand;
 
     fn setup_git_wt(prefix: &str) -> (PathBuf, PathBuf, PathBuf, worktree::WorktreeInfo) {

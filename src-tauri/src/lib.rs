@@ -92,22 +92,18 @@ pub fn run() {
 
             let is_demo = store.is_demo();
             let purge_store = store.clone();
-            let ap_store = store.clone();
             let hub = Arc::new(EventHub::new(256));
             hub.attach_app(app.handle().clone(), !is_demo);
-            let ap_hub = hub.clone();
 
             let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
-            let ap_runtime = runtime.clone();
             let bridge_store = store.clone();
             let bridge_hub = hub.clone();
             let bridge_runtime = runtime.clone();
 
-            app.manage(AppState {
-                store,
-                hub,
-                runtime,
-            });
+            let state = AppState::new(store, hub, runtime);
+            let ap_store = state.store.clone();
+            let autopilot = state.autopilot.clone();
+            app.manage(state);
             if !is_demo {
                 let sock_path = harness::lead_bridge::resolve_control_sock_path();
                 let rt_handle =
@@ -127,8 +123,7 @@ pub fn run() {
                     }
                 }
                 tauri::async_runtime::spawn(async move {
-                    let mut interval =
-                        tokio::time::interval(std::time::Duration::from_secs(3600));
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     interval.tick().await;
                     loop {
@@ -144,20 +139,9 @@ pub fn run() {
                         interval.tick().await;
                         if let Ok(due) = ap_store.list_due_autopilots() {
                             for ap in due {
-                                if ap
-                                    .last_task_id
-                                    .as_deref()
-                                    .is_some_and(|tid| ap_runtime.is_task_running(tid))
-                                {
-                                    continue;
+                                if let Err(error) = autopilot.run_scheduled(&ap).await {
+                                    eprintln!("Autopilot {} failed: {error}", ap.id);
                                 }
-                                let _ = commands::dispatch_autopilot_task(
-                                    &ap_store,
-                                    &ap_hub,
-                                    &ap_runtime,
-                                    &ap,
-                                )
-                                .await;
                             }
                         }
                     }

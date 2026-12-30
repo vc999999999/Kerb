@@ -7,7 +7,7 @@ import {
   setAppStore,
   showActionError,
 } from "../store/appStore";
-import { formatHHMM } from "../types/protocol";
+import { formatHHMM } from "../utils/format";
 import { HoldConfirmButton } from "./ui/HoldConfirmButton";
 
 export function CheckpointModal() {

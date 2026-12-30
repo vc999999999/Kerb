@@ -283,7 +283,9 @@ pub fn validate_workspace(raw_path: &str) -> Result<RepoInfo, WorktreeError> {
             }
             let root = expanded.canonicalize()?;
             if root.parent().is_none() {
-                return Err(WorktreeError::InvalidRepo("不能将系统根目录作为工作区".into()));
+                return Err(WorktreeError::InvalidRepo(
+                    "不能将系统根目录作为工作区".into(),
+                ));
             }
             if root.join(".git").exists() {
                 return Err(git_err);
@@ -1638,7 +1640,8 @@ mod tests {
         assert!(!is_git_workspace(&info.root));
 
         let repo = init_temp_git_repo("git-ws");
-        let git_info = validate_workspace(repo.to_str().unwrap()).expect("git repo should be accepted");
+        let git_info =
+            validate_workspace(repo.to_str().unwrap()).expect("git repo should be accepted");
         assert_eq!(git_info.default_branch, "main");
         assert!(is_git_workspace(&git_info.root));
 

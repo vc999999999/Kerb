@@ -1,3 +1,4 @@
+import { errorMessage } from "../utils/errors";
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { Check } from "lucide-solid";
 import { isAdapterEnabled, toggleAdapterEnabled } from "../api/harness";
@@ -100,7 +101,7 @@ export function SettingsModal() {
           : "No orphan worktrees found.",
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setCleaning(false);
     }
@@ -145,7 +146,7 @@ export function SettingsModal() {
       saveResetTimer = window.setTimeout(() => setSaveState("idle"), 750);
     } catch (err) {
       setSaveState("idle");
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(errorMessage(err));
     } finally {
       setSaving(false);
     }

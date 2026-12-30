@@ -263,6 +263,12 @@ export interface BootstrapState {
   global_settings: GlobalSettings;
 }
 
+export type CoordinatorReply =
+  | { kind: "tasks"; tasks: Task[] }
+  | { kind: "plan"; plan: PlanPreviewPayload }
+  | { kind: "status"; text: string }
+  | { kind: "reply"; text: string };
+
 export interface TaskDetail {
   task: Task;
   events: HarnessEvent[];
@@ -395,18 +401,4 @@ export interface MemorySleepReport {
   archived_duplicates: number;
   purged_archive: number;
   remaining_active: number;
-}
-
-export function formatMB(bytes: number): string {
-  return `${Math.round(bytes / (1024 * 1024))} MB`;
-}
-
-export function formatGB(bytes: number): string {
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-export function formatHHMM(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(11, 16);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }

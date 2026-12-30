@@ -15,17 +15,8 @@ import {
   showActionError,
   steerTaskToSampling,
 } from "../../store/appStore";
-import { formatMB, type Task } from "../../types/protocol";
-
-function formatElapsed(iso: string, nowMs: number): string {
-  const start = Date.parse(iso);
-  if (Number.isNaN(start)) return "0s";
-  const secs = Math.max(0, Math.floor((nowMs - start) / 1000));
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
-  return `${mins}m ${rem}s`;
-}
+import type { Task } from "../../types/protocol";
+import { formatElapsed, formatMB } from "../../utils/format";
 
 export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
   const [nowMs, setNowMs] = createSignal(Date.now());

@@ -19,10 +19,30 @@ use std::sync::Arc;
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
+mod autopilot;
+pub use autopilot::{AutopilotRunResult, AutopilotRunner};
+
 pub struct AppState {
     pub store: Arc<EventStore>,
     pub hub: Arc<EventHub>,
     pub runtime: Arc<RuntimeManager>,
+    pub autopilot: Arc<AutopilotRunner>,
+}
+
+impl AppState {
+    pub fn new(store: Arc<EventStore>, hub: Arc<EventHub>, runtime: Arc<RuntimeManager>) -> Self {
+        let autopilot = Arc::new(AutopilotRunner::new(
+            store.clone(),
+            hub.clone(),
+            runtime.clone(),
+        ));
+        Self {
+            store,
+            hub,
+            runtime,
+            autopilot,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -494,7 +514,8 @@ pub fn quick_init_workspace(state: State<'_, AppState>) -> Result<QuickInitResul
     state.store.require_live()?;
     let ws_dir = worktree::expand_tilde("~/.kerb/workspace");
     std::fs::create_dir_all(&ws_dir).map_err(|e| format!("创建默认工作区失败: {e}"))?;
-    let info = worktree::validate_workspace(&ws_dir.to_string_lossy()).map_err(|e| e.to_string())?;
+    let info =
+        worktree::validate_workspace(&ws_dir.to_string_lossy()).map_err(|e| e.to_string())?;
     let root_str = info.root.to_string_lossy().to_string();
 
     let existing = state.store.list_projects().map_err(|e| e.to_string())?;
@@ -900,7 +921,10 @@ pub async fn resolve_decision(
         );
     }
     if matches!(action_id.as_str(), "allow_task" | "allow_always") {
-        if let Some(rule_key) = card.payload["vault_rule"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(rule_key) = card.payload["vault_rule"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
             state.runtime.allow_vault_rule_for_task(&task_id, rule_key);
             let _ = state
                 .store
@@ -913,11 +937,7 @@ pub async fn resolve_decision(
     if can_spawn_resume
         && (matches!(
             action_id.as_str(),
-            "expand"
-                | "clean"
-                | "retry"
-                | "auto_rebase"
-                | "sample_rewrite"
+            "expand" | "clean" | "retry" | "auto_rebase" | "sample_rewrite"
         ) || reject_replan)
     {
         if let Some(fresh_task) = updated.clone() {
@@ -1448,78 +1468,6 @@ pub fn steer_task(
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AutopilotRunResult {
-    pub outcome: String,
-    #[serde(default)]
-    pub task: Option<Task>,
-    #[serde(default)]
-    pub precheck_output: Option<String>,
-}
-
-pub(crate) async fn dispatch_autopilot_task(
-    store: &Arc<EventStore>,
-    hub: &Arc<EventHub>,
-    runtime: &Arc<RuntimeManager>,
-    ap: &Autopilot,
-) -> Result<AutopilotRunResult, String> {
-    let project = store.get_project(&ap.project_id).map_err(|e| e.to_string())?;
-    let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
-
-    let mut effective_prompt = ap.prompt.clone();
-    let mut precheck_status: Option<&str> = None;
-    let mut precheck_output: Option<String> = None;
-
-    if let Some(cmd) = ap
-        .precheck_command
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let probe = crate::harness::verify_gate::run_shell_probe(&repo.root, cmd, 120, 4000).await?;
-        let (ok, code, tail) = (probe.passed, probe.exit_code, probe.output_tail);
-        if ok {
-            let _ = store.mark_autopilot_precheck_passed(&ap.id);
-            return Ok(AutopilotRunResult {
-                outcome: "precheck_passed".to_string(),
-                task: None,
-                precheck_output: (!tail.is_empty()).then_some(tail),
-            });
-        }
-        precheck_status = Some("failed_woke_agent");
-        precheck_output = (!tail.is_empty()).then_some(tail.clone());
-        effective_prompt = format!(
-            "[Autopilot Pre-check Failed]\nCommand: `{cmd}`\nExit code: {code}\nOutput tail:\n```\n{tail}\n```\n\n{}\nFix the root cause cleanly and verify `{cmd}` passes.",
-            ap.prompt.trim()
-        );
-    }
-
-    let settings = store.get_global_settings();
-    let item = PlanTaskItem {
-        id: new_id(),
-        title: format!("[Auto] {}", ap.name),
-        prompt: effective_prompt,
-        template: Some("feat".to_string()),
-        adapter_kind: None,
-        scope_hint: String::new(),
-        disk_limit_mb: settings.default_disk_limit_mb,
-        timeout_secs: settings.default_timeout_secs,
-        max_errors: settings.default_max_errors,
-    };
-    let mut created = coordinator::dispatch_plan_items::<
-        fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>,
-    >(store, hub, runtime, &project.id, &[item], None)?;
-    let task = created
-        .pop()
-        .ok_or_else(|| "未能创建 Autopilot 任务".to_string())?;
-    let _ = store.mark_autopilot_dispatched(&ap.id, &task.id, precheck_status);
-    Ok(AutopilotRunResult {
-        outcome: "task_dispatched".to_string(),
-        task: Some(task),
-        precheck_output,
-    })
-}
-
 #[tauri::command]
 pub fn list_autopilots(state: State<'_, AppState>) -> Result<Vec<Autopilot>, String> {
     state.store.list_autopilots().map_err(|e| e.to_string())
@@ -1565,84 +1513,7 @@ pub async fn run_autopilot_now(
     id: String,
 ) -> Result<AutopilotRunResult, String> {
     state.store.require_live()?;
-    let ap = state.store.get_autopilot(&id).map_err(|e| e.to_string())?;
-    if let Some(last_id) = ap.last_task_id.as_deref() {
-        if state.runtime.is_task_running(last_id) {
-            return Err("该 Autopilot 上一轮任务仍在运行中".into());
-        }
-    }
-    dispatch_autopilot_task(&state.store, &state.hub, &state.runtime, &ap).await
-}
-
-#[cfg(test)]
-mod autopilot_precheck_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn autopilot_precheck_pass_spends_zero_tokens_and_creates_no_task() {
-        let dir = std::env::temp_dir().join(format!("kerb-ap-zero-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store =
-            Arc::new(EventStore::open_with_blobs(&dir.join("test.db"), dir.join("blobs")).unwrap());
-        let hub = Arc::new(EventHub::new(16));
-        let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
-        let mut settings = store.get_global_settings();
-        settings.opencode_bin = dir.join("missing-cli").to_string_lossy().to_string();
-        settings.claude_bin = dir.join("missing-cli").to_string_lossy().to_string();
-        settings.codex_bin = dir.join("missing-cli").to_string_lossy().to_string();
-        settings.cursor_bin = dir.join("missing-cli").to_string_lossy().to_string();
-        settings.pi_bin = dir.join("missing-cli").to_string_lossy().to_string();
-        store.save_global_settings(&settings).unwrap();
-
-        let proj = store
-            .create_project("plain", dir.to_str().unwrap(), "local", "")
-            .unwrap();
-        let ap = store
-            .create_autopilot(&AutopilotCreateInput {
-                project_id: proj.id,
-                name: "Zero-token check".into(),
-                prompt: "Fix failures".into(),
-                adapter_override: None,
-                precheck_command: Some("true".into()),
-                interval_minutes: 60,
-            })
-            .unwrap();
-
-        let res = dispatch_autopilot_task(&store, &hub, &runtime, &ap)
-            .await
-            .expect("precheck pass should succeed without requiring any CLI");
-        assert_eq!(res.outcome, "precheck_passed");
-        assert!(res.task.is_none());
-        assert!(store.get_bootstrap_state().unwrap().tasks.is_empty());
-        assert_eq!(
-            store
-                .get_autopilot(&ap.id)
-                .unwrap()
-                .last_precheck_status
-                .as_deref(),
-            Some("passed_0_token")
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn autopilot_precheck_failure_captures_output() {
-        let dir = std::env::temp_dir().join(format!("kerb-ap-fail-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let probe = crate::harness::verify_gate::run_shell_probe(
-            &dir,
-            "echo \"ERR_SENTINEL_99\" >&2; exit 2",
-            120,
-            4000,
-        )
-        .await
-        .unwrap();
-        assert!(!probe.passed);
-        assert_eq!(probe.exit_code, 2);
-        assert!(probe.output_tail.contains("ERR_SENTINEL_99"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    state.autopilot.run_manual(&id).await
 }
 
 #[tauri::command]
@@ -1711,9 +1582,14 @@ pub async fn probe_harness_proposal(
         .get_project(&prop.project_id)
         .map_err(|e| e.to_string())?;
     let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
-    let res = crate::harness::verify_gate::run_shell_probe(&repo.root, &prop.pattern, 120, 3000)
-        .await?;
-    crate::harness::dna::update_proposal_probe(&state.store, &proposal_id, res.passed, &res.output_tail)
+    let res =
+        crate::harness::verify_gate::run_shell_probe(&repo.root, &prop.pattern, 120, 3000).await?;
+    crate::harness::dna::update_proposal_probe(
+        &state.store,
+        &proposal_id,
+        res.passed,
+        &res.output_tail,
+    )
 }
 
 #[tauri::command]

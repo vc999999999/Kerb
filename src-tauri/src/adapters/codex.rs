@@ -2,29 +2,24 @@
 //! Maps Codex JSON-RPC events onto Kerb's unified HarnessEvent bus with
 //! Shadow Checkpoints, QuotaTracker, Vault Guard, and 3-sentence summaries.
 
+use super::{
+    emit_event, process,
+    turn::{self, SessionAnchor},
+};
 use crate::adapters::opencode_acp::AcpSpawnConfig;
 use crate::adapters::{
     emit_quota_breach_card, resolve_named_binary, AdapterCapabilities, AdapterRunContext,
     AgentAdapter, TurnOutcome,
 };
-use crate::attention::evaluate_toast;
-use crate::coordinator;
-use crate::event_hub::EventHub;
-use crate::protocol::{
-    new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent,
-};
-use crate::quota::{self, QuotaBreach, QuotaLimits, QuotaTracker};
+use crate::protocol::{new_id, EventKind, EventSource, GlobalSettings, NewEvent};
+use crate::quota::{self, QuotaBreach};
 use crate::security::{sandbox, vault_guard};
-use crate::store::EventStore;
-use crate::worktree;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 pub struct CodexAdapter;
 
@@ -101,18 +96,6 @@ pub fn build_codex_spawn(
         args: wrapped_args,
         cwd: worktree_path,
         env,
-    }
-}
-
-fn emit_event(store: &EventStore, hub: &EventHub, new_ev: NewEvent) {
-    if let Ok((event, task)) = store.append_event(new_ev) {
-        let toast = evaluate_toast(&event, task.as_ref());
-        hub.publish(HubEnvelope {
-            event: event.clone(),
-            task: task.clone(),
-            toast,
-        });
-        coordinator::report_task_transition(store, hub, &event, task.as_ref());
     }
 }
 
@@ -230,9 +213,8 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
         verify_rework_remaining,
         verify_rework_round,
     } = ctx;
-    let permission_policy = normalize_permission_policy(
-        &store.get_global_settings().permission_policy,
-    );
+    let permission_policy =
+        normalize_permission_policy(&store.get_global_settings().permission_policy);
     let use_read_only = permission_policy == "strict"
         || matches!(task.task_template.as_deref(), Some("data" | "brief"));
     let req_sandbox = if use_read_only {
@@ -245,73 +227,23 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
     } else {
         "workspaceWrite"
     };
-    if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
-        let existing = store.list_checkpoints(&task.id).unwrap_or_default();
-        let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
-        let cp_id = new_id();
-        if let Ok(snap) = worktree::checkpoint::capture_shadow_checkpoint(
-            &spawn.cwd,
-            &task.id,
-            &cp_id,
-            prev_oid.as_deref(),
-        ) {
-            if prev_oid.as_deref() != Some(snap.git_tree_oid.as_str()) {
-                emit_event(
-                    &store,
-                    &hub,
-                    NewEvent {
-                        task_id: Some(task.id.clone()),
-                        project_id: task.project_id.clone(),
-                        source: EventSource::Harness,
-                        kind: EventKind::CheckpointCreated,
-                        payload: json!({
-                            "checkpoint_id": cp_id,
-                            "sequence_num": (existing.len() + 1) as i64,
-                            "label": "开始修改前",
-                            "git_tree_oid": snap.git_tree_oid,
-                            "session_anchor": task.session_id.clone(),
-                            "changed_files_count": snap.changed_files_count,
-                            "disk_delta_bytes": snap.disk_delta_bytes
-                        }),
-                    },
-                );
-            }
-        }
-    }
+    turn::capture_checkpoint(
+        &store,
+        &hub,
+        &task,
+        &spawn.cwd,
+        "开始修改前",
+        SessionAnchor::Current,
+    );
 
-    let mut cmd = Command::new(&spawn.program);
-    cmd.args(&spawn.args)
-        .current_dir(&spawn.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in &spawn.env {
-        cmd.env(k, v);
-    }
-
-    let mut child = super::process::ManagedChild::spawn(&mut cmd).map_err(|e| {
-        let msg = format!("启动 Codex 子进程失败 ({}): {e}", spawn.program.display());
-        emit_event(
-            &store,
-            &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Harness,
-                kind: EventKind::Error,
-                payload: json!({
-                    "card_id": new_id(),
-                    "kind": "error",
-                    "summary": msg,
-                    "context_preview": "",
-                    "actions": [{ "id": "dismiss", "label": "知道了", "key": "N", "style": "ghost" }]
-                }),
-            },
-        );
-        msg
-    })?;
-
+    let mut child = turn::spawn_cli(
+        &store,
+        &hub,
+        &task,
+        &spawn,
+        Stdio::piped(),
+        "启动 Codex 子进程失败",
+    )?;
     let stdout = child
         .stdout
         .take()
@@ -321,61 +253,15 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
         .take()
         .ok_or("failed to capture codex stderr")?;
 
-    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let stderr_bg = stderr_tail.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(mut q) = stderr_bg.lock() {
-                if q.len() >= 20 {
-                    q.pop_front();
-                }
-                q.push_back(line);
-            }
-        }
-    });
+    let stderr_tail = process::capture_stderr(stderr);
 
     let mut lines = BufReader::new(stdout).lines();
     let custom_vault = crate::security::vault_guard::GuardRules::load(&store, &task.project_id)?;
-    let baseline = worktree::estimate_dir_bytes(&spawn.cwd, 6);
-    let mut quota = QuotaTracker::new(
-        QuotaLimits {
-            disk_limit_bytes: task.quota_disk_limit_bytes,
-            command_timeout_secs: task.quota_timeout_secs,
-            max_consecutive_errors: task.quota_max_errors,
-        },
-        baseline,
-    );
+    let mut quota = turn::quota_tracker(&task, &spawn.cwd);
     let mut tool_items: Vec<Value> = Vec::new();
     let mut assistant_text = String::new();
-    let flush_batch = |items: &mut Vec<Value>| {
-        if items.is_empty() {
-            return;
-        }
-        let count = items.len();
-        let total_ms: i64 = items
-            .iter()
-            .filter_map(|it| it.get("duration_ms").and_then(Value::as_i64))
-            .sum();
-        let taken = std::mem::take(items);
-        emit_event(
-            &store,
-            &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Other("adapter:codex".to_string()),
-                kind: EventKind::ToolCallBatch,
-                payload: json!({
-                    "count": count,
-                    "label": format!("{count:02} TOOLS · codex"),
-                    "duration_ms": total_ms,
-                    "summary": format!("codex exec×{count}"),
-                    "items": taken
-                }),
-            },
-        );
-    };
+    let flush_batch =
+        |items: &mut Vec<Value>| turn::ToolBatch::Codex.flush(&store, &hub, &task, items);
 
     let mut stdin = child.stdin.take().ok_or("Codex 缺少 stdin")?;
     send(
@@ -409,13 +295,12 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut disk_at = Instant::now();
-    let disk_period = std::time::Duration::from_millis(
-        if task.quota_disk_limit_bytes < 10 * 1024 * 1024 {
+    let disk_period =
+        std::time::Duration::from_millis(if task.quota_disk_limit_bytes < 10 * 1024 * 1024 {
             500
         } else {
             2000
-        },
-    );
+        });
     let soft_limit =
         quota::soft_slow_limit_secs(task.task_template.as_deref(), task.quota_timeout_secs);
     let publish = |kind, payload| {
@@ -519,8 +404,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
             line = lines.next_line() => line.map_err(|e| e.to_string())?,
         };
         let Some(raw) = raw else { break };
-        let msg: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("Codex 协议错误: {e}"))?;
+        let msg: Value = serde_json::from_str(&raw).map_err(|e| format!("Codex 协议错误: {e}"))?;
         let method = msg["method"].as_str().unwrap_or("");
         let params = &msg["params"];
         if method.is_empty() {
@@ -536,7 +420,10 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
                 }
                 continue;
             }
-            if msg["id"].as_u64().is_some_and(|rid| steered_ids.remove(&rid)) {
+            if msg["id"]
+                .as_u64()
+                .is_some_and(|rid| steered_ids.remove(&rid))
+            {
                 if !msg["error"].is_null() {
                     return Err("原操作已拒绝，Codex 未接受抽样指令".into());
                 }
@@ -699,7 +586,10 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
                 .as_array()
                 .is_none_or(|a| a.iter().any(|x| x == "accept"));
             let rule_key = risk.as_ref().map(|r| r.rule_key.as_str());
-            if let Some(pat) = risk.as_ref().and_then(vault_guard::VaultRisk::dna_deny_pattern) {
+            if let Some(pat) = risk
+                .as_ref()
+                .and_then(vault_guard::VaultRisk::dna_deny_pattern)
+            {
                 crate::harness::dna::increment_rule_hit(
                     &store,
                     &task.project_id,
@@ -779,7 +669,14 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
             flush_batch(&mut tool_items);
             publish(
                 EventKind::DecisionRequired,
-                approval_payload(&card, params, risk.as_ref(), command, &detail, wants_escalation),
+                approval_payload(
+                    &card,
+                    params,
+                    risk.as_ref(),
+                    command,
+                    &detail,
+                    wants_escalation,
+                ),
             );
             let decision = tokio::select! {
                 biased;
@@ -941,8 +838,8 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
             let summary = command
                 .map(str::to_owned)
                 .unwrap_or_else(|| paths.join(", "));
-            let failed = item["status"] != "completed"
-                || item["exitCode"].as_i64().is_some_and(|v| v != 0);
+            let failed =
+                item["status"] != "completed" || item["exitCode"].as_i64().is_some_and(|v| v != 0);
             final_answer = false;
             tool_items.push(json!({
                 "tool": kind,
@@ -971,44 +868,14 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
         return Err("Codex 输出提前结束，没有回合成功终态".into());
     }
     if ok {
-        if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
-            let existing = store.list_checkpoints(&task.id).unwrap_or_default();
-            let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
-            let cp_id = new_id();
-            if let Ok(snap) = worktree::checkpoint::capture_shadow_checkpoint(
-                &spawn.cwd,
-                &task.id,
-                &cp_id,
-                prev_oid.as_deref(),
-            ) {
-                if prev_oid.as_deref() != Some(snap.git_tree_oid.as_str()) {
-                    let latest_sid = store
-                        .get_task(&task.id)
-                        .ok()
-                        .and_then(|t| t.session_id)
-                        .or_else(|| task.session_id.clone());
-                    emit_event(
-                        &store,
-                        &hub,
-                        NewEvent {
-                            task_id: Some(task.id.clone()),
-                            project_id: task.project_id.clone(),
-                            source: EventSource::Harness,
-                            kind: EventKind::CheckpointCreated,
-                            payload: json!({
-                                "checkpoint_id": cp_id,
-                                "sequence_num": (existing.len() + 1) as i64,
-                                "label": "本轮修改完成",
-                                "git_tree_oid": snap.git_tree_oid,
-                                "session_anchor": latest_sid,
-                                "changed_files_count": snap.changed_files_count,
-                                "disk_delta_bytes": snap.disk_delta_bytes
-                            }),
-                        },
-                    );
-                }
-            }
-        }
+        turn::capture_checkpoint(
+            &store,
+            &hub,
+            &task,
+            &spawn.cwd,
+            "本轮修改完成",
+            SessionAnchor::Latest,
+        );
         crate::harness::verify_gate::complete_turn_or_rework(
             &store,
             &hub,
@@ -1020,33 +887,15 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
         )
         .await
     } else {
-        let stderr_str = stderr_tail
-            .lock()
-            .map(|q| q.iter().cloned().collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
-        let (summary, excerpt) =
-            coordinator::summarizer::summarize_failure("Codex 异常退出。", &stderr_str, &[]);
-        emit_event(
+        let headline = "Codex 异常退出。";
+        Err(turn::report_failure(
             &store,
             &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Harness,
-                kind: EventKind::Error,
-                payload: json!({
-                    "card_id": new_id(),
-                    "kind": "error",
-                    "summary": summary,
-                    "context_preview": excerpt,
-                    "actions": [
-                        { "id": "retry", "label": "重试", "key": "Y", "style": "primary" },
-                        { "id": "dismiss", "label": "暂缓", "key": "N", "style": "ghost" }
-                    ]
-                }),
-            },
-        );
-        Err(summary)
+            &task,
+            headline,
+            &stderr_tail,
+            "",
+        ))
     }
 }
 
@@ -1056,7 +905,10 @@ mod tests {
     use crate::adapters::runtime::RuntimeManager;
     use crate::protocol::TaskState;
     use crate::quota::DEFAULT_DISK_LIMIT_BYTES;
+    use crate::worktree;
+    use crate::{event_hub::EventHub, store::EventStore};
     use std::process::Command as StdCommand;
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[tokio::test]
@@ -1085,7 +937,7 @@ mod tests {
             worktree::create_worktree(&repo, "repo", "main", "kerb/codex-e2e", &wt_root).unwrap();
 
         let mock = tmp.join("mock-codex.mjs");
-        std::fs::write(&mock,include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
+        std::fs::write(&mock, include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
 
         let store = Arc::new(EventStore::open(&db_path).unwrap());
         let hub = Arc::new(EventHub::new(32));
@@ -1117,7 +969,7 @@ mod tests {
                 "update b.txt".to_string(),
                 Some(AcpSpawnConfig {
                     program: PathBuf::from("node"),
-                    args: vec![mock.to_string_lossy().to_string(),"edit".into()],
+                    args: vec![mock.to_string_lossy().to_string(), "edit".into()],
                     cwd: wt.path.clone(),
                     env: Vec::new(),
                 }),
@@ -1155,7 +1007,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let db_path = tmp.join("kerb.db");
         let mock = tmp.join("mock-codex-batch.mjs");
-        std::fs::write(&mock,include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
+        std::fs::write(&mock, include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
 
         let store = Arc::new(EventStore::open(&db_path).unwrap());
         let hub = Arc::new(EventHub::new(64));
@@ -1187,7 +1039,7 @@ mod tests {
                 "brief orders".to_string(),
                 Some(AcpSpawnConfig {
                     program: PathBuf::from("node"),
-                    args: vec![mock.to_string_lossy().to_string(),"batches".into()],
+                    args: vec![mock.to_string_lossy().to_string(), "batches".into()],
                     cwd: tmp.clone(),
                     env: Vec::new(),
                 }),
@@ -1200,8 +1052,12 @@ mod tests {
         while tokio::time::Instant::now() < deadline {
             if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await {
                 if env.event.kind == EventKind::Message {
-                    assert!(!saw_acceptance, "progressive batch must arrive before acceptance");
-                    if let Some(idx) = env.event.payload.get("batch_index").and_then(Value::as_u64) {
+                    assert!(
+                        !saw_acceptance,
+                        "progressive batch must arrive before acceptance"
+                    );
+                    if let Some(idx) = env.event.payload.get("batch_index").and_then(Value::as_u64)
+                    {
                         batches.push((
                             idx,
                             env.event
@@ -1234,7 +1090,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let db_path = tmp.join("kerb.db");
         let mock = tmp.join("mock-codex-slow-sql.mjs");
-        std::fs::write(&mock,include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
+        std::fs::write(&mock, include_str!("../../tests/fixtures/codex_server.mjs")).unwrap();
 
         let store = Arc::new(EventStore::open(&db_path).unwrap());
         let hub = Arc::new(EventHub::new(64));
@@ -1267,7 +1123,7 @@ mod tests {
                 "query orders".to_string(),
                 Some(AcpSpawnConfig {
                     program: PathBuf::from("node"),
-                    args: vec![mock.to_string_lossy().to_string(),"guard".into()],
+                    args: vec![mock.to_string_lossy().to_string(), "guard".into()],
                     cwd: tmp.clone(),
                     env: Vec::new(),
                 }),
@@ -1286,9 +1142,9 @@ mod tests {
                     let actions = env.event.payload["actions"].as_array().unwrap();
                     assert!(actions.iter().any(|a| a["id"] == "sample_rewrite"));
                     assert!(!tmp.join("approved").exists());
-                    let card=env.event.payload["card_id"].as_str().unwrap();
-                    assert!(runtime.resolve_decision(card,"reject"));
-                    assert!(!runtime.resolve_decision(card,"allow_once"));
+                    let card = env.event.payload["card_id"].as_str().unwrap();
+                    assert!(runtime.resolve_decision(card, "reject"));
+                    assert!(!runtime.resolve_decision(card, "allow_once"));
                     blocked = true;
                     break;
                 }
@@ -1296,7 +1152,9 @@ mod tests {
         }
         assert!(blocked, "expected SQL approval request");
         assert!(start.elapsed() < Duration::from_secs(3));
-        while runtime.is_task_running(&task.id) && start.elapsed()<Duration::from_secs(5){tokio::time::sleep(Duration::from_millis(10)).await;}
+        while runtime.is_task_running(&task.id) && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(!runtime.is_task_running(&task.id));
         assert!(!tmp.join("approved").exists());
 
@@ -1306,7 +1164,13 @@ mod tests {
     async fn run_codex_fixture(
         scenario: &str,
         timeout_secs: i64,
-    ) -> (PathBuf, Arc<EventStore>, Arc<EventHub>, RuntimeManager, crate::protocol::Task) {
+    ) -> (
+        PathBuf,
+        Arc<EventStore>,
+        Arc<EventHub>,
+        RuntimeManager,
+        crate::protocol::Task,
+    ) {
         let tmp = std::env::temp_dir().join(format!("kerb-codex-{scenario}-{}", new_id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let mock = tmp.join("codex_server.mjs");
@@ -1378,7 +1242,8 @@ mod tests {
         let mut cards = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while cards.len() < 2 && tokio::time::Instant::now() < deadline {
-            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), rx3.recv()).await {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), rx3.recv()).await
+            {
                 if env.event.kind == EventKind::DecisionRequired {
                     let card_id = env.event.payload["card_id"].as_str().unwrap().to_string();
                     cards.push(card_id.clone());
@@ -1404,7 +1269,8 @@ mod tests {
         let mut steered = false;
         let deadline4 = tokio::time::Instant::now() + Duration::from_secs(5);
         while !steered && tokio::time::Instant::now() < deadline4 {
-            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), rx4.recv()).await {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), rx4.recv()).await
+            {
                 if env.event.kind == EventKind::DecisionRequired {
                     let card_id = env.event.payload["card_id"].as_str().unwrap();
                     assert!(rt4.resolve_decision(card_id, "sample_rewrite"));
@@ -1457,9 +1323,15 @@ mod tests {
         wait_task_idle(&rt1, &t1.id).await;
         let detail1 = store1.get_task_detail(&t1.id).unwrap();
         assert_eq!(detail1.task.state, TaskState::Done);
-        assert!(tmp1.join("approved").exists(), "safe command must be auto-approved");
         assert!(
-            !detail1.events.iter().any(|e| e.kind == EventKind::DecisionRequired),
+            tmp1.join("approved").exists(),
+            "safe command must be auto-approved"
+        );
+        assert!(
+            !detail1
+                .events
+                .iter()
+                .any(|e| e.kind == EventKind::DecisionRequired),
             "guardrail must not prompt on safe command"
         );
         let _ = std::fs::remove_dir_all(&tmp1);
@@ -1473,7 +1345,8 @@ mod tests {
             if !rt2.is_task_running(&t2.id) && card_count >= 1 {
                 break;
             }
-            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await
+            {
                 if env.event.kind == EventKind::DecisionRequired {
                     card_count += 1;
                     let card_id = env.event.payload["card_id"].as_str().unwrap();
@@ -1508,7 +1381,9 @@ mod tests {
         let hub = Arc::new(EventHub::new(64));
         let mut rx = hub.subscribe();
         let runtime = RuntimeManager::new(store.clone(), hub.clone());
-        let proj = store.create_project("repo", tmp.to_str().unwrap(), "main", "").unwrap();
+        let proj = store
+            .create_project("repo", tmp.to_str().unwrap(), "main", "")
+            .unwrap();
         let task = store
             .insert_task_row_full(
                 &proj.id,
@@ -1592,9 +1467,8 @@ rl.on('line', (line) => {
         )
         .unwrap();
 
-        let store = Arc::new(
-            EventStore::open_with_blobs(&tmp.join("test.db"), tmp.join("blobs")).unwrap(),
-        );
+        let store =
+            Arc::new(EventStore::open_with_blobs(&tmp.join("test.db"), tmp.join("blobs")).unwrap());
         let hub = Arc::new(EventHub::new(64));
         let runtime = crate::adapters::runtime::RuntimeManager::new(store.clone(), hub);
         let proj = store

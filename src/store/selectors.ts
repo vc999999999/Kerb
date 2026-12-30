@@ -1,0 +1,205 @@
+import type {
+  AcceptanceReadyPayload,
+  DecisionRequiredPayload,
+  PlanPreviewPayload,
+  Task,
+  TaskState,
+} from "../types/protocol";
+import { formatHHMM } from "../utils/format";
+import { appStore } from "./state";
+
+export type CapsuleItem =
+  | { kind: "decision"; id: string; task: Task }
+  | { kind: "plan"; id: string; projectId: string; plan: PlanPreviewPayload }
+  | { kind: "acceptance"; id: string; task: Task }
+  | { kind: "running"; id: string; task: Task };
+
+export function taskGroup(state: TaskState) {
+  switch (state) {
+    case "blocked":
+    case "failed":
+      return "decision";
+    case "done":
+      return "ready";
+    case "running":
+    case "queued":
+    case "reviewing":
+      return "running";
+    case "merged":
+    case "archived":
+    case "deleted":
+      return "gone";
+  }
+}
+
+function scopedTasks(): Task[] {
+  if (appStore.activeProjectId === "all") {
+    return appStore.tasks;
+  }
+  return appStore.tasks.filter((t) => t.project_id === appStore.activeProjectId);
+}
+
+export function visibleTasks(): Task[] {
+  return scopedTasks().filter((t) => t.state !== "merged" && t.state !== "archived");
+}
+
+export function runningTasks(): Task[] {
+  return scopedTasks().filter((task) => taskGroup(task.state) === "running");
+}
+
+export function decisionTasks(): Task[] {
+  return scopedTasks().filter((task) => taskGroup(task.state) === "decision");
+}
+
+export function readyTasks(): Task[] {
+  return scopedTasks().filter((task) => taskGroup(task.state) === "ready");
+}
+
+export function pendingPlan() {
+  const session = appStore.activePlanSession;
+  if (!session) return null;
+  const scope = appStore.activeProjectId;
+  return scope === "all" || session.projectId === scope ? session : null;
+}
+
+export function projectTaskCounts(projectId: string) {
+  const counts = { decision: 0, ready: 0, running: 0 };
+  for (const task of appStore.tasks) {
+    if (task.project_id !== projectId) continue;
+    const group = taskGroup(task.state);
+    if (group !== "gone") counts[group]++;
+  }
+  if (appStore.activePlanSession?.projectId === projectId) counts.decision++;
+  return counts;
+}
+
+export function allCapsules(): CapsuleItem[] {
+  const list: CapsuleItem[] = [];
+  const session = pendingPlan();
+  if (session) {
+    const { plan, projectId } = session;
+    list.push({ kind: "plan", id: `plan:${plan.plan_id}`, plan, projectId });
+  }
+  for (const task of decisionTasks()) {
+    list.push({ kind: "decision", id: `task:${task.id}`, task });
+  }
+  for (const task of readyTasks()) {
+    list.push({ kind: "acceptance", id: `task:${task.id}`, task });
+  }
+  for (const task of runningTasks()) {
+    list.push({ kind: "running", id: `task:${task.id}`, task });
+  }
+  return list;
+}
+
+export function expandedCapsule(): CapsuleItem | null {
+  const id = appStore.expandedCardId;
+  if (!id) return null;
+  return allCapsules().find((c) => c.id === id) ?? null;
+}
+
+export function getUnresolvedDecision(taskId: string): DecisionRequiredPayload | null {
+  const detail = appStore.taskDetails[taskId];
+  if (!detail) return null;
+  const resolved = new Set<string>();
+  for (const ev of detail.events) {
+    if (ev.kind === "decision_resolved" && typeof ev.payload.card_id === "string") {
+      resolved.add(ev.payload.card_id);
+    }
+  }
+  for (let i = detail.events.length - 1; i >= 0; i--) {
+    const ev = detail.events[i];
+    if (ev.kind !== "decision_required" && ev.kind !== "error") continue;
+    const p = ev.payload as unknown as DecisionRequiredPayload;
+    if (p?.card_id && !resolved.has(p.card_id)) return p;
+  }
+  return null;
+}
+
+export function getLatestAcceptance(taskId: string): AcceptanceReadyPayload | null {
+  const detail = appStore.taskDetails[taskId];
+  if (!detail) return null;
+  for (let i = detail.events.length - 1; i >= 0; i--) {
+    const ev = detail.events[i];
+    if (ev.kind === "acceptance_ready") {
+      return ev.payload as unknown as AcceptanceReadyPayload;
+    }
+  }
+  return null;
+}
+
+export function getLatestConflictFiles(taskId: string): string[] {
+  const detail = appStore.taskDetails[taskId];
+  if (!detail) return [];
+  for (let i = detail.events.length - 1; i >= 0; i--) {
+    const ev = detail.events[i];
+    if (ev.kind === "conflict_detected") {
+      const files = ev.payload.conflict_files;
+      if (Array.isArray(files)) {
+        return files.map((f) => String(f));
+      }
+      return [];
+    }
+  }
+  return [];
+}
+
+interface TaskMilestone {
+  label: string;
+  time: string;
+  tone: "done" | "active" | "decision" | "ready";
+}
+
+export function taskMilestones(taskId: string): TaskMilestone[] {
+  const task = appStore.tasks.find((t) => t.id === taskId);
+  if (!task) return [];
+  const detail = appStore.taskDetails[taskId];
+  const out: TaskMilestone[] = [];
+  out.push({
+    label: task.branch_name !== "local" ? `Started on ${task.branch_name}` : "Started in workspace",
+    time: formatHHMM(task.created_at),
+    tone: "done",
+  });
+
+  if (detail && detail.checkpoints.length > 0) {
+    const latestCp = detail.checkpoints[detail.checkpoints.length - 1];
+    out.push({
+      label: `Snapshot #${detail.checkpoints.length} · ${latestCp.changed_files_count} files`,
+      time: formatHHMM(latestCp.created_at),
+      tone: "done",
+    });
+  }
+
+  if (detail) {
+    const conflicts = detail.events.filter((e) => e.kind === "conflict_detected");
+    if (conflicts.length > 0) {
+      out.push({
+        label: "Merge conflict detected",
+        time: formatHHMM(conflicts[conflicts.length - 1].timestamp),
+        tone: "decision",
+      });
+    }
+  }
+
+  if (task.state === "blocked") {
+    const lbl =
+      task.blocked_kind === "quota"
+        ? "Disk quota exceeded"
+        : task.blocked_kind === "permission"
+          ? "Awaiting approval"
+          : "Awaiting decision";
+    out.push({ label: lbl, time: formatHHMM(task.updated_at), tone: "decision" });
+  } else if (task.state === "failed") {
+    out.push({ label: "Paused after error", time: formatHHMM(task.updated_at), tone: "decision" });
+  } else if (task.state === "done") {
+    out.push({ label: "Ready to accept", time: formatHHMM(task.updated_at), tone: "ready" });
+  } else if (taskGroup(task.state) === "running") {
+    out.push({
+      label: task.stage || "Running in slot",
+      time: formatHHMM(task.updated_at),
+      tone: "active",
+    });
+  }
+
+  return out.slice(-4);
+}

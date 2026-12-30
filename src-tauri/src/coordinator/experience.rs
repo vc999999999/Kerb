@@ -24,7 +24,8 @@ pub fn extract_sql_table(cmd: &str) -> Option<String> {
     let mut start = 0;
     while let Some(rel) = lower[start..].find("from") {
         let idx = start + rel;
-        let prev_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let prev_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
         let end = idx + 4;
         let next_ok =
             end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
@@ -131,9 +132,9 @@ pub fn extract_contrastive_lesson_from_events(
             Some(tbl) => format!(
                 "{tbl} 查询曾耗时 {elapsed}s 未返回，后续优先抽样（LIMIT / 近1天分区）再按需扩量。"
             ),
-            None => format!(
-                "查询曾触发慢查询预警（{elapsed}s），后续优先先拿样本和核心指标再跑全量。"
-            ),
+            None => {
+                format!("查询曾触发慢查询预警（{elapsed}s），后续优先先拿样本和核心指标再跑全量。")
+            }
         };
         return Some(ExperienceSuggestion {
             lesson_id: ev.event_id.clone(),
@@ -274,8 +275,14 @@ mod tests {
     #[test]
     fn smooth_run_emits_no_lesson() {
         let events = vec![
-            mk_event(EventKind::Message, json!({"role":"user","text":"查昨日订单"})),
-            mk_event(EventKind::Message, json!({"role":"bot","text":"昨日共 1200 单"})),
+            mk_event(
+                EventKind::Message,
+                json!({"role":"user","text":"查昨日订单"}),
+            ),
+            mk_event(
+                EventKind::Message,
+                json!({"role":"bot","text":"昨日共 1200 单"}),
+            ),
         ];
         assert!(extract_contrastive_lesson_from_events(&events, "昨日共 1200 单").is_none());
     }
@@ -298,16 +305,22 @@ mod tests {
                 "context_preview": "psql -c \"SELECT * FROM dwd_order_wide\""
             }),
         )];
-        let mut resolved=mk_event(EventKind::DecisionResolved,json!({"action_id":"sample_rewrite","card_id":"approval"}));
-        resolved.seq=2;
+        let mut resolved = mk_event(
+            EventKind::DecisionResolved,
+            json!({"action_id":"sample_rewrite","card_id":"approval"}),
+        );
+        resolved.seq = 2;
         full_scan.push(resolved);
         let s1 = extract_contrastive_lesson_from_events(&full_scan, "改用 dt 分区后完成").unwrap();
         assert_eq!(s1.trigger_kind, "sql_full_scan");
-        assert_eq!(s1.lesson_id,full_scan[0].event_id);
-        full_scan.push(mk_event(EventKind::AcceptanceReady,json!({})));
-        assert!(extract_contrastive_lesson_from_events(&full_scan,"下一轮").is_none());
+        assert_eq!(s1.lesson_id, full_scan[0].event_id);
+        full_scan.push(mk_event(EventKind::AcceptanceReady, json!({})));
+        assert!(extract_contrastive_lesson_from_events(&full_scan, "下一轮").is_none());
         assert_eq!(s1.suggested_category, "schema");
-        assert_eq!(s1.suggested_guard_pattern.as_deref(), Some("dwd_order_wide"));
+        assert_eq!(
+            s1.suggested_guard_pattern.as_deref(),
+            Some("dwd_order_wide")
+        );
         assert!(s1.suggested_memory.contains("dwd_order_wide"));
 
         let slow = vec![mk_event(
@@ -329,13 +342,20 @@ mod tests {
             EventKind::Error,
             json!({"summary": "column dt does not exist"}),
         )];
-        let s1 = extract_contrastive_lesson_from_events(&err, "改用 biz_date 字段查询通过").unwrap();
+        let s1 =
+            extract_contrastive_lesson_from_events(&err, "改用 biz_date 字段查询通过").unwrap();
         assert_eq!(s1.trigger_kind, "error_recovery");
         assert!(s1.suggested_memory.contains("column dt does not exist"));
 
         let corr = vec![
-            mk_event(EventKind::Message, json!({"role":"user","text":"统计昨日 GMV"})),
-            mk_event(EventKind::Message, json!({"role":"user","text":"口径要剔除测试账号和退款订单"})),
+            mk_event(
+                EventKind::Message,
+                json!({"role":"user","text":"统计昨日 GMV"}),
+            ),
+            mk_event(
+                EventKind::Message,
+                json!({"role":"user","text":"口径要剔除测试账号和退款订单"}),
+            ),
         ];
         let s2 = extract_contrastive_lesson_from_events(&corr, "已剔除重算").unwrap();
         assert_eq!(s2.trigger_kind, "user_correction");

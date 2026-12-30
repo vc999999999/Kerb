@@ -104,10 +104,18 @@ mod imp {
 
     impl LeadResponse {
         fn ok(data: Value) -> Self {
-            Self { ok: true, data: Some(data), error: None }
+            Self {
+                ok: true,
+                data: Some(data),
+                error: None,
+            }
         }
         fn err(msg: impl Into<String>) -> Self {
-            Self { ok: false, data: None, error: Some(msg.into()) }
+            Self {
+                ok: false,
+                data: None,
+                error: Some(msg.into()),
+            }
         }
         fn from_result(res: Result<Value, String>) -> Self {
             match res {
@@ -223,7 +231,15 @@ mod imp {
         };
         let mut created = coordinator::dispatch_plan_items_with_adapter::<
             fn(&Task, usize) -> Option<AcpSpawnConfig>,
-        >(store, hub, runtime, &pid, &[item], None, req.adapter.as_deref())?;
+        >(
+            store,
+            hub,
+            runtime,
+            &pid,
+            &[item],
+            None,
+            req.adapter.as_deref(),
+        )?;
         let t = created.pop().ok_or("未能创建任务")?;
         Ok(json!({
             "id": t.id,
@@ -285,7 +301,10 @@ mod imp {
         runtime: &RuntimeManager,
         req: LeadRequest,
     ) -> Result<Value, String> {
-        let tid = req.task_id.filter(|s| !s.trim().is_empty()).ok_or("steer 需要 task_id")?;
+        let tid = req
+            .task_id
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("steer 需要 task_id")?;
         let body = req.message.unwrap_or_default();
         if body.trim().is_empty() {
             return Err("steer 需要 message".into());
@@ -321,15 +340,23 @@ mod imp {
                 payload: json!({ "to": "running", "stage": "继续执行总指挥指令..." }),
             })
             .map_err(|_| "无法更新任务状态")?;
-        hub.publish(HubEnvelope { event: ev, task: fresh.clone(), toast: None });
+        hub.publish(HubEnvelope {
+            event: ev,
+            task: fresh.clone(),
+            toast: None,
+        });
         runtime.spawn_task_turn(fresh.unwrap_or(task), spawn_prompt, None)?;
         Ok(json!({ "delivered": "resumed_turn" }))
     }
 
     fn cmd_diff(store: &EventStore, task_id: Option<&str>) -> Result<Value, String> {
-        let tid = task_id.filter(|s| !s.trim().is_empty()).ok_or("diff 需要 task_id")?;
+        let tid = task_id
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("diff 需要 task_id")?;
         let task = store.get_task(tid).map_err(|e| e.to_string())?;
-        let project = store.get_project(&task.project_id).map_err(|e| e.to_string())?;
+        let project = store
+            .get_project(&task.project_id)
+            .map_err(|e| e.to_string())?;
         let wt = worktree::task_workspace(&project, &task)?;
         let diff = worktree::collect_worktree_diff(&wt).map_err(|e| e.to_string())?;
         Ok(json!({
@@ -426,8 +453,7 @@ mod imp {
         rt_handle: tokio::runtime::Handle,
     ) -> Result<LeadBridgeHandle, String> {
         if let Some(parent) = sock_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("无法创建控制套接字目录: {e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建控制套接字目录: {e}"))?;
         }
         if sock_path.exists() {
             let _ = std::fs::remove_file(&sock_path);
@@ -446,8 +472,12 @@ mod imp {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let (h, s, hb, r) =
-                            (rt_handle.clone(), store.clone(), hub.clone(), runtime.clone());
+                        let (h, s, hb, r) = (
+                            rt_handle.clone(),
+                            store.clone(),
+                            hub.clone(),
+                            runtime.clone(),
+                        );
                         std::thread::spawn(move || handle_client(stream, h, s, hb, r));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -493,7 +523,10 @@ mod imp {
                 .unwrap();
 
             let mut handle = start_lead_bridge(store, hub, runtime, sock.clone()).unwrap();
-            assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
 
             let sock_c = sock.clone();
             let proj_id = proj.id.clone();
@@ -501,20 +534,29 @@ mod imp {
                 let status = send_cmd(&sock_c, json!({ "cmd": "status" }));
                 assert_eq!(status["ok"], true);
                 assert_eq!(status["data"]["projects"].as_array().unwrap().len(), 1);
-                assert_eq!(send_cmd(&sock_c, json!({ "cmd": "dna", "project_id": proj_id }))["ok"], true);
                 assert_eq!(
-                    send_cmd(&sock_c, json!({
-                        "cmd": "propose", "project_id": proj_id,
-                        "kind": "guard_allow", "pattern": "rm -rf /",
-                        "title": "Allow rm -rf", "rationale": "Should be blocked"
-                    }))["ok"],
+                    send_cmd(&sock_c, json!({ "cmd": "dna", "project_id": proj_id }))["ok"],
+                    true
+                );
+                assert_eq!(
+                    send_cmd(
+                        &sock_c,
+                        json!({
+                            "cmd": "propose", "project_id": proj_id,
+                            "kind": "guard_allow", "pattern": "rm -rf /",
+                            "title": "Allow rm -rf", "rationale": "Should be blocked"
+                        })
+                    )["ok"],
                     false
                 );
-                let ok_prop = send_cmd(&sock_c, json!({
-                    "cmd": "propose", "project_id": proj_id,
-                    "kind": "pitfall", "pattern": "Use pnpm instead of npm",
-                    "title": "Use pnpm", "rationale": "Avoid lockfile churn"
-                }));
+                let ok_prop = send_cmd(
+                    &sock_c,
+                    json!({
+                        "cmd": "propose", "project_id": proj_id,
+                        "kind": "pitfall", "pattern": "Use pnpm instead of npm",
+                        "title": "Use pnpm", "rationale": "Avoid lockfile churn"
+                    }),
+                );
                 assert_eq!(ok_prop["ok"], true);
                 assert_eq!(ok_prop["data"]["status"], "pending");
             })
@@ -540,8 +582,16 @@ mod imp {
 
             let sock_c = sock.clone();
             std::thread::spawn(move || {
-                assert!(start_lead_bridge(store.clone(), hub.clone(), runtime.clone(), sock_c.clone()).is_err());
-                let mut bridge = start_lead_bridge_with_handle(store, hub, runtime, sock_c.clone(), rt_handle).unwrap();
+                assert!(start_lead_bridge(
+                    store.clone(),
+                    hub.clone(),
+                    runtime.clone(),
+                    sock_c.clone()
+                )
+                .is_err());
+                let mut bridge =
+                    start_lead_bridge_with_handle(store, hub, runtime, sock_c.clone(), rt_handle)
+                        .unwrap();
                 assert_eq!(send_cmd(&sock_c, json!({ "cmd": "status" }))["ok"], true);
                 bridge.stop();
             })

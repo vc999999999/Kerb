@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { DotMatrix } from "../ui/DotMatrix";
 import {
   appStore,
   cancelActiveTask,
@@ -145,7 +146,12 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
       </Show>
 
       <div class="running-stage-summary">
-        <span class="status-ring" aria-hidden="true" />
+        <span class="running-matrix-badge" aria-hidden="true">
+          <DotMatrix
+            size="sm"
+            mode={props.task.state === "reviewing" ? "reviewing" : "running"}
+          />
+        </span>
         <span>{props.task.stage || "Running silently in worktree"}</span>
       </div>
 

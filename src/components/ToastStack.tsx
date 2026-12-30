@@ -1,4 +1,5 @@
-import { For } from "solid-js";
+import { AlertTriangle, ArrowRight, Gauge, ShieldAlert } from "lucide-solid";
+import { For, Match, Switch } from "solid-js";
 import {
   appStore,
   dismissToast,
@@ -21,15 +22,30 @@ export function ToastStack() {
             }}
           >
             <div class="toast-head">
-              <span>{toast.kind === "quota" ? "Quota" : toast.kind === "permission" ? "Approval" : "Attention"}</span>
-              <span style={{ color: "var(--text-muted)" }}>View →</span>
+              <span class="toast-kind">
+                <Switch fallback={<AlertTriangle size={13} strokeWidth={2} aria-hidden="true" />}>
+                  <Match when={toast.kind === "quota"}>
+                    <Gauge size={13} strokeWidth={2} aria-hidden="true" />
+                  </Match>
+                  <Match when={toast.kind === "permission"}>
+                    <ShieldAlert size={13} strokeWidth={2} aria-hidden="true" />
+                  </Match>
+                </Switch>
+                <span>
+                  {toast.kind === "quota"
+                    ? "Quota"
+                    : toast.kind === "permission"
+                      ? "Approval"
+                      : "Attention"}
+                </span>
+              </span>
+              <span class="toast-cta">
+                <span>View</span>
+                <ArrowRight size={11.5} strokeWidth={2.2} aria-hidden="true" />
+              </span>
             </div>
-            <div style={{ "font-size": "13px", "font-weight": "600" }}>
-              {toast.title}
-            </div>
-            <div style={{ "font-size": "12px", color: "var(--text-secondary)" }}>
-              {toast.summary}
-            </div>
+            <div class="toast-title">{toast.title}</div>
+            <div class="toast-summary">{toast.summary}</div>
           </div>
         )}
       </For>

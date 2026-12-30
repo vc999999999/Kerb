@@ -1,7 +1,20 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Gauge,
+  Layers,
+  Plus,
+  X,
+} from "lucide-solid";
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import {
+  allCapsules,
   appStore,
-  cancelActiveTask,
+  collapseExpandedCard,
+  cycleExpandedCard,
   decisionTasks,
   ensureTaskDetail,
   expandedCapsule,
@@ -9,18 +22,21 @@ import {
   getLatestConflictFiles,
   getUnresolvedDecision,
   openQuickDispatch,
-  projectName,
+  pendingPlanCount,
   quickInitWorkspace,
   readyTasks,
   runningTasks,
   setAppStore,
+  taskMilestones,
   toggleExpandCard,
+  type CapsuleItem,
 } from "../store/appStore";
 import { formatMB, type Task } from "../types/protocol";
 import { AcceptanceFocusCard } from "./deck/AcceptanceFocusCard";
 import { DecisionFocusCard } from "./deck/DecisionFocusCard";
 import { PlanFocusCard } from "./deck/PlanFocusCard";
 import { RunningFocusCard } from "./deck/RunningFocusCard";
+import { DotMatrix } from "./ui/DotMatrix";
 
 function formatElapsed(iso: string, nowMs: number): string {
   const start = Date.parse(iso);
@@ -32,24 +48,59 @@ function formatElapsed(iso: string, nowMs: number): string {
   return `${mins}m ${rem}s`;
 }
 
-function decisionReasonText(task: Task): string {
-  const conflicts = getLatestConflictFiles(task.id);
-  if (task.stage.includes("冲突") || conflicts.length > 0) return "Conflict";
-  const dec = getUnresolvedDecision(task.id);
-  const kind = dec?.kind ?? task.blocked_kind;
-  if (kind === "quota") return `Quota · ${formatMB(task.disk_usage_bytes)}`;
-  if (kind === "permission") return "Approval";
-  if (kind === "question") return "Question";
-  if (task.stage.includes("重启中断")) return "Interrupted";
-  if (task.state === "failed") return "Failed";
-  return "Waiting";
+function slotCode(idx: number): string {
+  return `S${String(idx + 1).padStart(2, "0")}`;
 }
 
-function readyTestShort(task: Task): { text: string; cls: string } {
-  const acc = getLatestAcceptance(task.id);
-  if (acc?.test_status === "passed") return { text: "PASSED", cls: "passed" };
-  if (acc?.test_status === "failed") return { text: "FAILED", cls: "failed" };
-  return { text: "READY", cls: "none" };
+function actorShortLabel(title: string): string {
+  const trimmed = title.trim();
+  if (trimmed.length <= 12) return trimmed;
+  return trimmed.slice(0, 11) + "…";
+}
+
+function decisionKindTag(task: Task): string {
+  const conflicts = getLatestConflictFiles(task.id);
+  if (task.stage.includes("冲突") || conflicts.length > 0) return "CONFLICT";
+  const dec = getUnresolvedDecision(task.id);
+  const kind = dec?.kind ?? task.blocked_kind;
+  if (kind === "quota") return "QUOTA";
+  if (kind === "permission") return "APPROVAL";
+  if (kind === "question") return "QUESTION";
+  if (task.stage.includes("重启中断")) return "INTERRUPTED";
+  return "ERROR";
+}
+
+function decisionShortBadge(task: Task): string {
+  const tag = decisionKindTag(task);
+  if (tag === "APPROVAL") return "PERM";
+  if (tag === "CONFLICT") return "CONF";
+  if (tag === "INTERRUPTED") return "STOP";
+  if (tag === "QUESTION") return "ASK";
+  if (tag === "ERROR") return "ERR";
+  return tag;
+}
+
+function capsuleTone(item: CapsuleItem): "peach" | "honey" | "orchid" | "cobalt" | "jade" {
+  if (item.kind === "plan") return "orchid";
+  if (item.kind === "acceptance") return "cobalt";
+  if (item.kind === "running") return "jade";
+  return item.task.blocked_kind === "quota" ? "honey" : "peach";
+}
+
+function capsuleKindMeta(item: CapsuleItem): string {
+  if (item.kind === "plan") return `PLAN · ${item.plan.items.length} TASKS`;
+  if (item.kind === "acceptance") {
+    const acc = getLatestAcceptance(item.task.id);
+    if (acc?.test_status === "passed") return "READY · TESTS PASSED";
+    if (acc?.test_status === "failed") return "READY · TESTS FAILED";
+    return "READY TO ACCEPT";
+  }
+  if (item.kind === "running") return item.task.state === "reviewing" ? "REVIEWING" : "RUNNING";
+  return `DECISION · ${decisionKindTag(item.task)}`;
+}
+
+function capsuleTitle(item: CapsuleItem): string {
+  return item.kind === "plan" ? item.plan.original_prompt : item.task.title;
 }
 
 export function FocusDeck() {
@@ -57,8 +108,9 @@ export function FocusDeck() {
   const [quickInitError, setQuickInitError] = createSignal<string | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
 
-  const showProjectTag = () =>
-    appStore.activeProjectId === "all" && appStore.projects.length > 1;
+  const decisions = () => decisionTasks();
+  const readies = () => readyTasks();
+  const runnings = () => runningTasks();
 
   const pendingPlan = () => {
     const s = appStore.activePlanSession;
@@ -69,19 +121,34 @@ export function FocusDeck() {
     return s;
   };
 
-  const decisions = () => decisionTasks();
-  const readies = () => readyTasks();
-  const runnings = () => runningTasks();
+  const decisionCount = () => decisions().length + pendingPlanCount();
+  const totalCount = () => decisionCount() + readies().length + runnings().length;
+  const slotCapacity = createMemo(() => Math.max(4, runnings().length));
 
-  const decisionGroupCount = () => decisions().length + (pendingPlan() ? 1 : 0);
-  const totalCount = () => decisionGroupCount() + readies().length + runnings().length;
+  const slotList = createMemo(() => {
+    const r = runnings();
+    return Array.from({ length: slotCapacity() }, (_, i) => ({
+      code: slotCode(i),
+      task: r[i] ?? null,
+    }));
+  });
 
-  const expandedGroup = createMemo<"none" | "decision" | "ready" | "running">(() => {
-    const active = expandedCapsule();
-    if (!active) return "none";
-    if (active.kind === "decision" || active.kind === "plan") return "decision";
-    if (active.kind === "acceptance") return "ready";
-    return "running";
+  const activeItem = () => expandedCapsule();
+
+  const activeRunningSlot = createMemo(() => {
+    const item = activeItem();
+    if (!item || item.kind !== "running") return null;
+    const idx = runnings().findIndex((t) => t.id === item.task.id);
+    if (idx === -1) return null;
+    return slotCode(idx);
+  });
+
+  const activeIndexText = createMemo(() => {
+    const list = allCapsules();
+    const cur = appStore.expandedCardId;
+    const idx = list.findIndex((c) => c.id === cur);
+    if (idx === -1) return "";
+    return `${idx + 1} / ${list.length}`;
   });
 
   createEffect(() => {
@@ -90,6 +157,10 @@ export function FocusDeck() {
     }
     for (const t of readies()) {
       if (!appStore.taskDetails[t.id]) void ensureTaskDetail(t.id);
+    }
+    const item = activeItem();
+    if (item && item.kind !== "plan" && !appStore.taskDetails[item.task.id]) {
+      void ensureTaskDetail(item.task.id);
     }
   });
 
@@ -114,7 +185,7 @@ export function FocusDeck() {
   };
 
   return (
-    <main class={`capsule-stage ${totalCount() === 0 ? "empty" : ""}`}>
+    <main class={`fleet-stage ${totalCount() === 0 ? "empty" : ""}`}>
       <Show
         when={!(appStore.mode === "live" && appStore.projects.length === 0)}
         fallback={
@@ -152,304 +223,385 @@ export function FocusDeck() {
           when={totalCount() > 0}
           fallback={
             <div class="queue-zero" role="status">
-              <div class="queue-zero-mark" aria-hidden="true" />
-              <div class="queue-zero-title">All Clear</div>
+              <DotMatrix size="md" mode="idle" class="empty-mark" />
+              <div class="queue-zero-title">No active tasks</div>
               <div class="queue-zero-sub">
-                Press ⌘N to start a task · T to switch theme
+                Press <span class="kbd">⌘N</span> to start a task · <span class="kbd">T</span> to switch theme
               </div>
               <button
                 type="button"
-                class="btn primary sm queue-zero-btn"
+                class="fleet-primary-cta"
                 onClick={() => openQuickDispatch()}
               >
+                <Plus size={14} strokeWidth={2} aria-hidden="true" />
                 <span>New Task</span>
-                <span class="kbd">⌘N</span>
+                <span class="kbd cta-kbd">⌘N</span>
               </button>
             </div>
           }
         >
-          <div class="capsule-board" data-expanded-group={expandedGroup()}>
-            {/* Column 1: Decision */}
-            <section
-              class={`capsule-group capsule-lane decision ${expandedGroup() === "decision" ? "is-expanded" : ""}`}
-              data-group="decision"
-            >
-              <div class="capsule-group-head decision">
-                <span class="capsule-group-label">
-                  <span class="pill-dot decision" />
-                  <span>Decision</span>
-                </span>
-                <span class="capsule-group-count mono">{decisionGroupCount()}</span>
-              </div>
-
-              <div class="capsule-list">
-                <Show
-                  when={decisionGroupCount() > 0}
-                  fallback={<div class="lane-empty">No decisions</div>}
-                >
-                  <Show when={pendingPlan()}>
-                    {(planSession) => {
-                      const cardId = () => `plan:${planSession().plan.plan_id}`;
-                      const expanded = () => appStore.expandedCardId === cardId();
-                      return (
-                        <div
-                          class={`task-capsule plan ${expanded() ? "expanded" : ""}`}
-                          data-card-id={cardId()}
-                        >
-                          <div
-                            class="capsule-row"
-                            role="button"
-                            tabIndex={0}
-                            aria-expanded={expanded()}
-                            onClick={() => toggleExpandCard(cardId())}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                toggleExpandCard(cardId());
-                              }
-                            }}
-                          >
-                            <div class="capsule-row-top">
-                              <span class="capsule-chevron">{expanded() ? "▾" : "▸"}</span>
-                              <span class="pill-dot plan" />
-                              <span class="capsule-title">{planSession().plan.original_prompt}</span>
-                            </div>
-                            <div class="capsule-row-meta">
-                              <Show when={showProjectTag()}>
-                                <span class="proj-tag">{projectName(planSession().projectId)}</span>
-                              </Show>
-                              <span class="capsule-chip plan">
-                                Plan · {planSession().plan.items.length} tasks
+          {/* Full-bleed Native Split-Pane Workbench */}
+          <div class="fleet-workbench">
+            {/* LEFT: Flat Task List & Compact Slot Strip */}
+            <section class="fleet-console" aria-label="Tasks and worker slots">
+              <div class="actors-tray">
+                {/* Decision Group */}
+                <Show when={decisionCount() > 0}>
+                  <div class="actor-group" data-group="decision">
+                    <div class="actor-group-label">
+                      <span>Decision</span>
+                      <span class="group-count-badge mono">{decisionCount()}</span>
+                    </div>
+                    <div class="actor-grid">
+                      <Show when={pendingPlan()}>
+                        {(ps) => {
+                          const cid = () => `plan:${ps().plan.plan_id}`;
+                          const selected = () => appStore.expandedCardId === cid();
+                          return (
+                            <button
+                              type="button"
+                              class="actor-pill task-capsule plan"
+                              data-color="orchid"
+                              data-card-id={cid()}
+                              aria-pressed={selected()}
+                              onClick={() => toggleExpandCard(cid())}
+                            >
+                              <span class="actor-icon" aria-hidden="true">
+                                <Layers size={14.5} strokeWidth={1.85} />
                               </span>
-                            </div>
-                          </div>
+                              <span class="actor-name">{ps().plan.original_prompt}</span>
+                              <span class="actor-badge mono">{ps().plan.items.length}</span>
+                            </button>
+                          );
+                        }}
+                      </Show>
 
-                          <Show when={expanded()}>
-                            <div class="capsule-body">
-                              <PlanFocusCard
-                                projectId={planSession().projectId}
-                                plan={planSession().plan}
-                                embedded
-                              />
-                            </div>
-                          </Show>
-                        </div>
-                      );
-                    }}
-                  </Show>
-
-                  <For each={decisions()}>
-                    {(task) => {
-                      const cardId = `task:${task.id}`;
-                      const expanded = () => appStore.expandedCardId === cardId;
-                      const isQuota = () => task.blocked_kind === "quota";
-                      return (
-                        <div
-                          class={`task-capsule decision ${isQuota() ? "quota" : ""} ${expanded() ? "expanded" : ""}`}
-                          data-card-id={cardId}
-                        >
-                          <div
-                            class="capsule-row"
-                            role="button"
-                            tabIndex={0}
-                            aria-expanded={expanded()}
-                            onClick={() => toggleExpandCard(cardId)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                toggleExpandCard(cardId);
-                              }
-                            }}
-                          >
-                            <div class="capsule-row-top">
-                              <span class="capsule-chevron">{expanded() ? "▾" : "▸"}</span>
-                              <span class={`pill-dot ${isQuota() ? "quota" : "decision"}`} />
-                              <span class="capsule-title">{task.title}</span>
-                            </div>
-                            <div class="capsule-row-meta">
-                              <Show when={showProjectTag()}>
-                                <span class="proj-tag">{projectName(task.project_id)}</span>
-                              </Show>
-                              <span class={`capsule-chip ${isQuota() ? "quota" : "decision"}`}>
-                                {decisionReasonText(task)}
+                      <For each={decisions()}>
+                        {(task) => {
+                          const cid = `task:${task.id}`;
+                          const selected = () => appStore.expandedCardId === cid;
+                          const color = () => (task.blocked_kind === "quota" ? "honey" : "peach");
+                          return (
+                            <button
+                              type="button"
+                              class={`actor-pill task-capsule decision ${task.blocked_kind === "quota" ? "quota" : ""}`}
+                              data-color={color()}
+                              data-card-id={cid}
+                              aria-pressed={selected()}
+                              onClick={() => toggleExpandCard(cid)}
+                            >
+                              <span class="actor-icon" aria-hidden="true">
+                                <Show
+                                  when={task.blocked_kind === "quota"}
+                                  fallback={<AlertTriangle size={14.5} strokeWidth={1.85} />}
+                                >
+                                  <Gauge size={14.5} strokeWidth={1.85} />
+                                </Show>
                               </span>
-                            </div>
-                          </div>
-
-                          <Show when={expanded()}>
-                            <div class="capsule-body">
-                              <DecisionFocusCard task={task} embedded />
-                            </div>
-                          </Show>
-                        </div>
-                      );
-                    }}
-                  </For>
+                              <span class="actor-name">{task.title}</span>
+                              <span class="actor-badge mono">{decisionShortBadge(task)}</span>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </div>
                 </Show>
-              </div>
-            </section>
 
-            {/* Column 2: Ready */}
-            <section
-              class={`capsule-group capsule-lane ready ${expandedGroup() === "ready" ? "is-expanded" : ""}`}
-              data-group="ready"
-            >
-              <div class="capsule-group-head ready">
-                <span class="capsule-group-label">
-                  <span class="pill-dot ready" />
-                  <span>Ready</span>
-                </span>
-                <span class="capsule-group-count mono">{readies().length}</span>
-              </div>
-
-              <div class="capsule-list">
-                <Show
-                  when={readies().length > 0}
-                  fallback={<div class="lane-empty">Nothing ready</div>}
-                >
-                  <For each={readies()}>
-                    {(task) => {
-                      const cardId = `task:${task.id}`;
-                      const expanded = () => appStore.expandedCardId === cardId;
-                      const acc = () => getLatestAcceptance(task.id);
-                      const fileCount = () => acc()?.changed_files?.length ?? 0;
-                      const testInfo = () => readyTestShort(task);
-                      return (
-                        <div
-                          class={`task-capsule ready ${expanded() ? "expanded" : ""}`}
-                          data-card-id={cardId}
-                        >
-                          <div
-                            class="capsule-row"
-                            role="button"
-                            tabIndex={0}
-                            aria-expanded={expanded()}
-                            onClick={() => toggleExpandCard(cardId)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                toggleExpandCard(cardId);
-                              }
-                            }}
-                          >
-                            <div class="capsule-row-top">
-                              <span class="capsule-chevron">{expanded() ? "▾" : "▸"}</span>
-                              <span class="pill-dot ready" />
-                              <span class="capsule-title">{task.title}</span>
-                            </div>
-                            <div class="capsule-row-meta">
-                              <Show when={showProjectTag()}>
-                                <span class="proj-tag">{projectName(task.project_id)}</span>
-                              </Show>
-                              <span class={`focus-test-badge ${testInfo().cls}`}>
-                                {testInfo().text}
+                {/* Ready Group */}
+                <Show when={readies().length > 0}>
+                  <div class="actor-group" data-group="ready">
+                    <div class="actor-group-label">
+                      <span>Ready</span>
+                      <span class="group-count-badge mono">{readies().length}</span>
+                    </div>
+                    <div class="actor-grid">
+                      <For each={readies()}>
+                        {(task) => {
+                          const cid = `task:${task.id}`;
+                          const selected = () => appStore.expandedCardId === cid;
+                          const acc = () => getLatestAcceptance(task.id);
+                          return (
+                            <button
+                              type="button"
+                              class="actor-pill task-capsule ready"
+                              data-color="cobalt"
+                              data-card-id={cid}
+                              aria-pressed={selected()}
+                              onClick={() => toggleExpandCard(cid)}
+                            >
+                              <span class="actor-icon" aria-hidden="true">
+                                <Check size={14.5} strokeWidth={2.2} />
                               </span>
-                              <Show when={fileCount() > 0}>
-                                <span class="capsule-meta mono">{fileCount()} files</span>
+                              <span class="actor-name">{task.title}</span>
+                              <Show when={(acc()?.changed_files?.length ?? 0) > 0}>
+                                <span class="actor-badge mono">{acc()!.changed_files.length}f</span>
                               </Show>
-                              <span class="capsule-meta mono">
-                                {formatMB(acc()?.disk_usage_bytes ?? task.disk_usage_bytes)}
-                              </span>
-                            </div>
-                          </div>
-
-                          <Show when={expanded()}>
-                            <div class="capsule-body">
-                              <AcceptanceFocusCard task={task} embedded />
-                            </div>
-                          </Show>
-                        </div>
-                      );
-                    }}
-                  </For>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </div>
                 </Show>
-              </div>
-            </section>
 
-            {/* Column 3: Running */}
-            <section
-              class={`capsule-group capsule-lane running ${expandedGroup() === "running" ? "is-expanded" : ""}`}
-              data-group="running"
-            >
-              <div class="capsule-group-head running">
-                <span class="capsule-group-label">
-                  <span class="pill-dot running" />
-                  <span>Running</span>
-                </span>
-                <span class="capsule-group-count mono">{runnings().length}</span>
-              </div>
-
-              <div class="capsule-list">
-                <Show
-                  when={runnings().length > 0}
-                  fallback={<div class="lane-empty">No active tasks</div>}
-                >
-                  <For each={runnings()}>
-                    {(task) => {
-                      const cardId = `task:${task.id}`;
-                      const expanded = () => appStore.expandedCardId === cardId;
-                      return (
-                        <div
-                          class={`task-capsule running ${expanded() ? "expanded" : ""}`}
-                          data-card-id={cardId}
-                        >
-                          <div
-                            class="capsule-row"
-                            role="button"
-                            tabIndex={0}
-                            aria-expanded={expanded()}
-                            onClick={() => toggleExpandCard(cardId)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                toggleExpandCard(cardId);
-                              }
-                            }}
-                          >
-                            <div class="capsule-row-top">
-                              <span class="capsule-chevron">{expanded() ? "▾" : "▸"}</span>
-                              <span class="pill-dot running live-breath" />
-                              <span class="capsule-title muted">{task.title}</span>
-                              <button
-                                type="button"
-                                class="btn ghost sm capsule-abort-btn"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void cancelActiveTask(task.id);
-                                }}
-                              >
-                                Abort
-                              </button>
-                            </div>
-                            <div class="capsule-row-meta">
-                              <Show when={showProjectTag()}>
-                                <span class="proj-tag">{projectName(task.project_id)}</span>
-                              </Show>
-                              <span class="capsule-stage">{task.stage || "Running"}</span>
-                              <span class="capsule-meta mono">
+                {/* Running Group */}
+                <Show when={runnings().length > 0}>
+                  <div class="actor-group" data-group="running">
+                    <div class="actor-group-label">
+                      <span>Running</span>
+                      <span class="group-count-badge mono">{runnings().length}</span>
+                    </div>
+                    <div class="actor-grid">
+                      <For each={runnings()}>
+                        {(task, idx) => {
+                          const cid = `task:${task.id}`;
+                          const selected = () => appStore.expandedCardId === cid;
+                          return (
+                            <button
+                              type="button"
+                              class="actor-pill task-capsule running"
+                              data-color="jade"
+                              data-state="active"
+                              data-card-id={cid}
+                              aria-pressed={selected()}
+                              onClick={() => toggleExpandCard(cid)}
+                            >
+                              <span class="actor-icon" aria-hidden="true">
+                                <DotMatrix
+                                  size="sm"
+                                  mode={task.state === "reviewing" ? "reviewing" : "running"}
+                                />
+                              </span>
+                              <span class="actor-name">{task.title}</span>
+                              <span class="actor-slot-tag mono">{slotCode(idx())}</span>
+                              <span class="actor-badge mono">
                                 {formatElapsed(task.updated_at || task.created_at, nowMs())}
                               </span>
-                              <span class="capsule-meta mono">
-                                {formatMB(task.disk_usage_bytes)}
-                              </span>
-                            </div>
-                            <Show when={!expanded()}>
-                              <span class="capsule-shimmer" aria-hidden="true" />
-                            </Show>
-                          </div>
-
-                          <Show when={expanded()}>
-                            <div class="capsule-body">
-                              <RunningFocusCard task={task} embedded />
-                            </div>
-                          </Show>
-                        </div>
-                      );
-                    }}
-                  </For>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </div>
                 </Show>
               </div>
+
+              {/* Minimal Route Connector / Divider */}
+              <div class="fleet-route-bar" aria-hidden="true">
+                <Show
+                  when={activeRunningSlot() && activeItem()?.kind === "running"}
+                  fallback={<span class="fleet-route-idle-line" />}
+                >
+                  <span class="fleet-route-chip mono">
+                    <span>
+                      {actorShortLabel((activeItem() as Extract<CapsuleItem, { kind: "running" }>).task.title)}
+                    </span>
+                    <ArrowRight size={10.5} strokeWidth={2} />
+                    <span>{activeRunningSlot()}</span>
+                  </span>
+                  <span class="fleet-route-dash" />
+                </Show>
+              </div>
+
+              {/* Architectural Flat 4-Slot Strip */}
+              <div class="console-section-head slots-head">
+                <h2>Worktree Slots</h2>
+                <span class="busy-pill mono">
+                  {runnings().length}/{slotCapacity()} busy
+                </span>
+              </div>
+
+              <div class="slot-deck">
+                <For each={slotList()}>
+                  {(slot) => {
+                    const occupied = () => Boolean(slot.task);
+                    const selected = () =>
+                      slot.task ? appStore.expandedCardId === `task:${slot.task.id}` : false;
+                    return (
+                      <button
+                        type="button"
+                        class={`slot-tile ${occupied() ? "occupied" : ""}`}
+                        data-color={occupied() ? "jade" : undefined}
+                        aria-pressed={selected()}
+                        disabled={!occupied()}
+                        onClick={() => slot.task && toggleExpandCard(`task:${slot.task.id}`)}
+                      >
+                        <div class="slot-tile-top">
+                          <small class="mono">{slot.code}</small>
+                          <DotMatrix
+                            size="sm"
+                            mode={
+                              slot.task
+                                ? slot.task.state === "reviewing"
+                                  ? "reviewing"
+                                  : "running"
+                                : "idle"
+                            }
+                          />
+                        </div>
+                        <div class="slot-tile-foot">
+                          <span class="slot-name">
+                            {slot.task ? actorShortLabel(slot.task.title) : "Standby"}
+                          </span>
+                          <Show when={slot.task}>
+                            {(t) => (
+                              <span class="slot-meta mono">
+                                {formatMB(t().disk_usage_bytes)}
+                              </span>
+                            )}
+                          </Show>
+                        </div>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
             </section>
+
+            {/* RIGHT: Flat Native Result Inspector */}
+            <aside class="fleet-inspector" aria-label="Task result inspector">
+              <Show
+                when={activeItem()}
+                keyed
+                fallback={
+                  <div class="inspector-empty">
+                    <DotMatrix size="md" mode="idle" class="empty-mark" />
+                    <div class="inspector-empty-title">Select a task to inspect</div>
+                    <div class="inspector-empty-hints">
+                      <span class="hint-item">
+                        <span class="kbd">↑</span>
+                        <span class="kbd">↓</span>
+                        <span>navigate</span>
+                      </span>
+                      <span class="hint-sep">·</span>
+                      <span class="hint-item">
+                        <span class="kbd">ESC</span>
+                        <span>close</span>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      class="fleet-primary-cta"
+                      onClick={() => openQuickDispatch()}
+                    >
+                      <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                      <span>New Task</span>
+                      <span class="kbd cta-kbd">⌘N</span>
+                    </button>
+                  </div>
+                }
+              >
+                {(item) => {
+                  const color = () => capsuleTone(item);
+                  const milestones = () =>
+                    item.kind === "plan"
+                      ? [
+                          {
+                            label: `Split into ${item.plan.items.length} isolated tasks`,
+                            time: "NOW",
+                            tone: "decision" as const,
+                          },
+                          {
+                            label: "Awaiting confirmation to launch",
+                            time: "GATE",
+                            tone: "decision" as const,
+                          },
+                        ]
+                      : taskMilestones(item.task.id);
+
+                  return (
+                    <div class="inspector-active capsule-body" data-color={color()}>
+                      {/* Clean Native Inspector Header */}
+                      <div class="inspector-head">
+                        <div class="inspector-title-block">
+                          <div class="inspector-eyebrow mono">
+                            <span class="inspector-status-dot" aria-hidden="true" />
+                            <span>{capsuleKindMeta(item)}</span>
+                            <Show when={activeIndexText()}>
+                              <span>· {activeIndexText()}</span>
+                            </Show>
+                          </div>
+                          <h2 class="inspector-title">{capsuleTitle(item)}</h2>
+                        </div>
+                        <div class="inspector-nav">
+                          <button
+                            type="button"
+                            class="round-nav-btn"
+                            title="Previous (↑)"
+                            aria-label="Previous task"
+                            onClick={() => cycleExpandedCard(-1)}
+                          >
+                            <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            class="round-nav-btn"
+                            title="Next (↓)"
+                            aria-label="Next task"
+                            onClick={() => cycleExpandedCard(1)}
+                          >
+                            <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            class="round-nav-btn"
+                            title="Close (ESC)"
+                            aria-label="Close inspector"
+                            onClick={collapseExpandedCard}
+                          >
+                            <X size={13} strokeWidth={2} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Minimal Milestone Timeline */}
+                      <div class="inspector-timeline">
+                        <For each={milestones()}>
+                          {(m) => (
+                            <div class={`milestone-row ${m.tone}`}>
+                              <span class="milestone-dot" />
+                              <span class="milestone-label">{m.label}</span>
+                              <span class="milestone-time mono">{m.time}</span>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+
+                      {/* Direct Result Content (zero outer card box) */}
+                      <div class="inspector-sheet">
+                        <Switch>
+                          <Match when={item.kind === "decision"}>
+                            <DecisionFocusCard
+                              task={(item as Extract<CapsuleItem, { kind: "decision" }>).task}
+                              embedded
+                            />
+                          </Match>
+                          <Match when={item.kind === "plan"}>
+                            {(() => {
+                              const p = item as Extract<CapsuleItem, { kind: "plan" }>;
+                              return <PlanFocusCard projectId={p.projectId} plan={p.plan} embedded />;
+                            })()}
+                          </Match>
+                          <Match when={item.kind === "acceptance"}>
+                            <AcceptanceFocusCard
+                              task={(item as Extract<CapsuleItem, { kind: "acceptance" }>).task}
+                              embedded
+                            />
+                          </Match>
+                          <Match when={item.kind === "running"}>
+                            <RunningFocusCard
+                              task={(item as Extract<CapsuleItem, { kind: "running" }>).task}
+                              embedded
+                            />
+                          </Match>
+                        </Switch>
+                      </div>
+                    </div>
+                  );
+                }}
+              </Show>
+            </aside>
           </div>
         </Show>
       </Show>

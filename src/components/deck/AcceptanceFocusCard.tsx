@@ -1,3 +1,4 @@
+import { MoreHorizontal } from "lucide-solid";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { kerbApi } from "../../api/kerb";
 import {
@@ -345,7 +346,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
               aria-label="More options"
               onClick={() => setEscapeMenuOpen((v) => !v)}
             >
-              ⋯
+              <MoreHorizontal size={15} strokeWidth={2} aria-hidden="true" />
             </button>
             <Show when={escapeMenuOpen()}>
               <div class="more-menu-popover escape-popover">

@@ -1,3 +1,14 @@
+import {
+  ChevronDown,
+  Moon,
+  MoreHorizontal,
+  Plus,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Sun,
+  Zap,
+} from "lucide-solid";
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   activeProject,
@@ -15,27 +26,72 @@ import {
   simulateAlert,
   toggleTheme,
 } from "../store/appStore";
+import { RollingNumber } from "./ui/RollingNumber";
 
 function highlightLane(group: "decision" | "ready" | "running"): void {
-  const el = document.querySelector(`.capsule-group[data-group="${group}"]`) as HTMLElement | null;
+  const el = document.querySelector(`.actor-group[data-group="${group}"]`) as HTMLElement | null;
   if (el) {
     el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
     el.classList.remove("lane-ping");
     void el.offsetWidth;
     el.classList.add("lane-ping");
-    window.setTimeout(() => el.classList.remove("lane-ping"), 650);
+    window.setTimeout(() => el.classList.remove("lane-ping"), 700);
   }
   setAppStore("ambientPopover", null);
 }
 
 export function AmbientPill() {
   const [bumping, setBumping] = createSignal(false);
+  const [thumbStyle, setThumbStyle] = createSignal<{ x: number; w: number; visible: boolean }>({
+    x: 0,
+    w: 0,
+    visible: false,
+  });
   let lastTick = appStore.runningPulseTick;
   let headerRef: HTMLElement | undefined;
+  let wsTrackRef: HTMLDivElement | undefined;
 
   const runningCount = () => runningTasks().length;
   const decisionCount = () => decisionTasks().length + pendingPlanCount();
   const readyCount = () => readyTasks().length;
+
+  const syncThumb = () => {
+    const track = wsTrackRef;
+    if (!track) {
+      setThumbStyle((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const activeChip = track.querySelector(".ambient-ws-chip.active") as HTMLElement | null;
+    if (!activeChip) {
+      setThumbStyle((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    setThumbStyle({
+      x: activeChip.offsetLeft,
+      w: activeChip.offsetWidth,
+      visible: true,
+    });
+  };
+
+  createEffect(() => {
+    void appStore.activeProjectId;
+    void appStore.projects.length;
+    void appStore.projects.map((p) => p.name).join("|");
+    const raf = window.requestAnimationFrame(syncThumb);
+    onCleanup(() => window.cancelAnimationFrame(raf));
+  });
+
+  createEffect(() => {
+    const track = wsTrackRef;
+    if (!track || appStore.projects.length === 0 || appStore.projects.length > 3) return;
+    const ro = new ResizeObserver(() => syncThumb());
+    ro.observe(track);
+    window.addEventListener("resize", syncThumb);
+    onCleanup(() => {
+      ro.disconnect();
+      window.removeEventListener("resize", syncThumb);
+    });
+  });
 
   createEffect(() => {
     const tick = appStore.runningPulseTick;
@@ -96,7 +152,7 @@ export function AmbientPill() {
             onClick={() => setAppStore("ambientPopover", null)}
             title="Kerb"
           >
-            <span class="brand-mark" />
+            <span class="brand-mark" aria-hidden="true" />
             <span>Kerb</span>
             <Show when={appStore.mode === "demo"}>
               <span class="mode-chip">Demo</span>
@@ -132,7 +188,7 @@ export function AmbientPill() {
                     >
                       <span class={`proj-dot ${scopeLive() ? "live" : ""}`} />
                       <span class="ambient-repo-label">{scopeLabel()}</span>
-                      <span class="ambient-caret">▾</span>
+                      <ChevronDown size={13} strokeWidth={2} class="ambient-caret" />
                     </button>
 
                     <Show when={appStore.ambientPopover === "repo"}>
@@ -201,36 +257,46 @@ export function AmbientPill() {
                   </div>
                 }
               >
-                <Show when={appStore.projects.length > 1}>
-                  <button
-                    type="button"
-                    class={`ambient-ws-chip ${appStore.activeProjectId === "all" ? "active" : ""}`}
-                    onClick={() => setActiveProject("all")}
-                  >
-                    All
-                  </button>
-                </Show>
-                <For each={appStore.projects}>
-                  {(proj) => {
-                    const counts = () => projectTaskCounts(proj.id);
-                    const active = () =>
-                      appStore.projects.length === 1 || appStore.activeProjectId === proj.id;
-                    return (
-                      <button
-                        type="button"
-                        class={`ambient-ws-chip ${active() ? "active" : ""}`}
-                        onClick={() => setActiveProject(proj.id)}
-                        title={proj.repo_path}
-                      >
-                        <span class={`proj-dot ${isProjectLive(proj.id) ? "live" : ""}`} />
-                        <span class="ambient-ws-name">{proj.name}</span>
-                        <Show when={counts().decision > 0}>
-                          <span class="proj-alert-badge">{counts().decision}</span>
-                        </Show>
-                      </button>
-                    );
-                  }}
-                </For>
+                <div class="ws-sliding-track" ref={wsTrackRef}>
+                  <span
+                    class={`ws-sliding-thumb ${thumbStyle().visible ? "visible" : ""}`}
+                    style={{
+                      transform: `translateX(${thumbStyle().x}px)`,
+                      width: `${thumbStyle().w}px`,
+                    }}
+                    aria-hidden="true"
+                  />
+                  <Show when={appStore.projects.length > 1}>
+                    <button
+                      type="button"
+                      class={`ambient-ws-chip ${appStore.activeProjectId === "all" ? "active" : ""}`}
+                      onClick={() => setActiveProject("all")}
+                    >
+                      All
+                    </button>
+                  </Show>
+                  <For each={appStore.projects}>
+                    {(proj) => {
+                      const counts = () => projectTaskCounts(proj.id);
+                      const active = () =>
+                        appStore.projects.length === 1 || appStore.activeProjectId === proj.id;
+                      return (
+                        <button
+                          type="button"
+                          class={`ambient-ws-chip ${active() ? "active" : ""}`}
+                          onClick={() => setActiveProject(proj.id)}
+                          title={proj.repo_path}
+                        >
+                          <span class={`proj-dot ${isProjectLive(proj.id) ? "live" : ""}`} />
+                          <span class="ambient-ws-name">{proj.name}</span>
+                          <Show when={counts().decision > 0}>
+                            <span class="proj-alert-badge">{counts().decision}</span>
+                          </Show>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
               </Show>
 
               <Show when={appStore.mode === "live"}>
@@ -254,10 +320,10 @@ export function AmbientPill() {
               type="button"
               class={`pill-counter decision ${decisionCount() > 0 ? "has-items" : ""}`}
               onClick={() => highlightLane("decision")}
-              title="Jump to Decision column"
+              title="Jump to Decision group"
             >
               <span class="pill-dot decision" />
-              <span class="mono">{decisionCount()}</span>
+              <RollingNumber value={decisionCount()} class="mono" />
               <span class="pill-counter-label">Decision</span>
             </button>
 
@@ -265,10 +331,10 @@ export function AmbientPill() {
               type="button"
               class={`pill-counter ready ${readyCount() > 0 ? "has-items" : ""}`}
               onClick={() => highlightLane("ready")}
-              title="Jump to Ready column"
+              title="Jump to Ready group"
             >
               <span class="pill-dot ready" />
-              <span class="mono">{readyCount()}</span>
+              <RollingNumber value={readyCount()} class="mono" />
               <span class="pill-counter-label">Ready</span>
             </button>
 
@@ -276,10 +342,10 @@ export function AmbientPill() {
               type="button"
               class={`pill-counter running ${runningCount() > 0 ? "has-items" : ""} ${bumping() ? "pill-bump" : ""}`}
               onClick={() => highlightLane("running")}
-              title="Jump to Running column"
+              title="Jump to Running group"
             >
-              <span class="pill-dot running" />
-              <span class="mono">{runningCount()}</span>
+              <span class={`pill-dot running ${runningCount() > 0 ? "live-breath" : ""}`} />
+              <RollingNumber value={runningCount()} class="mono" />
               <span class="pill-counter-label">Running</span>
             </button>
           </div>
@@ -294,8 +360,24 @@ export function AmbientPill() {
               onClick={() => openQuickDispatch()}
               title="Dispatch a new task (⌘N / ⌘K)"
             >
-              <span>+ New</span>
+              <Plus size={13} strokeWidth={2.2} aria-hidden="true" />
+              <span>New</span>
               <span class="kbd">⌘N</span>
+            </button>
+
+            <button
+              type="button"
+              class="ambient-icon-btn ambient-theme-icon"
+              onClick={toggleTheme}
+              title={`Switch to ${appStore.theme === "paper" ? "dark" : "light"} theme (T)`}
+              aria-label="Switch theme"
+            >
+              <Show
+                when={appStore.theme === "paper"}
+                fallback={<Sun size={14} strokeWidth={1.9} aria-hidden="true" />}
+              >
+                <Moon size={14} strokeWidth={1.9} aria-hidden="true" />
+              </Show>
             </button>
 
             <Show when={appStore.mode === "live"}>
@@ -305,7 +387,20 @@ export function AmbientPill() {
                 onClick={() => openSettings("general")}
                 title="Agent permission policy"
               >
-                {policyBadge().label}
+                <Show
+                  when={policyBadge().cls === "strict"}
+                  fallback={
+                    <Show
+                      when={policyBadge().cls === "bypass"}
+                      fallback={<ShieldCheck size={12.5} strokeWidth={2} aria-hidden="true" />}
+                    >
+                      <Zap size={12} strokeWidth={2.1} aria-hidden="true" />
+                    </Show>
+                  }
+                >
+                  <ShieldAlert size={12.5} strokeWidth={2} aria-hidden="true" />
+                </Show>
+                <span>{policyBadge().label}</span>
               </button>
               <button
                 type="button"
@@ -314,7 +409,7 @@ export function AmbientPill() {
                 title="Settings"
                 aria-label="Settings"
               >
-                ⚙
+                <Settings size={14} strokeWidth={1.9} aria-hidden="true" />
               </button>
             </Show>
 
@@ -327,7 +422,7 @@ export function AmbientPill() {
                   title="Demo actions & theme"
                   aria-label="Demo menu"
                 >
-                  ⋯
+                  <MoreHorizontal size={15} strokeWidth={2} aria-hidden="true" />
                 </button>
                 <Show when={appStore.ambientPopover === "demo"}>
                   <div class="ambient-popover demo-popover" role="menu">

@@ -3,6 +3,7 @@ import { produce } from "solid-js/store";
 import { kerbApi } from "./api/kerb";
 import { AmbientPill } from "./components/AmbientPill";
 import { AutopilotsModal } from "./components/AutopilotsModal";
+import { t } from "./i18n";
 import { CheckpointModal } from "./components/CheckpointModal";
 import { DiffDrawer } from "./components/DiffDrawer";
 import { DiscardConfirmModal } from "./components/DiscardConfirmModal";
@@ -305,13 +306,13 @@ export function App() {
   return (
     <Show
       when={!appStore.loading}
-      fallback={<div class="loading-screen">Loading Kerb…</div>}
+      fallback={<div class="loading-screen">{t("Loading Kerb…", "正在加载 Kerb…")}</div>}
     >
       <Show
         when={!appStore.error}
         fallback={
           <div class="loading-screen" style={{ color: "var(--sig-blocked)" }}>
-            Startup failed: {appStore.error}
+            {t("Startup failed:", "启动失败：")} {appStore.error}
           </div>
         }
       >
@@ -338,7 +339,7 @@ export function App() {
                 class="btn ghost sm"
                 onClick={() => setAppStore("actionError", null)}
               >
-                Close
+                {t("Close", "关闭")}
               </button>
             </div>
           </Show>

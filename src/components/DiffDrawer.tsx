@@ -1,4 +1,5 @@
 import { createSignal, Show } from "solid-js";
+import { t as tr } from "../i18n";
 import {
   appStore,
   closeDiffDrawer,
@@ -63,11 +64,13 @@ export function DiffDrawer() {
               <div>
                 <div class="drawer-title">
                   {isCheckpointMode()
-                    ? `Snapshot · ${appStore.drawerCheckpoint!.label}`
-                    : `Changes · ${t().title}`}
+                    ? `${tr("Snapshot", "快照")} · ${appStore.drawerCheckpoint!.label}`
+                    : `${tr("Changes", "改动")} · ${t().title}`}
                 </div>
                 <div class="drawer-subtitle">
-                  {isCheckpointMode() ? "Read-only snapshot diff" : "Hover a line and click + to comment"}
+                  {isCheckpointMode()
+                    ? tr("Read-only snapshot diff", "只读快照差异")
+                    : tr("Hover a line and click + to comment", "悬停代码行点击 + 添加批注")}
                 </div>
               </div>
               <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
@@ -76,11 +79,14 @@ export function DiffDrawer() {
                     class="btn danger sm"
                     onClick={() => void submitAllReviewComments(t().id)}
                   >
-                    Send {draftCount()} {draftCount() === 1 ? "Comment" : "Comments"}
+                    {tr(
+                      `Send ${draftCount()} ${draftCount() === 1 ? "Comment" : "Comments"}`,
+                      `发送 ${draftCount()} 条批注`,
+                    )}
                   </button>
                 </Show>
                 <button class="btn ghost sm" onClick={closeDiffDrawer}>
-                  Close <span class="kbd">ESC</span>
+                  {tr("Close", "关闭")} <span class="kbd">ESC</span>
                 </button>
               </div>
             </div>
@@ -91,7 +97,7 @@ export function DiffDrawer() {
                 files={files()}
                 initialFileIdx={appStore.drawerFileIdx}
                 readOnly={isCheckpointMode()}
-                title={isCheckpointMode() ? "Snapshot Diff" : "Changed Files"}
+                title={isCheckpointMode() ? tr("Snapshot Diff", "快照 Diff") : tr("Changed Files", "变更文件")}
                 onRefreshLive={!isCheckpointMode() && appStore.mode === "live" ? () => void handleRefreshLive() : undefined}
                 refreshing={refreshing()}
               />

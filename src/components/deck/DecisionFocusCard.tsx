@@ -10,20 +10,21 @@ import {
   setAppStore,
   showActionError,
 } from "../../store/appStore";
+import { t } from "../../i18n";
 import { formatMB, type DecisionAction, type Task } from "../../types/protocol";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 
 function badgeLabel(kind: string | null | undefined, hasConflict: boolean): string {
-  if (hasConflict) return "CONFLICT";
+  if (hasConflict) return t("CONFLICT", "冲突");
   switch (kind) {
     case "quota":
-      return "QUOTA";
+      return t("QUOTA", "配额");
     case "permission":
-      return "APPROVAL";
+      return t("APPROVAL", "审批");
     case "question":
-      return "QUESTION";
+      return t("QUESTION", "确认");
     default:
-      return "ERROR";
+      return t("ERROR", "报错");
   }
 }
 
@@ -32,28 +33,30 @@ function displayDecisionActionLabel(act: DecisionAction): string {
     case "allow_once":
     case "allow":
     case "once":
-      return "Approve Once";
+      return t("Approve Once", "批准本次");
     case "allow_task":
     case "allow_always":
-      return "Allow for Task";
+      return t("Allow for Task", "本任务同类放行");
     case "reject":
-      return act.label.includes("换方案") ? "Reject & Replan" : "Reject";
+      return act.label.includes("换方案")
+        ? t("Reject & Replan", "拒绝并换方案")
+        : t("Reject", "拒绝");
     case "abort":
-      return "Abort";
+      return t("Abort", "中止");
     case "expand":
-      return "Expand +1GB";
+      return t("Expand +1GB", "扩容 +1GB");
     case "clean":
-      return "Clean Cache";
+      return t("Clean Cache", "清理缓存");
     case "retry":
-      return "Retry";
+      return t("Retry", "重试");
     case "dismiss":
-      return "Dismiss";
+      return t("Dismiss", "暂缓");
     case "keep_manual":
-      return "Keep Branch";
+      return t("Keep Branch", "保留分支");
     case "auto_rebase":
-      return "Auto Rebase";
+      return t("Auto Rebase", "自动变基");
     case "sample_rewrite":
-      return "Use Sample";
+      return t("Use Sample", "改用抽样");
     default:
       return act.label;
   }
@@ -143,7 +146,7 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
         {decision()?.summary ??
           props.task.last_error_summary ??
           props.task.stage ??
-          "Waiting for your decision."}
+          t("Waiting for your decision.", "等待你的决策。")}
       </p>
 
       <Show when={contextPreview()}>
@@ -161,7 +164,7 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
                   class="btn primary sm"
                   onClick={() => void retryFailedTask(props.task.id)}
                 >
-                  <span>{isResume() ? "Resume" : "Retry"}</span>
+                  <span>{isResume() ? t("Resume", "恢复") : t("Retry", "重试")}</span>
                   <span class="kbd">Y</span>
                 </button>
               </Show>
@@ -200,9 +203,9 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
               type="button"
               class="btn ghost sm"
               onClick={() => setAppStore("checkpointModalTaskId", props.task.id)}
-              title="Rollback to checkpoint (B)"
+              title={t("Rollback to checkpoint (B)", "回滚到检查点 (B)")}
             >
-              <span>Rollback</span>
+              <span>{t("Rollback", "回滚")}</span>
               <span class="kbd">B</span>
             </button>
           </Show>
@@ -210,9 +213,9 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
             type="button"
             class="btn ghost sm"
             onClick={() => setAppStore("discardConfirmTaskId", props.task.id)}
-            title="Discard task (X)"
+            title={t("Discard task (X)", "丢弃任务 (X)")}
           >
-            <span>Discard</span>
+            <span>{t("Discard", "丢弃")}</span>
             <span class="kbd">X</span>
           </button>
         </div>
@@ -230,7 +233,7 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
               void handleCustomSubmit();
             }
           }}
-          placeholder="Add an instruction to redirect…"
+          placeholder={t("Add an instruction to redirect…", "补充指令以调整方向…")}
         />
         <button
           type="button"
@@ -238,7 +241,7 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
           disabled={sending() || !customReply().trim()}
           onClick={() => void handleCustomSubmit()}
         >
-          Send
+          {t("Send", "发送")}
         </button>
       </div>
     </article>

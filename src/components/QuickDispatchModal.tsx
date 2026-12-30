@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
+import { t } from "../i18n";
 import {
   appStore,
   bumpRunningPulse,
@@ -13,19 +14,27 @@ import { AgentIcon, agentDisplayName } from "./ui/AgentIcon";
 import { TextSwapButton } from "./ui/TextSwapButton";
 
 const SLASH_ITEMS = [
-  { key: "bug", label: "Bug Fix", desc: "Reproduce, apply minimal fix, add regression test" },
-  { key: "feat", label: "Feature", desc: "Follow module boundaries and self-test" },
-  { key: "refactor", label: "Refactor", desc: "Keep behavior equivalent in small steps" },
-  { key: "test", label: "Tests", desc: "Add or update unit tests only" },
-  { key: "plan", label: "Plan First", desc: "Generate a reviewable multi-task plan before running" },
+  { key: "bug", labelEn: "Bug Fix", labelZh: "修 Bug", descEn: "Reproduce, apply minimal fix, add regression test", descZh: "复现问题、最小化修复并补回归测试" },
+  { key: "feat", labelEn: "Feature", labelZh: "新功能", descEn: "Follow module boundaries and self-test", descZh: "遵循模块边界并完成自测" },
+  { key: "refactor", labelEn: "Refactor", labelZh: "重构", descEn: "Keep behavior equivalent in small steps", descZh: "小步重构并保持行为等价" },
+  { key: "test", labelEn: "Tests", labelZh: "补测试", descEn: "Add or update unit tests only", descZh: "仅新增或更新单元测试" },
+  { key: "plan", labelEn: "Plan First", labelZh: "先出计划", descEn: "Generate a reviewable multi-task plan before running", descZh: "执行前先生成可审核的多任务计划" },
 ];
 
-const TEMPLATE_LABELS: Record<string, string> = {
-  bug: "Bug",
-  feat: "Feature",
-  refactor: "Refactor",
-  test: "Tests",
-};
+function templateLabel(key: string): string {
+  switch (key) {
+    case "bug":
+      return t("Bug", "缺陷");
+    case "feat":
+      return t("Feature", "功能");
+    case "refactor":
+      return t("Refactor", "重构");
+    case "test":
+      return t("Tests", "测试");
+    default:
+      return key;
+  }
+}
 
 export function QuickDispatchModal() {
   const [text, setText] = createSignal("");
@@ -124,8 +133,8 @@ export function QuickDispatchModal() {
   };
 
   const buttonText = () => {
-    if (busy()) return appStore.homePlanMode ? "Planning…" : "Starting…";
-    return appStore.homePlanMode ? "Generate Plan" : "Run";
+    if (busy()) return appStore.homePlanMode ? t("Planning…", "规划中…") : t("Starting…", "启动中…");
+    return appStore.homePlanMode ? t("Generate Plan", "生成计划") : t("Run", "运行");
   };
 
   return (
@@ -138,9 +147,9 @@ export function QuickDispatchModal() {
       >
         <div class="quick-dispatch-modal" role="dialog" aria-label="Quick Dispatch">
           <div class="quick-dispatch-head">
-            <span class="quick-dispatch-title">Quick Dispatch</span>
+            <span class="quick-dispatch-title">{t("Quick Dispatch", "快速派发")}</span>
             <span class="quick-dispatch-hint">
-              Runs in background · <span class="kbd">ESC</span> to close
+              {t("Runs in background · ", "后台静默执行 · ")}<span class="kbd">ESC</span>{t(" to close", " 关闭")}
             </span>
           </div>
 
@@ -155,10 +164,10 @@ export function QuickDispatchModal() {
                   >
                     <div style={{ display: "flex", "flex-direction": "column", gap: "1px" }}>
                       <span style={{ "font-weight": "500" }}>
-                        /{item.key} · {item.label}
+                        /{item.key} · {t(item.labelEn, item.labelZh)}
                       </span>
                       <span style={{ "font-size": "11px", color: "var(--text-muted)" }}>
-                        {item.desc}
+                        {t(item.descEn, item.descZh)}
                       </span>
                     </div>
                   </button>
@@ -195,10 +204,10 @@ export function QuickDispatchModal() {
             }}
             placeholder={
               disabledNew()
-                ? "Add a local folder or Git repo first"
+                ? t("Add a local folder or Git repo first", "请先添加本地目录或 Git 仓库")
                 : appStore.homePlanMode
-                  ? "Describe a goal to split into parallel tasks…"
-                  : "Describe a task to run… (type / for templates, @repo to route)"
+                  ? t("Describe a goal to split into parallel tasks…", "描述目标，自动拆分为并行任务…")
+                  : t("Describe a task to run… (type / for templates, @repo to route)", "输入任务描述…（输入 / 选模板，@repo 指定仓库）")
             }
           />
 
@@ -273,7 +282,7 @@ export function QuickDispatchModal() {
                               setAppStore("repoModalOpen", true);
                             }}
                           >
-                            <span>Manage Folders…</span>
+                            <span>{t("Manage Folders…", "管理目录…")}</span>
                           </button>
                         </Show>
                       </div>
@@ -305,7 +314,7 @@ export function QuickDispatchModal() {
                     onClick={() => setAppStore("homeTemplate", null)}
                     title="Clear template"
                   >
-                    <span>{TEMPLATE_LABELS[tpl()] ?? tpl()}</span>
+                    <span>{templateLabel(tpl())}</span>
                     <span style={{ opacity: "0.6" }}>×</span>
                   </button>
                 )}
@@ -316,15 +325,20 @@ export function QuickDispatchModal() {
                 class={`ai-composer-chip ${appStore.homePlanMode ? "active" : ""}`}
                 disabled={disabledNew()}
                 onClick={() => setAppStore("homePlanMode", (v) => !v)}
-                title="Split into a reviewable plan before running"
+                title={t("Split into a reviewable plan before running", "执行前先拆分为可审核的计划")}
               >
-                Plan
+                {t("Plan", "先出计划")}
               </button>
             </div>
 
             <TextSwapButton
               text={buttonText()}
-              allLabels={["Run", "Generate Plan", "Starting…", "Planning…"]}
+              allLabels={[
+                t("Run", "运行"),
+                t("Generate Plan", "生成计划"),
+                t("Starting…", "启动中…"),
+                t("Planning…", "规划中…"),
+              ]}
               class="primary sm"
               disabled={disabledNew() || busy() || !text().trim()}
               onClick={() => void handleDispatch()}

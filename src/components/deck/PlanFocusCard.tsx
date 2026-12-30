@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { produce } from "solid-js/store";
+import { t } from "../../i18n";
 import {
   appStore,
   cancelActivePlan,
@@ -77,12 +78,12 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
       <div class="focus-card-top">
         <span class="focus-tag plan">
           <span class="pill-dot plan" />
-          <span>PLAN</span>
+          <span>{t("PLAN", "计划")}</span>
         </span>
         <span class="focus-meta-right">
           <span>{projectName(props.projectId)}</span>
           <span>·</span>
-          <span class="mono">{chosenCount()} / {items().length} tasks</span>
+          <span class="mono">{chosenCount()} / {items().length} {t("tasks", "个任务")}</span>
         </span>
       </div>
 
@@ -130,7 +131,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
                       class="btn ghost sm"
                       onClick={() => removeItem(item.id)}
                     >
-                      Remove
+                      {t("Remove", "移除")}
                     </button>
                   </Show>
                 </div>
@@ -153,7 +154,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
             disabled={busy() || chosenCount() === 0}
             onClick={() => void handleConfirm()}
           >
-            <span>{busy() ? "Launching…" : `Launch (${chosenCount()})`}</span>
+            <span>{busy() ? t("Launching…", "启动中…") : t(`Launch (${chosenCount()})`, `启动 (${chosenCount()})`)}</span>
             <span class="kbd">Y</span>
           </button>
           <button
@@ -161,7 +162,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
             class={`btn sm ${editing() ? "active-toggle" : ""}`}
             onClick={toggleEditing}
           >
-            <span>{editing() ? "Done Editing" : "Edit Plan"}</span>
+            <span>{editing() ? t("Done Editing", "完成编辑") : t("Edit Plan", "编辑计划")}</span>
             <span class="kbd">E</span>
           </button>
         </div>
@@ -173,7 +174,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
             disabled={busy()}
             onClick={() => void cancelActivePlan()}
           >
-            <span>Cancel</span>
+            <span>{t("Cancel", "取消")}</span>
             <span class="kbd">X</span>
           </button>
         </div>

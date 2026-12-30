@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { kerbApi } from "../api/kerb";
+import { locale, setLocale, t, type Locale } from "../i18n";
 import type { AdapterKind, ExtendedRuntimeStatus } from "../types/extensions";
 import { AgentIcon } from "./ui/AgentIcon";
 import {
@@ -162,26 +163,26 @@ export function SettingsModal() {
       >
         <div class="modal settings-modal" style={{ width: "min(520px, 94vw)" }}>
           <div class="modal-header">
-            <h2 class="modal-title">Settings</h2>
+            <h2 class="modal-title">{t("Settings", "设置")}</h2>
             <button
               type="button"
               class="btn ghost sm"
               onClick={() => setAppStore("settingsModalOpen", false)}
             >
-              Close <span class="kbd">ESC</span>
+              {t("Close", "关闭")} <span class="kbd">ESC</span>
             </button>
           </div>
 
           <div class="settings-pane">
             {/* 0. Detected CLIs status strip */}
             <div class="field">
-              <label class="field-label">Detected CLIs</label>
+              <label class="field-label">{t("Detected CLIs", "已检测 CLI")}</label>
               <div class="cli-detect-grid">
                 <For each={detectedClis()}>
                   {(cli) => (
                     <span
                       class={`cli-detect-chip ${cli.ready ? "ready" : "missing"}`}
-                      title={cli.path ?? `${cli.label} not found in PATH`}
+                      title={cli.path ?? `${cli.label} ${t("not found in PATH", "未在 PATH 中找到")}`}
                     >
                       <span class="cli-detect-dot" aria-hidden="true" />
                       <AgentIcon kind={cli.key} size={12} />
@@ -194,7 +195,7 @@ export function SettingsModal() {
 
             {/* 1. Permission Policy */}
             <div class="field">
-              <label class="field-label">Permission Policy</label>
+              <label class="field-label">{t("Permission Policy", "权限策略")}</label>
               <select
                 class="field-select"
                 value={permissionPolicy()}
@@ -204,16 +205,31 @@ export function SettingsModal() {
                   )
                 }
               >
-                <option value="guardrail">Guardrail (Recommended) — Auto-approve safe ops, block risks</option>
-                <option value="strict">Strict — Ask before every command &amp; edit</option>
-                <option value="bypass">Auto — Approve everything (worktree &amp; quota kept)</option>
+                <option value="guardrail">
+                  {t(
+                    "Guardrail (Recommended) — Auto-approve safe ops, block risks",
+                    "护栏模式（推荐）— 自动放行安全操作，拦截高危",
+                  )}
+                </option>
+                <option value="strict">
+                  {t(
+                    "Strict — Ask before every command & edit",
+                    "严格模式 — 每次命令和修改前均询问",
+                  )}
+                </option>
+                <option value="bypass">
+                  {t(
+                    "Auto — Approve everything (worktree & quota kept)",
+                    "全自动 — 放行所有操作（保留 Worktree 与配额保护）",
+                  )}
+                </option>
               </select>
             </div>
 
             {/* 2. Default Agent & Workspace Mode */}
             <div style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "10px" }}>
               <div class="field">
-                <label class="field-label">Default Agent</label>
+                <label class="field-label">{t("Default Agent", "默认 Agent")}</label>
                 <select
                   class="field-select"
                   value={defaultAdapter()}
@@ -222,25 +238,25 @@ export function SettingsModal() {
                   }
                 >
                   <option value="codex">
-                    Codex {firstRt()?.codex_available ? "(Ready)" : "(Not Found)"}
+                    Codex {firstRt()?.codex_available ? t("(Ready)", "(就绪)") : t("(Not Found)", "(未找到)")}
                   </option>
                   <option value="claude_code">
-                    Claude Code {firstRt()?.claude_available ? "(Ready)" : "(Not Found)"}
+                    Claude Code {firstRt()?.claude_available ? t("(Ready)", "(就绪)") : t("(Not Found)", "(未找到)")}
                   </option>
                   <option value="opencode">
-                    OpenCode {firstRt()?.opencode_available ? "(Ready)" : "(Not Found)"}
+                    OpenCode {firstRt()?.opencode_available ? t("(Ready)", "(就绪)") : t("(Not Found)", "(未找到)")}
                   </option>
                   <option value="cursor">
-                    Cursor {firstRt()?.cursor_available ? "(Ready)" : "(Not Found)"}
+                    Cursor {firstRt()?.cursor_available ? t("(Ready)", "(就绪)") : t("(Not Found)", "(未找到)")}
                   </option>
                   <option value="pi">
-                    Pi {firstRt()?.pi_available ? "(Ready)" : "(Not Found)"}
+                    Pi {firstRt()?.pi_available ? t("(Ready)", "(就绪)") : t("(Not Found)", "(未找到)")}
                   </option>
                 </select>
               </div>
 
               <div class="field">
-                <label class="field-label">Workspace Mode</label>
+                <label class="field-label">{t("Workspace Mode", "工作区模式")}</label>
                 <select
                   class="field-select"
                   value={workspaceMode()}
@@ -248,24 +264,38 @@ export function SettingsModal() {
                     setWorkspaceMode(e.currentTarget.value as "worktree" | "direct")
                   }
                 >
-                  <option value="worktree">Worktree (Isolated)</option>
-                  <option value="direct">Direct Checkout</option>
+                  <option value="worktree">{t("Worktree (Isolated)", "Worktree（隔离）")}</option>
+                  <option value="direct">{t("Direct Checkout", "当前目录直接修改")}</option>
                 </select>
               </div>
             </div>
 
-            {/* 3. Appearance */}
-            <div class="field">
-              <label class="field-label">Appearance</label>
-              <button
-                type="button"
-                class="btn"
-                style={{ "justify-content": "space-between", padding: "0 12px" }}
-                onClick={toggleTheme}
-              >
-                <span>{appStore.theme === "carbon" ? "Dark" : "Light"}</span>
-                <span style={{ color: "var(--text-muted)", "font-size": "12px" }}>Switch</span>
-              </button>
+            {/* 3. Language & Appearance */}
+            <div style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "10px" }}>
+              <div class="field">
+                <label class="field-label">{t("Language", "语言")}</label>
+                <select
+                  class="field-select"
+                  value={locale()}
+                  onChange={(e) => setLocale(e.currentTarget.value as Locale)}
+                >
+                  <option value="en">English</option>
+                  <option value="zh">中文</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label class="field-label">{t("Appearance", "外观")}</label>
+                <button
+                  type="button"
+                  class="btn"
+                  style={{ "justify-content": "space-between", padding: "0 12px" }}
+                  onClick={toggleTheme}
+                >
+                  <span>{appStore.theme === "carbon" ? t("Dark", "暗色") : t("Light", "浅色")}</span>
+                  <span style={{ color: "var(--text-muted)", "font-size": "12px" }}>{t("Switch", "切换")}</span>
+                </button>
+              </div>
             </div>
 
             {/* 4. Optional Workspace Override */}
@@ -273,7 +303,7 @@ export function SettingsModal() {
               <div class="settings-divider" />
               <div style={{ display: "grid", "grid-template-columns": "1fr 160px", gap: "10px" }}>
                 <div class="field">
-                  <label class="field-label">Workspace Override</label>
+                  <label class="field-label">{t("Workspace Override", "工作区单独配置")}</label>
                   <select
                     class="field-select"
                     value={selectedProjectId()}
@@ -285,13 +315,13 @@ export function SettingsModal() {
                   </select>
                 </div>
                 <div class="field">
-                  <label class="field-label">Agent Override</label>
+                  <label class="field-label">{t("Agent Override", "指定 Agent")}</label>
                   <select
                     class="field-select"
                     value={adapterOverride()}
                     onChange={(e) => setAdapterOverride(e.currentTarget.value)}
                   >
-                    <option value="">Follow Default</option>
+                    <option value="">{t("Follow Default", "跟随默认")}</option>
                     <option value="codex">Codex</option>
                     <option value="claude_code">Claude Code</option>
                     <option value="opencode">OpenCode</option>
@@ -302,13 +332,13 @@ export function SettingsModal() {
               </div>
 
               <div class="field">
-                <label class="field-label">Workspace Instructions</label>
+                <label class="field-label">{t("Workspace Instructions", "工作区指令")}</label>
                 <textarea
                   class="field-textarea"
                   rows={2}
                   value={instructions()}
                   onInput={(e) => setInstructions(e.currentTarget.value)}
-                  placeholder="Optional repo rules injected into tasks."
+                  placeholder={t("Optional repo rules injected into tasks.", "可选：注入到该工作区任务中的规则说明。")}
                 />
               </div>
             </Show>
@@ -321,14 +351,14 @@ export function SettingsModal() {
                 onClick={() => setShowAdvanced((v) => !v)}
               >
                 <span>{showAdvanced() ? "▾" : "▸"}</span>
-                <span>Advanced</span>
+                <span>{t("Advanced", "高级设置")}</span>
               </button>
 
               <Show when={showAdvanced()}>
                 <div class="settings-advanced-box">
                   <div style={{ display: "grid", "grid-template-columns": "1fr 1fr 1fr", gap: "8px" }}>
                     <div class="field">
-                      <label class="field-label">Disk Quota (MB)</label>
+                      <label class="field-label">{t("Disk Quota (MB)", "磁盘配额 (MB)")}</label>
                       <input
                         class="field-input mono"
                         type="number"
@@ -338,7 +368,7 @@ export function SettingsModal() {
                       />
                     </div>
                     <div class="field">
-                      <label class="field-label">Timeout (s)</label>
+                      <label class="field-label">{t("Timeout (s)", "超时时间 (秒)")}</label>
                       <input
                         class="field-input mono"
                         type="number"
@@ -348,7 +378,7 @@ export function SettingsModal() {
                       />
                     </div>
                     <div class="field">
-                      <label class="field-label">Max Errors</label>
+                      <label class="field-label">{t("Max Errors", "最大连续报错")}</label>
                       <input
                         class="field-input mono"
                         type="number"
@@ -366,7 +396,7 @@ export function SettingsModal() {
                         checked={macosSandbox()}
                         onChange={(e) => setMacosSandbox(e.currentTarget.checked)}
                       />
-                      <span>macOS Sandbox</span>
+                      <span>{t("macOS Sandbox", "macOS 沙盒")}</span>
                     </label>
                     <label class="settings-check">
                       <input
@@ -374,70 +404,70 @@ export function SettingsModal() {
                         checked={shareCaches()}
                         onChange={(e) => setShareCaches(e.currentTarget.checked)}
                       />
-                      <span>Share Package Caches</span>
+                      <span>{t("Share Package Caches", "共享依赖缓存")}</span>
                     </label>
                   </div>
 
                   <div class="field">
-                    <label class="field-label">Custom Guard Patterns</label>
+                    <label class="field-label">{t("Custom Guard Patterns", "自定义高危拦截规则")}</label>
                     <input
                       class="field-input mono"
                       type="text"
                       value={customVault()}
                       onInput={(e) => setCustomVault(e.currentTarget.value)}
-                      placeholder="e.g. kubectl delete, DROP TABLE, prod-"
+                      placeholder={t("e.g. kubectl delete, DROP TABLE, prod-", "例如：kubectl delete, DROP TABLE, prod-")}
                     />
                   </div>
 
                   <div style={{ display: "grid", "grid-template-columns": "1fr", gap: "8px" }}>
                     <div class="field">
-                      <label class="field-label">Codex Binary Path</label>
+                      <label class="field-label">{t("Codex Binary Path", "Codex 路径")}</label>
                       <input
                         class="field-input mono"
                         type="text"
                         value={codexBin()}
                         onInput={(e) => setCodexBin(e.currentTarget.value)}
-                        placeholder="Auto-detect"
+                        placeholder={t("Auto-detect", "自动检测")}
                       />
                     </div>
                     <div class="field">
-                      <label class="field-label">Claude Binary Path</label>
+                      <label class="field-label">{t("Claude Binary Path", "Claude 路径")}</label>
                       <input
                         class="field-input mono"
                         type="text"
                         value={claudeBin()}
                         onInput={(e) => setClaudeBin(e.currentTarget.value)}
-                        placeholder="Auto-detect"
+                        placeholder={t("Auto-detect", "自动检测")}
                       />
                     </div>
                     <div class="field">
-                      <label class="field-label">OpenCode Binary Path</label>
+                      <label class="field-label">{t("OpenCode Binary Path", "OpenCode 路径")}</label>
                       <input
                         class="field-input mono"
                         type="text"
                         value={opencodeBin()}
                         onInput={(e) => setOpencodeBin(e.currentTarget.value)}
-                        placeholder="Auto-detect"
+                        placeholder={t("Auto-detect", "自动检测")}
                       />
                     </div>
                     <div class="field">
-                      <label class="field-label">Cursor Binary Path</label>
+                      <label class="field-label">{t("Cursor Binary Path", "Cursor 路径")}</label>
                       <input
                         class="field-input mono"
                         type="text"
                         value={cursorBin()}
                         onInput={(e) => setCursorBin(e.currentTarget.value)}
-                        placeholder="Auto-detect"
+                        placeholder={t("Auto-detect", "自动检测")}
                       />
                     </div>
                     <div class="field">
-                      <label class="field-label">Pi Binary Path</label>
+                      <label class="field-label">{t("Pi Binary Path", "Pi 路径")}</label>
                       <input
                         class="field-input mono"
                         type="text"
                         value={piBin()}
                         onInput={(e) => setPiBin(e.currentTarget.value)}
-                        placeholder="Auto-detect"
+                        placeholder={t("Auto-detect", "自动检测")}
                       />
                     </div>
                   </div>
@@ -449,7 +479,7 @@ export function SettingsModal() {
                       disabled={cleaning()}
                       onClick={() => void handleCleanOrphans()}
                     >
-                      {cleaning() ? "Cleaning…" : "Clean Orphans"}
+                      {cleaning() ? t("Cleaning…", "清理中…") : t("Clean Orphans", "清理孤儿目录")}
                     </button>
                     <Show when={maintNotice()}>
                       <span class="settings-maint-note">{maintNotice()}</span>
@@ -472,7 +502,7 @@ export function SettingsModal() {
               class="btn ghost sm"
               onClick={() => setAppStore("settingsModalOpen", false)}
             >
-              Cancel
+              {t("Cancel", "取消")}
             </button>
             <button
               type="button"
@@ -480,7 +510,7 @@ export function SettingsModal() {
               disabled={saving()}
               onClick={() => void handleSave()}
             >
-              {saving() ? "Saving…" : "Save"}
+              {saving() ? t("Saving…", "保存中…") : t("Save", "保存")}
             </button>
           </div>
         </div>

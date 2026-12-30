@@ -1,4 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
+import { t as tr } from "../i18n";
 import {
   appStore,
   openCheckpointDiff,
@@ -61,9 +62,9 @@ export function CheckpointModal() {
         >
           <div class="modal" style={{ width: "min(520px, 92vw)" }}>
             <div class="modal-header">
-              <h2 class="modal-title">Checkpoints · {t().title}</h2>
+              <h2 class="modal-title">{tr("Checkpoints", "检查点")} · {t().title}</h2>
               <button type="button" class="btn ghost sm" onClick={close}>
-                Close <span class="kbd">ESC</span>
+                {tr("Close", "关闭")} <span class="kbd">ESC</span>
               </button>
             </div>
 
@@ -71,7 +72,7 @@ export function CheckpointModal() {
               when={checkpoints().length > 0}
               fallback={
                 <div style={{ "font-size": "13px", color: "var(--text-muted)" }}>
-                  No checkpoints available yet.
+                  {tr("No checkpoints available yet.", "暂无可用检查点。")}
                 </div>
               }
             >
@@ -87,7 +88,7 @@ export function CheckpointModal() {
                           <span>{cp.label}</span>
                         </div>
                         <div class="checkpoint-modal-meta">
-                          <span>{cp.changed_files_count} files</span>
+                          <span>{cp.changed_files_count} {tr("files", "个文件")}</span>
                           <span>·</span>
                           <span class="mono">{formatHHMM(cp.created_at)}</span>
                         </div>
@@ -103,8 +104,8 @@ export function CheckpointModal() {
                           Diff
                         </button>
                         <HoldConfirmButton
-                          label="Hold to Rollback"
-                          holdingLabel="Keep holding…"
+                          label={tr("Hold to Rollback", "长按回滚")}
+                          holdingLabel={tr("Keep holding…", "继续按住…")}
                           disabled={busyId() !== null || appStore.mode === "demo"}
                           onConfirm={() => handleRollback(t().id, cp.id)}
                         />

@@ -1,6 +1,7 @@
 import { MoreHorizontal } from "lucide-solid";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { kerbApi } from "../../api/kerb";
+import { t } from "../../i18n";
 import {
   appStore,
   getLatestAcceptance,
@@ -21,9 +22,9 @@ import {
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 
 function testBadge(status: string, label?: string): { text: string; cls: string } {
-  if (status === "passed") return { text: label || "Tests Passed", cls: "passed" };
-  if (status === "failed") return { text: label || "Tests Failed", cls: "failed" };
-  return { text: label || "No Tests", cls: "none" };
+  if (status === "passed") return { text: label || t("Tests Passed", "测试通过"), cls: "passed" };
+  if (status === "failed") return { text: label || t("Tests Failed", "测试失败"), cls: "failed" };
+  return { text: label || t("No Tests", "无测试"), cls: "none" };
 }
 
 function pickPreviewLines(lines: DiffLineItem[], max = 7): DiffLineItem[] {
@@ -96,11 +97,11 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
   };
 
   const mergeLabel = () => {
-    if (merging()) return isLocalDir() ? "Finishing…" : "Merging…";
-    if (isLocalDir()) return "Mark Done";
-    if (mergeSafety()?.is_direct_checkout) return "Mark Merged";
-    if (appStore.mode === "demo") return "Simulate Merge";
-    return `Merge to ${targetBranch()}`;
+    if (merging()) return isLocalDir() ? t("Finishing…", "完成中…") : t("Merging…", "合并中…");
+    if (isLocalDir()) return t("Mark Done", "标记完成");
+    if (mergeSafety()?.is_direct_checkout) return t("Mark Merged", "标记已合并");
+    if (appStore.mode === "demo") return t("Simulate Merge", "模拟合并");
+    return t(`Merge to ${targetBranch()}`, `合并到 ${targetBranch()}`);
   };
 
   const badge = () => testBadge(acc()?.test_status ?? "none", acc()?.test_label);
@@ -173,7 +174,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
         <div class="focus-top-badges">
           <span class="focus-tag ready">
             <span class="pill-dot ready" />
-            <span>READY</span>
+            <span>{t("READY", "待验收")}</span>
           </span>
           <span class={`focus-test-badge ${badge().cls}`}>{badge().text}</span>
         </div>
@@ -198,7 +199,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
       </Show>
 
       <p class="focus-card-summary">
-        {acc()?.summary ?? "Task completed and ready for review."}
+        {acc()?.summary ?? t("Task completed and ready for review.", "任务已完成，等待验收。")}
       </p>
 
       <Show
@@ -220,7 +221,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
               }
             }}
           >
-            Request Rework
+            {t("Request Rework", "要求返工")}
           </button>
         </div>
       </Show>
@@ -248,7 +249,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
               class="focus-file-more"
               onClick={() => setFilesExpanded(true)}
             >
-              +{hiddenCount()} more files
+              +{hiddenCount()} {t("more files", "个更多文件")}
             </button>
           </Show>
         </div>
@@ -260,7 +261,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
             class="focus-diff-preview"
             role="button"
             tabIndex={0}
-            title="Click or press D to open full Diff"
+            title={t("Click or press D to open full Diff", "点击或按 D 打开完整 Diff")}
             onClick={() => void openDiffDrawer(props.task.id, 0)}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
@@ -271,7 +272,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
           >
             <div class="focus-diff-head">
               <span class="mono">{preview().path}</span>
-              <span>Press D for full diff</span>
+              <span>{t("Press D for full diff", "按 D 查看完整 Diff")}</span>
             </div>
             <div class="focus-diff-lines">
               <For each={preview().lines}>
@@ -294,7 +295,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
       </Show>
 
       <Show when={exportedNotice()}>
-        <div class="composer-inline-notice">Exported events JSON</div>
+        <div class="composer-inline-notice">{t("Exported events JSON", "已导出事件 JSON")}</div>
       </Show>
 
       <div class="focus-card-actions">
@@ -315,7 +316,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
               class="btn sm"
               onClick={() => void openDiffDrawer(props.task.id, 0)}
             >
-              <span>Diff</span>
+              <span>{t("Diff", "查看差异")}</span>
               <span class="kbd">D</span>
             </button>
           </Show>
@@ -327,9 +328,9 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
               type="button"
               class="btn ghost sm"
               onClick={() => setAppStore("checkpointModalTaskId", props.task.id)}
-              title="Rollback to checkpoint (B)"
+              title={t("Rollback to checkpoint (B)", "回滚到检查点 (B)")}
             >
-              <span>Rollback</span>
+              <span>{t("Rollback", "回滚")}</span>
               <span class="kbd">B</span>
             </button>
           </Show>
@@ -338,9 +339,9 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
             type="button"
             class="btn ghost sm"
             onClick={() => setAppStore("discardConfirmTaskId", props.task.id)}
-            title="Discard changes (X)"
+            title={t("Discard changes (X)", "丢弃改动 (X)")}
           >
-            <span>Discard</span>
+            <span>{t("Discard", "丢弃")}</span>
             <span class="kbd">X</span>
           </button>
 
@@ -348,8 +349,8 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
             <button
               type="button"
               class="btn ghost icon-btn"
-              title="More"
-              aria-label="More options"
+              title={t("More", "更多")}
+              aria-label={t("More options", "更多选项")}
               onClick={() => setEscapeMenuOpen((v) => !v)}
             >
               <MoreHorizontal size={15} strokeWidth={2} aria-hidden="true" />
@@ -357,7 +358,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
             <Show when={escapeMenuOpen()}>
               <div class="more-menu-popover escape-popover">
                 <Show when={appStore.mode === "live"}>
-                  <div class="menu-label">Open Worktree</div>
+                  <div class="menu-label">{t("Open Worktree", "打开 Worktree")}</div>
                   <button type="button" class="menu-item" onClick={() => void handleOpenExternal("cursor")}>
                     Cursor
                   </button>
@@ -376,7 +377,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
                   <div class="menu-sep" />
                 </Show>
                 <button type="button" class="menu-item" onClick={handleExportJson}>
-                  Export Events JSON
+                  {t("Export Events JSON", "导出事件 JSON")}
                 </button>
               </div>
             </Show>

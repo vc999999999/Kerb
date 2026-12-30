@@ -31,6 +31,7 @@ import {
   toggleExpandCard,
   type CapsuleItem,
 } from "../store/appStore";
+import { t } from "../i18n";
 import { formatMB, type Task } from "../types/protocol";
 import { AcceptanceFocusCard } from "./deck/AcceptanceFocusCard";
 import { DecisionFocusCard } from "./deck/DecisionFocusCard";
@@ -89,15 +90,24 @@ function capsuleTone(item: CapsuleItem): "peach" | "honey" | "orchid" | "cobalt"
 }
 
 function capsuleKindMeta(item: CapsuleItem): string {
-  if (item.kind === "plan") return `PLAN · ${item.plan.items.length} TASKS`;
+  if (item.kind === "plan") {
+    return t(
+      `PLAN · ${item.plan.items.length} TASKS`,
+      `计划 · ${item.plan.items.length} 个任务`,
+    );
+  }
   if (item.kind === "acceptance") {
     const acc = getLatestAcceptance(item.task.id);
-    if (acc?.test_status === "passed") return "READY · TESTS PASSED";
-    if (acc?.test_status === "failed") return "READY · TESTS FAILED";
-    return "READY TO ACCEPT";
+    if (acc?.test_status === "passed") return t("READY · TESTS PASSED", "待验收 · 测试通过");
+    if (acc?.test_status === "failed") return t("READY · TESTS FAILED", "待验收 · 测试失败");
+    return t("READY TO ACCEPT", "待验收");
   }
-  if (item.kind === "running") return item.task.state === "reviewing" ? "REVIEWING" : "RUNNING";
-  return `DECISION · ${decisionKindTag(item.task)}`;
+  if (item.kind === "running") {
+    return item.task.state === "reviewing"
+      ? t("REVIEWING", "评审中")
+      : t("RUNNING", "运行中");
+  }
+  return `${t("DECISION", "待决策")} · ${decisionKindTag(item.task)}`;
 }
 
 function capsuleTitle(item: CapsuleItem): string {
@@ -191,9 +201,12 @@ export function FocusDeck() {
         when={!(appStore.mode === "live" && appStore.projects.length === 0)}
         fallback={
           <div class="empty-card focus-onboarding">
-            <h1 class="empty-title">Welcome to Kerb</h1>
+            <h1 class="empty-title">{t("Welcome to Kerb", "欢迎使用 Kerb")}</h1>
             <p class="empty-desc">
-              Create a default workspace automatically, or pick any local folder or Git repository.
+              {t(
+                "Create a default workspace automatically, or pick any local folder or Git repository.",
+                "自动创建默认工作区，或选择任意本地目录 / Git 仓库。",
+              )}
             </p>
             <Show when={quickInitError()}>
               <div class="composer-inline-error" role="alert">
@@ -207,14 +220,14 @@ export function FocusDeck() {
                 disabled={quickInitializing()}
                 onClick={() => void handleQuickInit()}
               >
-                {quickInitializing() ? "Starting…" : "Quick Start"}
+                {quickInitializing() ? t("Starting…", "启动中…") : t("Quick Start", "快速开始")}
               </button>
               <button
                 type="button"
                 class="btn"
                 onClick={() => setAppStore("repoModalOpen", true)}
               >
-                Open Folder
+                {t("Open Folder", "打开目录")}
               </button>
             </div>
           </div>
@@ -225,9 +238,9 @@ export function FocusDeck() {
           fallback={
             <div class="queue-zero" role="status">
               <DotMatrix size="md" mode="idle" class="empty-mark" />
-              <div class="queue-zero-title">No active tasks</div>
+              <div class="queue-zero-title">{t("No active tasks", "暂无进行中的任务")}</div>
               <div class="queue-zero-sub">
-                Press <span class="kbd">⌘N</span> to start a task · <span class="kbd">T</span> to switch theme
+                {t("Press ", "按 ")}<span class="kbd">⌘N</span>{t(" to start a task · ", " 新建任务 · ")}<span class="kbd">T</span>{t(" to switch theme", " 切换主题")}
               </div>
               <button
                 type="button"
@@ -235,7 +248,7 @@ export function FocusDeck() {
                 onClick={() => openQuickDispatch()}
               >
                 <Plus size={14} strokeWidth={2} aria-hidden="true" />
-                <span>New Task</span>
+                <span>{t("New Task", "新建任务")}</span>
                 <span class="kbd cta-kbd">⌘N</span>
               </button>
             </div>
@@ -250,7 +263,7 @@ export function FocusDeck() {
                 <Show when={decisionCount() > 0}>
                   <div class="actor-group" data-group="decision">
                     <div class="actor-group-label">
-                      <span>Decision</span>
+                      <span>{t("Decision", "待决策")}</span>
                       <span class="group-count-badge mono">{decisionCount()}</span>
                     </div>
                     <div class="actor-grid">
@@ -316,7 +329,7 @@ export function FocusDeck() {
                 <Show when={readies().length > 0}>
                   <div class="actor-group" data-group="ready">
                     <div class="actor-group-label">
-                      <span>Ready</span>
+                      <span>{t("Ready", "待验收")}</span>
                       <span class="group-count-badge mono">{readies().length}</span>
                     </div>
                     <div class="actor-grid">
@@ -356,7 +369,7 @@ export function FocusDeck() {
                 <Show when={runnings().length > 0}>
                   <div class="actor-group" data-group="running">
                     <div class="actor-group-label">
-                      <span>Running</span>
+                      <span>{t("Running", "运行中")}</span>
                       <span class="group-count-badge mono">{runnings().length}</span>
                     </div>
                     <div class="actor-grid">
@@ -416,9 +429,9 @@ export function FocusDeck() {
 
               {/* Architectural Flat 4-Slot Strip */}
               <div class="console-section-head slots-head">
-                <h2>Worktree Slots</h2>
+                <h2>{t("Worktree Slots", "Worktree 槽位")}</h2>
                 <span class="busy-pill mono">
-                  {runnings().length}/{slotCapacity()} busy
+                  {runnings().length}/{slotCapacity()} {t("busy", "运行中")}
                 </span>
               </div>
 
@@ -463,7 +476,7 @@ export function FocusDeck() {
                         </div>
                         <div class="slot-tile-foot">
                           <span class="slot-name">
-                            {slot.task ? actorShortLabel(slot.task.title) : "Standby"}
+                            {slot.task ? actorShortLabel(slot.task.title) : t("Standby", "空闲")}
                           </span>
                           <Show when={slot.task}>
                             {(t) => (
@@ -488,17 +501,17 @@ export function FocusDeck() {
                 fallback={
                   <div class="inspector-empty">
                     <DotMatrix size="md" mode="idle" class="empty-mark" />
-                    <div class="inspector-empty-title">Select a task to inspect</div>
+                    <div class="inspector-empty-title">{t("Select a task to inspect", "选择一个任务查看结果")}</div>
                     <div class="inspector-empty-hints">
                       <span class="hint-item">
                         <span class="kbd">↑</span>
                         <span class="kbd">↓</span>
-                        <span>navigate</span>
+                        <span>{t("navigate", "切换")}</span>
                       </span>
                       <span class="hint-sep">·</span>
                       <span class="hint-item">
                         <span class="kbd">ESC</span>
-                        <span>close</span>
+                        <span>{t("close", "关闭")}</span>
                       </span>
                     </div>
                     <button
@@ -507,7 +520,7 @@ export function FocusDeck() {
                       onClick={() => openQuickDispatch()}
                     >
                       <Plus size={14} strokeWidth={2} aria-hidden="true" />
-                      <span>New Task</span>
+                      <span>{t("New Task", "新建任务")}</span>
                       <span class="kbd cta-kbd">⌘N</span>
                     </button>
                   </div>
@@ -519,13 +532,16 @@ export function FocusDeck() {
                     item.kind === "plan"
                       ? [
                           {
-                            label: `Split into ${item.plan.items.length} isolated tasks`,
-                            time: "NOW",
+                            label: t(
+                              `Split into ${item.plan.items.length} isolated tasks`,
+                              `拆分为 ${item.plan.items.length} 个独立任务`,
+                            ),
+                            time: t("NOW", "当前"),
                             tone: "decision" as const,
                           },
                           {
-                            label: "Awaiting confirmation to launch",
-                            time: "GATE",
+                            label: t("Awaiting confirmation to launch", "等待确认后启动"),
+                            time: t("GATE", "待确认"),
                             tone: "decision" as const,
                           },
                         ]
@@ -549,8 +565,8 @@ export function FocusDeck() {
                           <button
                             type="button"
                             class="round-nav-btn"
-                            title="Previous (↑)"
-                            aria-label="Previous task"
+                            title={t("Previous (↑)", "上一个 (↑)")}
+                            aria-label={t("Previous task", "上一个任务")}
                             onClick={() => cycleExpandedCard(-1)}
                           >
                             <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
@@ -558,8 +574,8 @@ export function FocusDeck() {
                           <button
                             type="button"
                             class="round-nav-btn"
-                            title="Next (↓)"
-                            aria-label="Next task"
+                            title={t("Next (↓)", "下一个 (↓)")}
+                            aria-label={t("Next task", "下一个任务")}
                             onClick={() => cycleExpandedCard(1)}
                           >
                             <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
@@ -567,8 +583,8 @@ export function FocusDeck() {
                           <button
                             type="button"
                             class="round-nav-btn"
-                            title="Close (ESC)"
-                            aria-label="Close inspector"
+                            title={t("Close (ESC)", "关闭 (ESC)")}
+                            aria-label={t("Close inspector", "关闭详情")}
                             onClick={collapseExpandedCard}
                           >
                             <X size={13} strokeWidth={2} aria-hidden="true" />

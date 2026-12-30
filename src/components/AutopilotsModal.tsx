@@ -1,6 +1,7 @@
 import { Clock, Play, Plus, Trash2 } from "lucide-solid";
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { t } from "../i18n";
 import { appStore, projectName, showActionError } from "../store/appStore";
 import type {
   Autopilot,
@@ -26,10 +27,10 @@ function formatNextRun(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
   const diffMins = Math.round((ts - Date.now()) / 60000);
-  if (diffMins <= 0) return "due soon";
-  if (diffMins < 60) return `in ${diffMins}m`;
+  if (diffMins <= 0) return t("due soon", "即将执行");
+  if (diffMins < 60) return t(`in ${diffMins}m`, `${diffMins} 分钟后`);
   const hrs = Math.round(diffMins / 60);
-  return `in ${hrs}h`;
+  return t(`in ${hrs}h`, `${hrs} 小时后`);
 }
 
 export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
@@ -117,7 +118,12 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
     try {
       const res = await invoke<AutopilotRunResult>("run_autopilot_now", { id: ap.id });
       if (res.outcome === "precheck_passed") {
-        setNoticeMsg(`"${ap.name}" pre-check passed · 0 tokens used.`);
+        setNoticeMsg(
+          t(
+            `"${ap.name}" pre-check passed · 0 tokens used.`,
+            `「${ap.name}」前置检测通过 · 消耗 0 Token。`,
+          ),
+        );
         await load();
         return;
       }
@@ -139,10 +145,10 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
           <div class="modal-header">
             <h2 class="modal-title" style={{ display: "inline-flex", "align-items": "center", gap: "8px" }}>
               <Clock size={15} strokeWidth={1.9} />
-              <span>Autopilots</span>
+              <span>{t("Autopilots", "定时巡检")}</span>
             </h2>
             <button type="button" class="btn ghost sm" onClick={props.onClose}>
-              Close <span class="kbd">ESC</span>
+              {t("Close", "关闭")} <span class="kbd">ESC</span>
             </button>
           </div>
 
@@ -152,8 +158,11 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
               fallback={
                 <div class="autopilot-empty">
                   {loading()
-                    ? "Loading…"
-                    : "No scheduled checks yet. Autopilots run silently in the background and surface only results or blockers."}
+                    ? t("Loading…", "加载中…")
+                    : t(
+                        "No scheduled checks yet. Autopilots run silently in the background and surface only results or blockers.",
+                        "暂无定时巡检。Autopilots 在后台静默执行，仅在有结果或需要决策时出现。",
+                      )}
                 </div>
               }
             >
@@ -166,13 +175,13 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
                         <span>{ap.name}</span>
                         <span class="autopilot-interval mono">{formatInterval(ap.interval_minutes)}</span>
                         <Show when={ap.last_precheck_status === "passed_0_token"}>
-                          <span class="autopilot-zero-badge mono">0-token pass</span>
+                          <span class="autopilot-zero-badge mono">{t("0-token pass", "零 Token 通过")}</span>
                         </Show>
                       </div>
                       <div class="autopilot-row-meta mono">
                         <span>{projectName(ap.project_id)}</span>
                         <Show when={ap.precheck_command}>
-                          <span class="autopilot-precheck">· check: {ap.precheck_command}</span>
+                          <span class="autopilot-precheck">· {t("check:", "前置:")} {ap.precheck_command}</span>
                         </Show>
                         <Show when={ap.enabled}>
                           <span>· {formatNextRun(ap.next_run_at)}</span>
@@ -183,10 +192,10 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
                       <button
                         type="button"
                         class="btn ghost sm"
-                        title="Toggle enabled"
+                        title={t("Toggle enabled", "启用/暂停")}
                         onClick={() => void handleToggle(ap)}
                       >
-                        {ap.enabled ? "On" : "Paused"}
+                        {ap.enabled ? t("On", "已启用") : t("Paused", "已暂停")}
                       </button>
                       <button
                         type="button"
@@ -222,7 +231,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
                   type="text"
                   value={name()}
                   onInput={(e) => setName(e.currentTarget.value)}
-                  placeholder="Check name (e.g. Run unit tests)"
+                  placeholder={t("Check name (e.g. Run unit tests)", "巡检名称（例如：跑单元测试）")}
                 />
                 <select
                   class="field-select"
@@ -248,7 +257,10 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
                 type="text"
                 value={precheckCmd()}
                 onInput={(e) => setPrecheckCmd(e.currentTarget.value)}
-                placeholder="Pre-check command (optional · 0 tokens if exit 0, e.g. npm test)"
+                placeholder={t(
+                  "Pre-check command (optional · 0 tokens if exit 0, e.g. npm test)",
+                  "前置检测命令（可选 · 成功消耗 0 Token，例如 npm test）",
+                )}
               />
               <div style={{ display: "flex", gap: "8px" }}>
                 <input
@@ -263,7 +275,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
                       void handleCreate();
                     }
                   }}
-                  placeholder="Prompt to run (or fix pre-check failure)…"
+                  placeholder={t("Prompt to run (or fix pre-check failure)…", "执行指令（或前置检测失败后的修复指令）…")}
                 />
                 <button
                   type="button"
@@ -272,7 +284,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
                   onClick={() => void handleCreate()}
                 >
                   <Plus size={13} strokeWidth={2.2} />
-                  <span>Add</span>
+                  <span>{t("Add", "添加")}</span>
                 </button>
               </div>
             </div>

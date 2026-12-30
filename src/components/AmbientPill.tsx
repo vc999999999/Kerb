@@ -27,6 +27,7 @@ import {
   simulateAlert,
   toggleTheme,
 } from "../store/appStore";
+import { t } from "../i18n";
 import { RollingNumber } from "./ui/RollingNumber";
 
 function highlightLane(group: "decision" | "ready" | "running"): void {
@@ -138,9 +139,9 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
 
   const policyBadge = () => {
     const p = appStore.globalSettings?.permission_policy ?? "guardrail";
-    if (p === "strict") return { label: "Strict", cls: "strict" };
-    if (p === "bypass") return { label: "Auto", cls: "bypass" };
-    return { label: "Guardrail", cls: "guardrail" };
+    if (p === "strict") return { label: t("Strict", "严格"), cls: "strict" };
+    if (p === "bypass") return { label: t("Auto", "全自动"), cls: "bypass" };
+    return { label: t("Guardrail", "护栏"), cls: "guardrail" };
   };
 
   return (
@@ -153,10 +154,9 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
             onClick={() => setAppStore("ambientPopover", null)}
             title="Kerb"
           >
-            <span class="brand-mark" aria-hidden="true" />
             <span>Kerb</span>
             <Show when={appStore.mode === "demo"}>
-              <span class="mode-chip">Demo</span>
+              <span class="mode-chip">{t("Demo", "演示")}</span>
             </Show>
           </span>
 
@@ -172,7 +172,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                     class="ambient-ws-add-pill"
                     onClick={() => setAppStore("repoModalOpen", true)}
                   >
-                    + Folder
+                    {t("+ Folder", "+ 添加目录")}
                   </button>
                 </Show>
               }
@@ -202,7 +202,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                             setAppStore("ambientPopover", null);
                           }}
                         >
-                          <span>All Folders</span>
+                          <span>{t("All Folders", "全部目录")}</span>
                           <span class="mono" style={{ "font-size": "11px", color: "var(--text-muted)" }}>
                             {appStore.projects.length}
                           </span>
@@ -250,7 +250,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                               setAppStore("repoModalOpen", true);
                             }}
                           >
-                            <span>Manage Folders…</span>
+                            <span>{t("Manage Folders…", "管理目录…")}</span>
                           </button>
                         </Show>
                       </div>
@@ -273,7 +273,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                       class={`ambient-ws-chip ${appStore.activeProjectId === "all" ? "active" : ""}`}
                       onClick={() => setActiveProject("all")}
                     >
-                      All
+                      {t("All", "全部")}
                     </button>
                   </Show>
                   <For each={appStore.projects}>
@@ -305,9 +305,9 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                   type="button"
                   class="ambient-ws-add-pill"
                   onClick={() => setAppStore("repoModalOpen", true)}
-                  title="Add or manage workspace folders"
+                  title={t("Add or manage workspace folders", "添加或管理工作区目录")}
                 >
-                  + Folder
+                  {t("+ Folder", "+ 添加目录")}
                 </button>
               </Show>
             </Show>
@@ -325,7 +325,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
             >
               <span class="pill-dot decision" />
               <RollingNumber value={decisionCount()} class="mono" />
-              <span class="pill-counter-label">Decision</span>
+              <span class="pill-counter-label">{t("Decision", "待决策")}</span>
             </button>
 
             <button
@@ -336,7 +336,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
             >
               <span class="pill-dot ready" />
               <RollingNumber value={readyCount()} class="mono" />
-              <span class="pill-counter-label">Ready</span>
+              <span class="pill-counter-label">{t("Ready", "待验收")}</span>
             </button>
 
             <button
@@ -347,7 +347,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
             >
               <span class={`pill-dot running ${runningCount() > 0 ? "live-breath" : ""}`} />
               <RollingNumber value={runningCount()} class="mono" />
-              <span class="pill-counter-label">Running</span>
+              <span class="pill-counter-label">{t("Running", "运行中")}</span>
             </button>
           </div>
 
@@ -362,7 +362,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
               title="Dispatch a new task (⌘N / ⌘K)"
             >
               <Plus size={13} strokeWidth={2.2} aria-hidden="true" />
-              <span>New</span>
+              <span>{t("New", "新建")}</span>
               <span class="kbd">⌘N</span>
             </button>
 
@@ -407,8 +407,8 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                 type="button"
                 class="ambient-icon-btn"
                 onClick={() => props.onOpenAutopilots?.()}
-                title="Autopilots (scheduled checks)"
-                aria-label="Autopilots"
+                title={t("Autopilots (scheduled checks)", "定时巡检")}
+                aria-label={t("Autopilots", "定时巡检")}
               >
                 <Clock size={14} strokeWidth={1.9} aria-hidden="true" />
               </button>
@@ -416,8 +416,8 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                 type="button"
                 class="ambient-icon-btn"
                 onClick={() => openSettings("general")}
-                title="Settings"
-                aria-label="Settings"
+                title={t("Settings", "设置")}
+                aria-label={t("Settings", "设置")}
               >
                 <Settings size={14} strokeWidth={1.9} aria-hidden="true" />
               </button>
@@ -436,7 +436,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                 </button>
                 <Show when={appStore.ambientPopover === "demo"}>
                   <div class="ambient-popover demo-popover" role="menu">
-                    <div class="menu-label">Demo Triggers</div>
+                    <div class="menu-label">{t("Demo Triggers", "演示触发")}</div>
                     <button
                       type="button"
                       class="menu-item"
@@ -445,7 +445,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                         void simulateAlert("blocked_quota");
                       }}
                     >
-                      Simulate Quota
+                      {t("Simulate Quota", "模拟配额超限")}
                     </button>
                     <button
                       type="button"
@@ -455,7 +455,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                         void simulateAlert("error");
                       }}
                     >
-                      Simulate Error
+                      {t("Simulate Error", "模拟执行报错")}
                     </button>
                     <Show when={canSimulateDone()}>
                       {(rt) => (
@@ -467,7 +467,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                             void simulateAlert("done", rt().id);
                           }}
                         >
-                          Complete Running
+                          {t("Complete Running", "完成运行中任务")}
                         </button>
                       )}
                     </Show>
@@ -480,7 +480,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                         toggleTheme();
                       }}
                     >
-                      <span>{appStore.theme === "carbon" ? "Light Theme" : "Dark Theme"}</span>
+                      <span>{appStore.theme === "carbon" ? t("Light Theme", "浅色主题") : t("Dark Theme", "暗色主题")}</span>
                       <span class="kbd">T</span>
                     </button>
                   </div>

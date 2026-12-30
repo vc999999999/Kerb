@@ -1,5 +1,6 @@
 import { AlertTriangle, ArrowRight, Gauge, ShieldAlert } from "lucide-solid";
 import { For, Match, Switch } from "solid-js";
+import { t } from "../i18n";
 import {
   appStore,
   dismissToast,
@@ -33,14 +34,14 @@ export function ToastStack() {
                 </Switch>
                 <span>
                   {toast.kind === "quota"
-                    ? "Quota"
+                    ? t("Quota", "配额")
                     : toast.kind === "permission"
-                      ? "Approval"
-                      : "Attention"}
+                      ? t("Approval", "审批")
+                      : t("Attention", "提醒")}
                 </span>
               </span>
               <span class="toast-cta">
-                <span>View</span>
+                <span>{t("View", "查看")}</span>
                 <ArrowRight size={11.5} strokeWidth={2.2} aria-hidden="true" />
               </span>
             </div>

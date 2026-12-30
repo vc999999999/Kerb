@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { t } from "../../i18n";
 import type { SteerTaskResult } from "../../types/extensions";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { DotMatrix } from "../ui/DotMatrix";
@@ -154,7 +155,7 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
       <div class="focus-card-top">
         <span class="focus-tag running">
           <span class="pill-dot running live-breath" />
-          <span>{props.task.state === "reviewing" ? "REVIEWING" : "RUNNING"}</span>
+          <span>{props.task.state === "reviewing" ? t("REVIEWING", "评审中") : t("RUNNING", "运行中")}</span>
         </span>
         <span class="focus-meta-right">
           <span class="meta-agent">
@@ -187,7 +188,7 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
             mode={props.task.state === "reviewing" ? "reviewing" : "running"}
           />
         </span>
-        <span>{props.task.stage || "Running silently in worktree"}</span>
+        <span>{props.task.stage || t("Running silently in worktree", "正在 Worktree 中静默执行")}</span>
       </div>
 
       <Show when={slowQuerySummary() && activeSamplingToken()}>
@@ -203,7 +204,7 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
               disabled={steering()}
               onClick={() => void handleSteerSampling(activeSamplingToken()!)}
             >
-              {steering() ? "Switching…" : "Use Sample"}
+              {steering() ? t("Switching…", "切换中…") : t("Use Sample", "改用抽样")}
             </button>
           </Show>
         </div>
@@ -214,16 +215,16 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
           <div class="running-cp-row">
             <div class="running-cp-info">
               <span class="mono" style={{ color: "var(--text-muted)", "font-size": "11.5px" }}>
-                Snapshot #{latest().index}
+                {t("Snapshot", "快照")} #{latest().index}
               </span>
               <span class="running-cp-label">{latest().cp.label}</span>
               <span class="mono" style={{ color: "var(--text-muted)", "font-size": "11.5px" }}>
-                {latest().cp.changed_files_count} files
+                {latest().cp.changed_files_count} {t("files", "个文件")}
               </span>
             </div>
             <Show when={appStore.mode === "live"}>
               <button type="button" class="btn ghost sm" onClick={handleOpenCpDiff}>
-                Snapshot Diff
+                {t("Snapshot Diff", "快照 Diff")}
               </button>
             </Show>
           </div>
@@ -231,19 +232,19 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
       </Show>
 
       <Show when={steeredNotice()}>
-        <div class="steered-live-notice">Steered live</div>
+        <div class="steered-live-notice">{t("Steered live", "已实时注入纠偏")}</div>
       </Show>
 
       <Show when={queuedText()}>
         {(q) => (
           <div class="queued-followup-bar">
-            <span class="queued-followup-text">Queued: {q()}</span>
+            <span class="queued-followup-text">{t("Queued:", "已排队：")} {q()}</span>
             <button
               type="button"
               class="btn ghost sm"
               onClick={() => clearQueuedFollowUp(props.task.id)}
             >
-              Cancel
+              {t("Cancel", "取消")}
             </button>
           </div>
         )}
@@ -256,7 +257,7 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
             class="btn danger sm"
             onClick={() => void cancelActiveTask(props.task.id)}
           >
-            Stop Task
+            {t("Stop Task", "停止任务")}
           </button>
         </div>
         <div class="focus-actions-util">
@@ -266,7 +267,7 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
               class="btn ghost sm"
               onClick={() => setAppStore("checkpointModalTaskId", props.task.id)}
             >
-              <span>Checkpoints</span>
+              <span>{t("Checkpoints", "检查点")}</span>
               <span class="kbd">B</span>
             </button>
           </Show>
@@ -275,7 +276,7 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
             class="btn ghost sm"
             onClick={() => setAppStore("discardConfirmTaskId", props.task.id)}
           >
-            <span>Discard</span>
+            <span>{t("Discard", "丢弃")}</span>
             <span class="kbd">X</span>
           </button>
         </div>
@@ -295,8 +296,8 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
           }}
           placeholder={
             supportsLiveSteer()
-              ? "Steer running agent live…"
-              : "Queue a follow-up instruction…"
+              ? t("Steer running agent live…", "实时向运行中的 Agent 注入纠偏…")
+              : t("Queue a follow-up instruction…", "排队下一条补充指令…")
           }
         />
         <button
@@ -305,7 +306,7 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
           disabled={steeringMsg() || !queueDraft().trim()}
           onClick={() => void handleQueueSubmit()}
         >
-          {supportsLiveSteer() ? "Steer" : "Queue"}
+          {supportsLiveSteer() ? t("Steer", "纠偏") : t("Queue", "排队")}
         </button>
       </div>
     </article>

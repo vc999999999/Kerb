@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { kerbApi } from "../api/kerb";
+import { t } from "../i18n";
 import {
   addNewProject,
   appStore,
@@ -110,18 +111,21 @@ export function RepoConfigModal() {
       >
         <div class="modal" style={{ width: "min(600px, 94vw)" }}>
           <div class="modal-header">
-            <h2 class="modal-title">Workspaces</h2>
+            <h2 class="modal-title">{t("Workspaces", "工作区")}</h2>
             <button
               type="button"
               class="btn ghost sm"
               onClick={() => setAppStore("repoModalOpen", false)}
             >
-              Close <span class="kbd">ESC</span>
+              {t("Close", "关闭")} <span class="kbd">ESC</span>
             </button>
           </div>
 
           <div style={{ "font-size": "12.5px", color: "var(--text-muted)" }}>
-            Select a folder to filter tasks. Git repos automatically isolate changes in worktrees.
+            {t(
+              "Select a folder to filter tasks. Git repos automatically isolate changes in worktrees.",
+              "选择目录以筛选任务，Git 仓库会自动通过 Worktree 隔离改动。",
+            )}
           </div>
 
           <div style={{ display: "flex", gap: "8px" }}>
@@ -137,7 +141,7 @@ export function RepoConfigModal() {
                   void addPath(newRepoPath());
                 }
               }}
-              placeholder="Local folder or Git repo path, e.g. ~/code/app"
+              placeholder={t("Local folder or Git repo path, e.g. ~/code/app", "本地目录或 Git 仓库路径，例如 ~/code/app")}
             />
             <button
               type="button"
@@ -145,7 +149,7 @@ export function RepoConfigModal() {
               disabled={saving()}
               onClick={() => void handlePickAndAdd()}
             >
-              Browse &amp; Add…
+              {t("Browse & Add…", "浏览并添加…")}
             </button>
             <button
               type="button"
@@ -153,7 +157,7 @@ export function RepoConfigModal() {
               disabled={saving() || !newRepoPath().trim()}
               onClick={() => void addPath(newRepoPath())}
             >
-              {saving() ? "Adding…" : "Add"}
+              {saving() ? t("Adding…", "添加中…") : t("Add", "添加")}
             </button>
           </div>
 
@@ -185,10 +189,10 @@ export function RepoConfigModal() {
                             <span class="workspace-name">{proj.name}</span>
                             <span class="workspace-branch mono">{proj.default_branch}</span>
                             <span class={`pill ${live() ? "done" : "quota"}`}>
-                              {live() ? `Ready · ${adapterTag()}` : "Not Ready"}
+                              {live() ? `${t("Ready", "就绪")} · ${adapterTag()}` : t("Not Ready", "未就绪")}
                             </span>
                             <Show when={isCurrent()}>
-                              <span class="workspace-current-badge">Active</span>
+                              <span class="workspace-current-badge">{t("Active", "当前")}</span>
                             </Show>
                           </div>
                           <div class="workspace-row-sub">
@@ -222,7 +226,7 @@ export function RepoConfigModal() {
                               }
                             }}
                           >
-                            {isEditing() ? "Hide" : "Change Path"}
+                            {isEditing() ? t("Hide", "收起") : t("Change Path", "修改路径")}
                           </button>
                           <Show when={appStore.projects.length > 1}>
                             <button
@@ -232,7 +236,7 @@ export function RepoConfigModal() {
                               style={{ color: "var(--sig-blocked)" }}
                               onClick={() => void handleRemove(proj.id)}
                             >
-                              Remove
+                              {t("Remove", "移除")}
                             </button>
                           </Show>
                         </div>
@@ -258,7 +262,7 @@ export function RepoConfigModal() {
                             disabled={saving()}
                             onClick={() => void handlePickForEdit()}
                           >
-                            Browse…
+                            {t("Browse…", "浏览…")}
                           </button>
                           <button
                             type="button"
@@ -266,7 +270,7 @@ export function RepoConfigModal() {
                             disabled={saving()}
                             onClick={() => void handleRebind(proj.id)}
                           >
-                            Save
+                            {t("Save", "保存")}
                           </button>
                         </div>
                       </Show>
@@ -289,7 +293,7 @@ export function RepoConfigModal() {
               class="btn"
               onClick={() => setAppStore("repoModalOpen", false)}
             >
-              Done
+              {t("Done", "完成")}
             </button>
           </div>
         </div>

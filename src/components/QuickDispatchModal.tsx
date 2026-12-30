@@ -9,6 +9,7 @@ import {
   setActivePlan,
   setAppStore,
 } from "../store/appStore";
+import { AgentIcon, agentDisplayName } from "./ui/AgentIcon";
 import { TextSwapButton } from "./ui/TextSwapButton";
 
 const SLASH_ITEMS = [
@@ -55,6 +56,10 @@ export function QuickDispatchModal() {
   });
 
   const dispatchProject = () => effectiveDispatchProject();
+  const effectiveAdapter = () =>
+    dispatchProject()?.adapter_override?.trim() ||
+    appStore.globalSettings?.default_adapter ||
+    "opencode";
   const disabledNew = () => appStore.projects.length === 0;
 
   const applySlash = (key: string) => {
@@ -276,6 +281,11 @@ export function QuickDispatchModal() {
                   </div>
                 )}
               </Show>
+
+              <span class="dispatch-agent-pill" title="Active Agent CLI">
+                <AgentIcon kind={effectiveAdapter()} size={12.5} />
+                <span>{agentDisplayName(effectiveAdapter())}</span>
+              </span>
 
               <button
                 type="button"

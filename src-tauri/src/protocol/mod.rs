@@ -452,6 +452,10 @@ pub struct GlobalSettings {
     pub claude_bin: String,
     #[serde(default)]
     pub codex_bin: String,
+    #[serde(default)]
+    pub cursor_bin: String,
+    #[serde(default)]
+    pub pi_bin: String,
     #[serde(default = "default_true")]
     pub share_package_caches: bool,
     #[serde(default = "default_cargo_strategy")]
@@ -482,6 +486,8 @@ impl Default for GlobalSettings {
             default_adapter: default_adapter_name(),
             claude_bin: String::new(),
             codex_bin: String::new(),
+            cursor_bin: String::new(),
+            pi_bin: String::new(),
             share_package_caches: true,
             cargo_target_strategy: default_cargo_strategy(),
             macos_sandbox_enabled: false,
@@ -650,6 +656,40 @@ pub struct HubEnvelope {
     pub event: HarnessEvent,
     pub task: Option<Task>,
     pub toast: Option<ToastAlert>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Autopilot {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub adapter_override: Option<String>,
+    #[serde(default)]
+    pub precheck_command: Option<String>,
+    #[serde(default)]
+    pub last_precheck_status: Option<String>,
+    pub interval_minutes: i64,
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    pub next_run_at: String,
+    #[serde(default)]
+    pub last_task_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutopilotCreateInput {
+    pub project_id: String,
+    pub name: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub adapter_override: Option<String>,
+    #[serde(default)]
+    pub precheck_command: Option<String>,
+    pub interval_minutes: i64,
 }
 
 #[derive(Debug, Clone)]

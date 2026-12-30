@@ -1,5 +1,7 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { kerbApi } from "../api/kerb";
+import type { AdapterKind, ExtendedRuntimeStatus } from "../types/extensions";
+import { AgentIcon } from "./ui/AgentIcon";
 import {
   appStore,
   effectiveDispatchProject,
@@ -15,7 +17,7 @@ export function SettingsModal() {
   const [selectedProjectId, setSelectedProjectId] = createSignal("");
   const [instructions, setInstructions] = createSignal("");
   const [adapterOverride, setAdapterOverride] = createSignal("");
-  const [defaultAdapter, setDefaultAdapter] = createSignal<"opencode" | "claude_code" | "codex">("opencode");
+  const [defaultAdapter, setDefaultAdapter] = createSignal<AdapterKind>("opencode");
   const [permissionPolicy, setPermissionPolicy] = createSignal<"guardrail" | "strict" | "bypass">("guardrail");
   const [workspaceMode, setWorkspaceMode] = createSignal<"worktree" | "direct">("worktree");
   const [diskLimitMb, setDiskLimitMb] = createSignal(1024);
@@ -27,6 +29,8 @@ export function SettingsModal() {
   const [opencodeBin, setOpencodeBin] = createSignal("");
   const [claudeBin, setClaudeBin] = createSignal("");
   const [codexBin, setCodexBin] = createSignal("");
+  const [cursorBin, setCursorBin] = createSignal("");
+  const [piBin, setPiBin] = createSignal("");
   const [showAdvanced, setShowAdvanced] = createSignal(false);
   const [cleaning, setCleaning] = createSignal(false);
   const [maintNotice, setMaintNotice] = createSignal<string | null>(null);
@@ -41,7 +45,7 @@ export function SettingsModal() {
       setSelectedProjectId(proj?.id ?? "");
       setInstructions(proj?.coordinator_instructions ?? "");
       setAdapterOverride(proj?.adapter_override ?? "");
-      setDefaultAdapter(gs?.default_adapter ?? "opencode");
+      setDefaultAdapter((gs?.default_adapter ?? "opencode") as AdapterKind);
       setPermissionPolicy(gs?.permission_policy ?? "guardrail");
       setWorkspaceMode(gs?.default_workspace_mode ?? "worktree");
       setDiskLimitMb(gs?.default_disk_limit_mb ?? 1024);
@@ -53,6 +57,9 @@ export function SettingsModal() {
       setOpencodeBin(gs?.opencode_bin ?? "");
       setClaudeBin(gs?.claude_bin ?? "");
       setCodexBin(gs?.codex_bin ?? "");
+      const gsExt = gs as unknown as { cursor_bin?: string; pi_bin?: string } | null;
+      setCursorBin(gsExt?.cursor_bin ?? "");
+      setPiBin(gsExt?.pi_bin ?? "");
       setShowAdvanced(false);
       setMaintNotice(null);
       setErrorMsg(null);
@@ -102,9 +109,10 @@ export function SettingsModal() {
         default_disk_limit_mb: Math.max(64, Number(diskLimitMb()) || 1024),
         default_timeout_secs: Math.max(10, Number(timeoutSecs()) || 600),
         default_max_errors: Math.max(1, Number(maxErrors()) || 3),
-        default_adapter: defaultAdapter(),
+        default_adapter: defaultAdapter() as never,
         claude_bin: claudeBin(),
         codex_bin: codexBin(),
+        ...({ cursor_bin: cursorBin(), pi_bin: piBin() } as object),
         share_package_caches: shareCaches(),
         cargo_target_strategy: prev?.cargo_target_strategy ?? "shared",
         macos_sandbox_enabled: macosSandbox(),
@@ -129,7 +137,19 @@ export function SettingsModal() {
       (p ? appStore.runtimeStatuses[p.id] : undefined) ??
       appStore.defaultRuntimeStatus ??
       undefined
-    );
+    ) as ExtendedRuntimeStatus | undefined;
+  };
+
+  const detectedClis = () => {
+    const rt = firstRt();
+    return [
+      { key: "codex", label: "Codex", ready: Boolean(rt?.codex_available), path: rt?.codex_path ?? null },
+      { key: "claude_code", label: "Claude", ready: Boolean(rt?.claude_available), path: rt?.claude_path ?? null },
+      { key: "opencode", label: "OpenCode", ready: Boolean(rt?.opencode_available), path: rt?.opencode_path ?? null },
+      { key: "cursor", label: "Cursor", ready: Boolean(rt?.cursor_available), path: rt?.cursor_path ?? null },
+      { key: "pi", label: "Pi", ready: Boolean(rt?.pi_available), path: rt?.pi_path ?? null },
+      { key: "gemini", label: "Gemini", ready: Boolean(rt?.gemini_available), path: rt?.gemini_path ?? null },
+    ];
   };
 
   return (
@@ -153,6 +173,25 @@ export function SettingsModal() {
           </div>
 
           <div class="settings-pane">
+            {/* 0. Detected CLIs status strip */}
+            <div class="field">
+              <label class="field-label">Detected CLIs</label>
+              <div class="cli-detect-grid">
+                <For each={detectedClis()}>
+                  {(cli) => (
+                    <span
+                      class={`cli-detect-chip ${cli.ready ? "ready" : "missing"}`}
+                      title={cli.path ?? `${cli.label} not found in PATH`}
+                    >
+                      <span class="cli-detect-dot" aria-hidden="true" />
+                      <AgentIcon kind={cli.key} size={12} />
+                      <span>{cli.label}</span>
+                    </span>
+                  )}
+                </For>
+              </div>
+            </div>
+
             {/* 1. Permission Policy */}
             <div class="field">
               <label class="field-label">Permission Policy</label>
@@ -179,9 +218,7 @@ export function SettingsModal() {
                   class="field-select"
                   value={defaultAdapter()}
                   onChange={(e) =>
-                    setDefaultAdapter(
-                      e.currentTarget.value as "opencode" | "claude_code" | "codex",
-                    )
+                    setDefaultAdapter(e.currentTarget.value as AdapterKind)
                   }
                 >
                   <option value="codex">
@@ -192,6 +229,12 @@ export function SettingsModal() {
                   </option>
                   <option value="opencode">
                     OpenCode {firstRt()?.opencode_available ? "(Ready)" : "(Not Found)"}
+                  </option>
+                  <option value="cursor">
+                    Cursor {firstRt()?.cursor_available ? "(Ready)" : "(Not Found)"}
+                  </option>
+                  <option value="pi">
+                    Pi {firstRt()?.pi_available ? "(Ready)" : "(Not Found)"}
                   </option>
                 </select>
               </div>
@@ -252,6 +295,8 @@ export function SettingsModal() {
                     <option value="codex">Codex</option>
                     <option value="claude_code">Claude Code</option>
                     <option value="opencode">OpenCode</option>
+                    <option value="cursor">Cursor</option>
+                    <option value="pi">Pi</option>
                   </select>
                 </div>
               </div>
@@ -372,6 +417,26 @@ export function SettingsModal() {
                         type="text"
                         value={opencodeBin()}
                         onInput={(e) => setOpencodeBin(e.currentTarget.value)}
+                        placeholder="Auto-detect"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">Cursor Binary Path</label>
+                      <input
+                        class="field-input mono"
+                        type="text"
+                        value={cursorBin()}
+                        onInput={(e) => setCursorBin(e.currentTarget.value)}
+                        placeholder="Auto-detect"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label">Pi Binary Path</label>
+                      <input
+                        class="field-input mono"
+                        type="text"
+                        value={piBin()}
+                        onInput={(e) => setPiBin(e.currentTarget.value)}
                         placeholder="Auto-detect"
                       />
                     </div>

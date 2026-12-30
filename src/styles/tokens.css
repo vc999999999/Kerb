@@ -5332,6 +5332,219 @@ body,
   }
 }
 
+/* ==========================================================================
+   Agent Provider Icons, Live Steer, Detected CLIs & Autopilots
+   ========================================================================== */
+.agent-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.actor-agent {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.actor-pill:hover .actor-agent,
+.actor-pill[aria-pressed="true"] .actor-agent {
+  opacity: 1;
+  color: var(--text-secondary);
+}
+
+.slot-code-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.slot-agent-icon {
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
+.meta-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+}
+
+.dispatch-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.steered-live-notice {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--tone-jade-fg);
+  background: var(--tone-jade-bg);
+  padding: 2px 8px;
+  border-radius: 5px;
+}
+
+/* Detected CLIs Strip in Settings */
+.cli-detect-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cli-detect-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.cli-detect-chip.ready {
+  color: var(--text-primary);
+  border-color: var(--tone-jade-ring);
+}
+
+.cli-detect-chip.missing {
+  opacity: 0.55;
+}
+
+.cli-detect-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.cli-detect-chip.ready .cli-detect-dot {
+  background: var(--tone-jade-led);
+}
+
+/* Autopilots Modal */
+.autopilot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.autopilot-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  border: 1px dashed var(--border-subtle);
+  border-radius: 8px;
+  line-height: 1.5;
+}
+
+.autopilot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+}
+
+.autopilot-row.disabled {
+  opacity: 0.55;
+}
+
+.autopilot-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.autopilot-row-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-primary);
+}
+
+.autopilot-interval {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--tone-cobalt-bg);
+  color: var(--tone-cobalt-fg);
+}
+
+.autopilot-row-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  display: inline-flex;
+  gap: 5px;
+}
+
+.autopilot-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.autopilot-create {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.autopilot-precheck {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 190px;
+}
+
+.autopilot-zero-badge {
+  font-size: 10px;
+  font-weight: 550;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--tone-jade-bg);
+  color: var(--tone-jade-fg);
+}
+
+.autopilot-notice {
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--tone-jade-bg);
+  color: var(--tone-jade-fg);
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .capsule-row-top {
   display: flex;
   align-items: center;

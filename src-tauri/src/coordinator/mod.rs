@@ -11,7 +11,7 @@ pub mod templates;
 
 use crate::adapters::opencode_acp::{self, AcpSpawnConfig};
 use crate::adapters::runtime::RuntimeManager;
-use crate::adapters::{claude_code, codex, normalize_adapter_kind};
+use crate::adapters::{claude_code, codex, cursor, normalize_adapter_kind, pi_cli};
 use crate::event_hub::EventHub;
 use crate::protocol::{
     new_id, EventKind, EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent,
@@ -401,6 +401,15 @@ pub fn is_adapter_binary_available(adapter_kind: &str, settings: &GlobalSettings
         "codex" => {
             let ov = (!settings.codex_bin.trim().is_empty()).then_some(settings.codex_bin.as_str());
             codex::resolve_codex_binary(ov).is_some()
+        }
+        "cursor" => {
+            let ov =
+                (!settings.cursor_bin.trim().is_empty()).then_some(settings.cursor_bin.as_str());
+            cursor::resolve_cursor_binary(ov).is_some()
+        }
+        "pi" => {
+            let ov = (!settings.pi_bin.trim().is_empty()).then_some(settings.pi_bin.as_str());
+            pi_cli::resolve_pi_binary(ov).is_some()
         }
         _ => {
             let ov = (!settings.opencode_bin.trim().is_empty())

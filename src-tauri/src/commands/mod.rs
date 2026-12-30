@@ -1,12 +1,12 @@
 use crate::adapters::runtime::RuntimeManager;
-use crate::adapters::{claude_code, codex, opencode_acp};
+use crate::adapters::{self, claude_code, codex, cursor, opencode_acp, pi_cli};
 use crate::attention::evaluate_toast;
 use crate::coordinator;
 use crate::event_hub::EventHub;
 use crate::protocol::{
-    new_id, BlockedKind, BootstrapState, CompactionReport, DiffFileSnapshot, EventKind,
-    EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent, PlanTaskItem, Project,
-    ReviewComment, Task, TaskDetail,
+    new_id, Autopilot, AutopilotCreateInput, BlockedKind, BootstrapState, CompactionReport,
+    DiffFileSnapshot, EventKind, EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent,
+    PlanTaskItem, Project, ReviewComment, Task, TaskDetail,
 };
 use crate::quota;
 use crate::store::{blobs, EventStore};
@@ -32,6 +32,18 @@ pub struct RuntimeStatus {
     pub claude_path: Option<String>,
     pub codex_available: bool,
     pub codex_path: Option<String>,
+    #[serde(default)]
+    pub cursor_available: bool,
+    #[serde(default)]
+    pub cursor_path: Option<String>,
+    #[serde(default)]
+    pub pi_available: bool,
+    #[serde(default)]
+    pub pi_path: Option<String>,
+    #[serde(default)]
+    pub gemini_available: bool,
+    #[serde(default)]
+    pub gemini_path: Option<String>,
     pub repo_valid: bool,
     pub repo_root: Option<String>,
     pub repo_error: Option<String>,
@@ -39,6 +51,11 @@ pub struct RuntimeStatus {
     pub brain_connected: bool,
     #[serde(default)]
     pub brain_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteerTaskResult {
+    pub delivered: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,10 +110,15 @@ fn build_runtime_status(store: &EventStore, repo_path: &str) -> RuntimeStatus {
         (!settings.opencode_bin.trim().is_empty()).then_some(settings.opencode_bin.as_str());
     let cl_ov = (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
     let cx_ov = (!settings.codex_bin.trim().is_empty()).then_some(settings.codex_bin.as_str());
+    let cur_ov = (!settings.cursor_bin.trim().is_empty()).then_some(settings.cursor_bin.as_str());
+    let pi_ov = (!settings.pi_bin.trim().is_empty()).then_some(settings.pi_bin.as_str());
 
     let oc = opencode_acp::resolve_opencode_binary_with_override(oc_ov);
     let cl = claude_code::resolve_claude_binary(cl_ov);
     let cx = codex::resolve_codex_binary(cx_ov);
+    let cur = cursor::resolve_cursor_binary(cur_ov);
+    let pi = pi_cli::resolve_pi_binary(pi_ov);
+    let gem = adapters::resolve_gemini_binary();
 
     let brain_cfg = coordinator::brain::MagpieConfig::load();
     let brain_connected = brain_cfg.is_some();
@@ -110,6 +132,12 @@ fn build_runtime_status(store: &EventStore, repo_path: &str) -> RuntimeStatus {
             claude_path: cl.map(|p| p.to_string_lossy().to_string()),
             codex_available: cx.is_some(),
             codex_path: cx.map(|p| p.to_string_lossy().to_string()),
+            cursor_available: cur.is_some(),
+            cursor_path: cur.map(|p| p.to_string_lossy().to_string()),
+            pi_available: pi.is_some(),
+            pi_path: pi.map(|p| p.to_string_lossy().to_string()),
+            gemini_available: gem.is_some(),
+            gemini_path: gem.map(|p| p.to_string_lossy().to_string()),
             repo_valid: true,
             repo_root: Some(info.root.to_string_lossy().to_string()),
             repo_error: None,
@@ -123,6 +151,12 @@ fn build_runtime_status(store: &EventStore, repo_path: &str) -> RuntimeStatus {
             claude_path: cl.map(|p| p.to_string_lossy().to_string()),
             codex_available: cx.is_some(),
             codex_path: cx.map(|p| p.to_string_lossy().to_string()),
+            cursor_available: cur.is_some(),
+            cursor_path: cur.map(|p| p.to_string_lossy().to_string()),
+            pi_available: pi.is_some(),
+            pi_path: pi.map(|p| p.to_string_lossy().to_string()),
+            gemini_available: gem.is_some(),
+            gemini_path: gem.map(|p| p.to_string_lossy().to_string()),
             repo_valid: false,
             repo_root: None,
             repo_error: Some(err.to_string()),
@@ -1371,6 +1405,272 @@ pub fn open_task_workspace(
     state.store.require_live()?;
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
     worktree::open_in_external_target(&workspace(&state.store, &task)?, &target)
+}
+
+#[tauri::command]
+pub fn steer_task(
+    state: State<'_, AppState>,
+    task_id: String,
+    body: String,
+) -> Result<SteerTaskResult, String> {
+    state.store.require_live()?;
+    let clean = body.trim();
+    if clean.is_empty() {
+        return Err("纠偏指令不能为空".into());
+    }
+    let delivered_live = state
+        .runtime
+        .steer_running_task(&task_id, clean.to_string())?;
+    Ok(SteerTaskResult {
+        delivered: if delivered_live {
+            "live_steer".to_string()
+        } else {
+            "queued".to_string()
+        },
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutopilotRunResult {
+    pub outcome: String,
+    #[serde(default)]
+    pub task: Option<Task>,
+    #[serde(default)]
+    pub precheck_output: Option<String>,
+}
+
+fn tail_chars(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let skip = count.saturating_sub(max_chars);
+    let mut out = String::from("…\n");
+    out.extend(trimmed.chars().skip(skip));
+    out
+}
+
+async fn run_precheck_command(
+    cwd: &std::path::Path,
+    command: &str,
+) -> Result<(bool, i32, String), String> {
+    let mut cmd = if cfg!(unix) {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg(command);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "前置哨兵命令执行超时 (120s)".to_string())?
+        .map_err(|e| format!("前置哨兵命令启动失败: {e}"))?;
+
+    let mut combined = String::new();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        combined.push_str(stdout.trim());
+    }
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr.trim());
+    }
+    let code = output.status.code().unwrap_or(-1);
+    Ok((output.status.success(), code, tail_chars(&combined, 4000)))
+}
+
+pub(crate) async fn dispatch_autopilot_task(
+    store: &Arc<EventStore>,
+    hub: &Arc<EventHub>,
+    runtime: &Arc<RuntimeManager>,
+    ap: &Autopilot,
+) -> Result<AutopilotRunResult, String> {
+    let project = store.get_project(&ap.project_id).map_err(|e| e.to_string())?;
+    let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
+
+    let mut effective_prompt = ap.prompt.clone();
+    let mut precheck_status: Option<&str> = None;
+    let mut precheck_output: Option<String> = None;
+
+    if let Some(cmd) = ap
+        .precheck_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (ok, code, tail) = run_precheck_command(&repo.root, cmd).await?;
+        if ok {
+            let _ = store.mark_autopilot_precheck_passed(&ap.id);
+            return Ok(AutopilotRunResult {
+                outcome: "precheck_passed".to_string(),
+                task: None,
+                precheck_output: (!tail.is_empty()).then_some(tail),
+            });
+        }
+        precheck_status = Some("failed_woke_agent");
+        precheck_output = (!tail.is_empty()).then_some(tail.clone());
+        effective_prompt = format!(
+            "[Autopilot Pre-check Failed]\nCommand: `{cmd}`\nExit code: {code}\nOutput tail:\n```\n{tail}\n```\n\n{}\nFix the root cause cleanly and verify `{cmd}` passes.",
+            ap.prompt.trim()
+        );
+    }
+
+    let settings = store.get_global_settings();
+    let item = PlanTaskItem {
+        id: new_id(),
+        title: format!("[Auto] {}", ap.name),
+        prompt: effective_prompt,
+        template: Some("feat".to_string()),
+        scope_hint: String::new(),
+        disk_limit_mb: settings.default_disk_limit_mb,
+        timeout_secs: settings.default_timeout_secs,
+        max_errors: settings.default_max_errors,
+    };
+    let mut created = coordinator::dispatch_plan_items::<
+        fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>,
+    >(store, hub, runtime, &project.id, &[item], None)?;
+    let task = created
+        .pop()
+        .ok_or_else(|| "未能创建 Autopilot 任务".to_string())?;
+    let _ = store.mark_autopilot_dispatched(&ap.id, &task.id, precheck_status);
+    Ok(AutopilotRunResult {
+        outcome: "task_dispatched".to_string(),
+        task: Some(task),
+        precheck_output,
+    })
+}
+
+#[tauri::command]
+pub fn list_autopilots(state: State<'_, AppState>) -> Result<Vec<Autopilot>, String> {
+    state.store.list_autopilots().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_autopilot(
+    state: State<'_, AppState>,
+    input: AutopilotCreateInput,
+) -> Result<Autopilot, String> {
+    state.store.require_live()?;
+    if input.name.trim().is_empty() || input.prompt.trim().is_empty() {
+        return Err("请填写名称与指令".into());
+    }
+    state
+        .store
+        .create_autopilot(&input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn toggle_autopilot(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<Autopilot, String> {
+    state.store.require_live()?;
+    state
+        .store
+        .toggle_autopilot(&id, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_autopilot(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.store.require_live()?;
+    state.store.delete_autopilot(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_autopilot_now(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AutopilotRunResult, String> {
+    state.store.require_live()?;
+    let ap = state.store.get_autopilot(&id).map_err(|e| e.to_string())?;
+    if let Some(last_id) = ap.last_task_id.as_deref() {
+        if state.runtime.is_task_running(last_id) {
+            return Err("该 Autopilot 上一轮任务仍在运行中".into());
+        }
+    }
+    dispatch_autopilot_task(&state.store, &state.hub, &state.runtime, &ap).await
+}
+
+#[cfg(test)]
+mod autopilot_precheck_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn autopilot_precheck_pass_spends_zero_tokens_and_creates_no_task() {
+        let dir = std::env::temp_dir().join(format!("kerb-ap-zero-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            Arc::new(EventStore::open_with_blobs(&dir.join("test.db"), dir.join("blobs")).unwrap());
+        let hub = Arc::new(EventHub::new(16));
+        let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
+        let mut settings = store.get_global_settings();
+        settings.opencode_bin = dir.join("missing-cli").to_string_lossy().to_string();
+        settings.claude_bin = dir.join("missing-cli").to_string_lossy().to_string();
+        settings.codex_bin = dir.join("missing-cli").to_string_lossy().to_string();
+        settings.cursor_bin = dir.join("missing-cli").to_string_lossy().to_string();
+        settings.pi_bin = dir.join("missing-cli").to_string_lossy().to_string();
+        store.save_global_settings(&settings).unwrap();
+
+        let proj = store
+            .create_project("plain", dir.to_str().unwrap(), "local", "")
+            .unwrap();
+        let ap = store
+            .create_autopilot(&AutopilotCreateInput {
+                project_id: proj.id,
+                name: "Zero-token check".into(),
+                prompt: "Fix failures".into(),
+                adapter_override: None,
+                precheck_command: Some("true".into()),
+                interval_minutes: 60,
+            })
+            .unwrap();
+
+        let res = dispatch_autopilot_task(&store, &hub, &runtime, &ap)
+            .await
+            .expect("precheck pass should succeed without requiring any CLI");
+        assert_eq!(res.outcome, "precheck_passed");
+        assert!(res.task.is_none());
+        assert!(store.get_bootstrap_state().unwrap().tasks.is_empty());
+        assert_eq!(
+            store
+                .get_autopilot(&ap.id)
+                .unwrap()
+                .last_precheck_status
+                .as_deref(),
+            Some("passed_0_token")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn autopilot_precheck_failure_captures_output() {
+        let dir = std::env::temp_dir().join(format!("kerb-ap-fail-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ok, code, tail) =
+            run_precheck_command(&dir, "echo \"ERR_SENTINEL_99\" >&2; exit 2")
+                .await
+                .unwrap();
+        assert!(!ok);
+        assert_eq!(code, 2);
+        assert!(tail.contains("ERR_SENTINEL_99"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tauri::command]

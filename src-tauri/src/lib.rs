@@ -91,10 +91,13 @@ pub fn run() {
 
             let is_demo = store.is_demo();
             let purge_store = store.clone();
+            let ap_store = store.clone();
             let hub = Arc::new(EventHub::new(256));
             hub.attach_app(app.handle().clone(), !is_demo);
+            let ap_hub = hub.clone();
 
             let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
+            let ap_runtime = runtime.clone();
 
             app.manage(AppState {
                 store,
@@ -110,6 +113,32 @@ pub fn run() {
                     loop {
                         interval.tick().await;
                         let _ = purge_store.purge_expired_deleted_tasks(24);
+                    }
+                });
+                tauri::async_runtime::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        if let Ok(due) = ap_store.list_due_autopilots() {
+                            for ap in due {
+                                if ap
+                                    .last_task_id
+                                    .as_deref()
+                                    .is_some_and(|tid| ap_runtime.is_task_running(tid))
+                                {
+                                    continue;
+                                }
+                                let _ = commands::dispatch_autopilot_task(
+                                    &ap_store,
+                                    &ap_hub,
+                                    &ap_runtime,
+                                    &ap,
+                                )
+                                .await;
+                            }
+                        }
                     }
                 });
             }
@@ -142,7 +171,13 @@ pub fn run() {
             commands::create_task,
             commands::send_task_message,
             commands::resolve_decision,
+            commands::steer_task,
             commands::steer_task_sampling,
+            commands::list_autopilots,
+            commands::create_autopilot,
+            commands::toggle_autopilot,
+            commands::delete_autopilot,
+            commands::run_autopilot_now,
             commands::cancel_task,
             commands::retry_task,
             commands::archive_task,

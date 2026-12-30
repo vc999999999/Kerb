@@ -4,9 +4,9 @@ pub mod migrations;
 mod seed;
 
 use crate::protocol::{
-    new_id, now_rfc3339, AppMode, BlockedKind, BootstrapState, Checkpoint, CompactionReport,
-    EventKind, EventSource, GlobalSettings, HarnessEvent, NewEvent, PermissionGrant, Project,
-    ReviewComment, ReviewCommentEntry, Task, TaskDetail, TaskState,
+    new_id, now_rfc3339, AppMode, Autopilot, AutopilotCreateInput, BlockedKind, BootstrapState,
+    Checkpoint, CompactionReport, EventKind, EventSource, GlobalSettings, HarnessEvent, NewEvent,
+    PermissionGrant, Project, ReviewComment, ReviewCommentEntry, Task, TaskDetail, TaskState,
 };
 use crate::quota::{
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_DISK_LIMIT_BYTES, DEFAULT_MAX_CONSECUTIVE_ERRORS,
@@ -634,10 +634,14 @@ impl EventStore {
             default_adapter: match settings.default_adapter.trim() {
                 "claude_code" => "claude_code".to_string(),
                 "codex" => "codex".to_string(),
+                "cursor" => "cursor".to_string(),
+                "pi" => "pi".to_string(),
                 _ => "opencode".to_string(),
             },
             claude_bin: settings.claude_bin.trim().to_string(),
             codex_bin: settings.codex_bin.trim().to_string(),
+            cursor_bin: settings.cursor_bin.trim().to_string(),
+            pi_bin: settings.pi_bin.trim().to_string(),
             share_package_caches: settings.share_package_caches,
             cargo_target_strategy: if settings.cargo_target_strategy.trim() == "isolated" {
                 "isolated".to_string()
@@ -1133,6 +1137,224 @@ impl EventStore {
                 "released_bytes": task.disk_usage_bytes
             }),
         })
+    }
+
+    pub fn list_autopilots(&self) -> Result<Vec<Autopilot>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, name, prompt, adapter_override, precheck_command,
+                    last_precheck_status, interval_minutes, enabled, last_run_at,
+                    next_run_at, last_task_id, created_at
+             FROM autopilots ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Autopilot {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    name: row.get(2)?,
+                    prompt: row.get(3)?,
+                    adapter_override: row.get(4)?,
+                    precheck_command: row.get(5)?,
+                    last_precheck_status: row.get(6)?,
+                    interval_minutes: row.get(7)?,
+                    enabled: row.get::<_, i64>(8)? != 0,
+                    last_run_at: row.get(9)?,
+                    next_run_at: row.get(10)?,
+                    last_task_id: row.get(11)?,
+                    created_at: row.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_autopilot(&self, id: &str) -> Result<Autopilot, StoreError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, project_id, name, prompt, adapter_override, precheck_command,
+                    last_precheck_status, interval_minutes, enabled, last_run_at,
+                    next_run_at, last_task_id, created_at
+             FROM autopilots WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(Autopilot {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    name: row.get(2)?,
+                    prompt: row.get(3)?,
+                    adapter_override: row.get(4)?,
+                    precheck_command: row.get(5)?,
+                    last_precheck_status: row.get(6)?,
+                    interval_minutes: row.get(7)?,
+                    enabled: row.get::<_, i64>(8)? != 0,
+                    last_run_at: row.get(9)?,
+                    next_run_at: row.get(10)?,
+                    last_task_id: row.get(11)?,
+                    created_at: row.get(12)?,
+                })
+            },
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound(format!("autopilot {id}")),
+            other => StoreError::Sql(other),
+        })
+    }
+
+    pub fn create_autopilot(&self, input: &AutopilotCreateInput) -> Result<Autopilot, StoreError> {
+        let interval = input.interval_minutes.clamp(5, 10_080);
+        let now = chrono::Utc::now();
+        let next = (now + chrono::Duration::minutes(interval)).to_rfc3339();
+        let created_at = now.to_rfc3339();
+        let ap = Autopilot {
+            id: new_id(),
+            project_id: input.project_id.clone(),
+            name: input.name.trim().to_string(),
+            prompt: input.prompt.trim().to_string(),
+            adapter_override: input
+                .adapter_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            precheck_command: input
+                .precheck_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            last_precheck_status: None,
+            interval_minutes: interval,
+            enabled: true,
+            last_run_at: None,
+            next_run_at: next,
+            last_task_id: None,
+            created_at,
+        };
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO autopilots (id, project_id, name, prompt, adapter_override, precheck_command, last_precheck_status, interval_minutes, enabled, last_run_at, next_run_at, last_task_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 1, NULL, ?8, NULL, ?9)",
+            params![
+                ap.id,
+                ap.project_id,
+                ap.name,
+                ap.prompt,
+                ap.adapter_override,
+                ap.precheck_command,
+                ap.interval_minutes,
+                ap.next_run_at,
+                ap.created_at
+            ],
+        )?;
+        Ok(ap)
+    }
+
+    pub fn toggle_autopilot(&self, id: &str, enabled: bool) -> Result<Autopilot, StoreError> {
+        {
+            let conn = self.conn();
+            let now = chrono::Utc::now();
+            if enabled {
+                let interval: i64 = conn
+                    .query_row(
+                        "SELECT interval_minutes FROM autopilots WHERE id = ?1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|_| StoreError::NotFound(format!("autopilot {id}")))?;
+                let next = (now + chrono::Duration::minutes(interval.max(5))).to_rfc3339();
+                conn.execute(
+                    "UPDATE autopilots SET enabled = 1, next_run_at = ?2 WHERE id = ?1",
+                    params![id, next],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE autopilots SET enabled = 0 WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+        }
+        self.get_autopilot(id)
+    }
+
+    pub fn delete_autopilot(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM autopilots WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_due_autopilots(&self) -> Result<Vec<Autopilot>, StoreError> {
+        let now = now_rfc3339();
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, name, prompt, adapter_override, precheck_command,
+                    last_precheck_status, interval_minutes, enabled, last_run_at,
+                    next_run_at, last_task_id, created_at
+             FROM autopilots
+             WHERE enabled = 1 AND next_run_at <= ?1
+             ORDER BY next_run_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![now], |row| {
+                Ok(Autopilot {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    name: row.get(2)?,
+                    prompt: row.get(3)?,
+                    adapter_override: row.get(4)?,
+                    precheck_command: row.get(5)?,
+                    last_precheck_status: row.get(6)?,
+                    interval_minutes: row.get(7)?,
+                    enabled: row.get::<_, i64>(8)? != 0,
+                    last_run_at: row.get(9)?,
+                    next_run_at: row.get(10)?,
+                    last_task_id: row.get(11)?,
+                    created_at: row.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_autopilot_dispatched(
+        &self,
+        id: &str,
+        task_id: &str,
+        precheck_status: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        let interval: i64 = conn
+            .query_row(
+                "SELECT interval_minutes FROM autopilots WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|_| StoreError::NotFound(format!("autopilot {id}")))?;
+        let now = chrono::Utc::now();
+        let next = (now + chrono::Duration::minutes(interval.max(5))).to_rfc3339();
+        conn.execute(
+            "UPDATE autopilots SET last_run_at = ?2, next_run_at = ?3, last_task_id = ?4, last_precheck_status = ?5 WHERE id = ?1",
+            params![id, now.to_rfc3339(), next, task_id, precheck_status],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_autopilot_precheck_passed(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn();
+        let interval: i64 = conn
+            .query_row(
+                "SELECT interval_minutes FROM autopilots WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|_| StoreError::NotFound(format!("autopilot {id}")))?;
+        let now = chrono::Utc::now();
+        let next = (now + chrono::Duration::minutes(interval.max(5))).to_rfc3339();
+        conn.execute(
+            "UPDATE autopilots SET last_run_at = ?2, next_run_at = ?3, last_precheck_status = 'passed_0_token' WHERE id = ?1",
+            params![id, now.to_rfc3339(), next],
+        )?;
+        Ok(())
     }
 
     pub fn purge_expired_deleted_tasks(&self, retention_hours: i64) -> Result<usize, StoreError> {
@@ -1860,6 +2082,8 @@ mod tests {
                 default_adapter: "claude_code".to_string(),
                 claude_bin: "/usr/local/bin/claude".to_string(),
                 codex_bin: String::new(),
+                cursor_bin: String::new(),
+                pi_bin: String::new(),
                 share_package_caches: false,
                 cargo_target_strategy: "isolated".to_string(),
                 macos_sandbox_enabled: true,
@@ -2370,6 +2594,71 @@ mod tests {
         assert_eq!(store.get_task(&t_recent.id).unwrap().state, TaskState::Deleted);
         assert_eq!(store.get_task(&t_archived.id).unwrap().state, TaskState::Archived);
         assert_eq!(store.get_task(&t_active.id).unwrap().state, TaskState::Running);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autopilot_crud_and_due_scheduling() {
+        let dir = std::env::temp_dir().join(format!("kerb-ap-test-{}", new_id()));
+        let store =
+            EventStore::open_with_blobs(&dir.join("test.db"), dir.join("blobs")).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 8);
+        let proj = store
+            .create_project("demo", dir.to_str().unwrap(), "main", "")
+            .unwrap();
+        let ap = store
+            .create_autopilot(&AutopilotCreateInput {
+                project_id: proj.id.clone(),
+                name: "Nightly audit".into(),
+                prompt: "Run checks".into(),
+                adapter_override: Some("codex".into()),
+                precheck_command: Some("true".into()),
+                interval_minutes: 30,
+            })
+            .unwrap();
+        assert!(ap.enabled);
+        assert_eq!(ap.precheck_command.as_deref(), Some("true"));
+        assert!(store.list_due_autopilots().unwrap().is_empty());
+
+        let past = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        {
+            let conn = store.conn();
+            conn.execute(
+                "UPDATE autopilots SET next_run_at = ?2 WHERE id = ?1",
+                params![ap.id, past],
+            )
+            .unwrap();
+        }
+        let due = store.list_due_autopilots().unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, ap.id);
+
+        store.mark_autopilot_precheck_passed(&ap.id).unwrap();
+        let passed = store.get_autopilot(&ap.id).unwrap();
+        assert_eq!(
+            passed.last_precheck_status.as_deref(),
+            Some("passed_0_token")
+        );
+        assert!(passed.last_task_id.is_none());
+
+        store
+            .mark_autopilot_dispatched(&ap.id, "task-123", Some("failed_woke_agent"))
+            .unwrap();
+        let updated = store.get_autopilot(&ap.id).unwrap();
+        assert_eq!(updated.last_task_id.as_deref(), Some("task-123"));
+        assert_eq!(
+            updated.last_precheck_status.as_deref(),
+            Some("failed_woke_agent")
+        );
+        assert!(updated.last_run_at.is_some());
+        assert!(store.list_due_autopilots().unwrap().is_empty());
+
+        let disabled = store.toggle_autopilot(&ap.id, false).unwrap();
+        assert!(!disabled.enabled);
+        store.delete_autopilot(&ap.id).unwrap();
+        assert!(store.list_autopilots().unwrap().is_empty());
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

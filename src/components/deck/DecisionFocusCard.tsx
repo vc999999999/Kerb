@@ -11,6 +11,7 @@ import {
   showActionError,
 } from "../../store/appStore";
 import { formatMB, type DecisionAction, type Task } from "../../types/protocol";
+import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 
 function badgeLabel(kind: string | null | undefined, hasConflict: boolean): string {
   if (hasConflict) return "CONFLICT";
@@ -117,6 +118,11 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
           <span>{badgeLabel(kind(), hasConflict())}</span>
         </span>
         <span class="focus-meta-right">
+          <span class="meta-agent">
+            <AgentIcon kind={props.task.adapter_kind} size={12} />
+            <span>{agentDisplayName(props.task.adapter_kind)}</span>
+          </span>
+          <span>·</span>
           <span>{projectName(props.task.project_id)}</span>
           <Show when={props.task.branch_name !== "local"}>
             <span>·</span>

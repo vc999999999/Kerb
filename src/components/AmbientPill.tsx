@@ -1,5 +1,6 @@
 import {
   ChevronDown,
+  Clock,
   Moon,
   MoreHorizontal,
   Plus,
@@ -40,7 +41,7 @@ function highlightLane(group: "decision" | "ready" | "running"): void {
   setAppStore("ambientPopover", null);
 }
 
-export function AmbientPill() {
+export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
   const [bumping, setBumping] = createSignal(false);
   const [thumbStyle, setThumbStyle] = createSignal<{ x: number; w: number; visible: boolean }>({
     x: 0,
@@ -401,6 +402,15 @@ export function AmbientPill() {
                   <ShieldAlert size={12.5} strokeWidth={2} aria-hidden="true" />
                 </Show>
                 <span>{policyBadge().label}</span>
+              </button>
+              <button
+                type="button"
+                class="ambient-icon-btn"
+                onClick={() => props.onOpenAutopilots?.()}
+                title="Autopilots (scheduled checks)"
+                aria-label="Autopilots"
+              >
+                <Clock size={14} strokeWidth={1.9} aria-hidden="true" />
               </button>
               <button
                 type="button"

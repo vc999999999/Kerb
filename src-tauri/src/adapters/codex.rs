@@ -225,6 +225,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
         vault_approvals,
         sampling,
         mut cancel_rx,
+        mut steer_rx,
         ..
     } = ctx;
     let permission_policy = normalize_permission_policy(
@@ -393,6 +394,8 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
     let mut expected = 1;
     let mut next_req_id: u64 = 4;
     let mut steered_ids: HashSet<u64> = HashSet::new();
+    let mut user_steered_ids: HashSet<u64> = HashSet::new();
+    let mut pending_steers: VecDeque<String> = VecDeque::new();
     let mut thread = String::new();
     let mut turn = String::new();
     let mut last_activity = Instant::now();
@@ -432,6 +435,47 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
             _ = cancel_rx.recv() => {
                 let _ = child.kill().await;
                 return Ok(());
+            }
+            steer_opt = steer_rx.recv() => {
+                if let Some(text) = steer_opt {
+                    let clean = text.trim();
+                    if !clean.is_empty() {
+                        if !thread.is_empty() && !turn.is_empty() {
+                            let steer_id = next_req_id;
+                            next_req_id += 1;
+                            user_steered_ids.insert(steer_id);
+                            publish(
+                                EventKind::Message,
+                                json!({ "role": "user", "text": clean, "steered": true }),
+                            );
+                            publish(
+                                EventKind::StateChanged,
+                                json!({ "to": "running", "stage": "已注入纠偏指令..." }),
+                            );
+                            if send(
+                                &mut stdin,
+                                json!({
+                                    "id": steer_id,
+                                    "method": "turn/steer",
+                                    "params": {
+                                        "threadId": thread,
+                                        "expectedTurnId": turn,
+                                        "input": [{ "type": "text", "text": clean }]
+                                    }
+                                }),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                user_steered_ids.remove(&steer_id);
+                            }
+                            last_activity = Instant::now();
+                        } else {
+                            pending_steers.push_back(clean.to_string());
+                        }
+                    }
+                }
+                continue;
             }
             _ = tick.tick() => {
                 let elapsed = last_activity.elapsed().as_secs() as i64;
@@ -478,6 +522,18 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
         let method = msg["method"].as_str().unwrap_or("");
         let params = &msg["params"];
         if method.is_empty() {
+            if msg["id"]
+                .as_u64()
+                .is_some_and(|rid| user_steered_ids.remove(&rid))
+            {
+                if !msg["error"].is_null() {
+                    publish(
+                        EventKind::StateChanged,
+                        json!({ "to": "running", "stage": "纠偏未生效（当前回合可能即将结束）" }),
+                    );
+                }
+                continue;
+            }
             if msg["id"].as_u64().is_some_and(|rid| steered_ids.remove(&rid)) {
                 if !msg["error"].is_null() {
                     return Err("原操作已拒绝，Codex 未接受抽样指令".into());
@@ -549,6 +605,32 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
                         .filter(|s| !s.is_empty())
                         .ok_or("Codex 缺少 turn id")?
                         .to_owned();
+                    while let Some(clean) = pending_steers.pop_front() {
+                        let steer_id = next_req_id;
+                        next_req_id += 1;
+                        user_steered_ids.insert(steer_id);
+                        publish(
+                            EventKind::Message,
+                            json!({ "role": "user", "text": clean, "steered": true }),
+                        );
+                        publish(
+                            EventKind::StateChanged,
+                            json!({ "to": "running", "stage": "已注入纠偏指令..." }),
+                        );
+                        let _ = send(
+                            &mut stdin,
+                            json!({
+                                "id": steer_id,
+                                "method": "turn/steer",
+                                "params": {
+                                    "threadId": thread,
+                                    "expectedTurnId": turn,
+                                    "input": [{ "type": "text", "text": clean }]
+                                }
+                            }),
+                        )
+                        .await;
+                    }
                 }
             }
             expected += 1;
@@ -1442,6 +1524,92 @@ mod tests {
         wait_task_idle(&runtime, &task.id).await;
         assert!(prompted, "strict policy must prompt on safe command");
         assert!(tmp.join("approved").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn e2e_codex_live_steer_sends_turn_steer_rpc() {
+        let tmp = std::env::temp_dir().join(format!("kerb-codex-steer-{}", new_id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock = tmp.join("mock_codex.js");
+        std::fs::write(
+            &mock,
+            r#"
+const fs = require('node:fs');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') return send({ id: m.id, result: {} });
+  if (m.method === 'thread/start') {
+    return send({ id: m.id, result: {
+      approvalPolicy: 'untrusted',
+      approvalsReviewer: 'user',
+      sandbox: { type: 'workspaceWrite' },
+      thread: { id: 'thr-steer' }
+    }});
+  }
+  if (m.method === 'turn/start') {
+    send({ id: m.id, result: { turn: { id: 'turn-1' } } });
+    return;
+  }
+  if (m.method === 'turn/steer') {
+    fs.writeFileSync('steered.txt', m.params.input[0].text);
+    send({ id: m.id, result: {} });
+    send({ method: 'item/completed', params: { threadId: 'thr-steer', turnId: 'turn-1', item: { id: 'a1', type: 'agentMessage', phase: 'final_answer', text: 'steered ok' } } });
+    send({ method: 'turn/completed', params: { threadId: 'thr-steer', turn: { id: 'turn-1', status: 'completed', error: null } } });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(
+            EventStore::open_with_blobs(&tmp.join("test.db"), tmp.join("blobs")).unwrap(),
+        );
+        let hub = Arc::new(EventHub::new(64));
+        let runtime = crate::adapters::runtime::RuntimeManager::new(store.clone(), hub);
+        let proj = store
+            .create_project("demo", tmp.to_str().unwrap(), "main", "")
+            .unwrap();
+        let task = store
+            .insert_task_row_full(
+                &proj.id,
+                "Steer Task",
+                crate::protocol::TaskState::Running,
+                "running",
+                tmp.to_str().unwrap(),
+                "kerb/steer",
+                "codex",
+                Some("feat"),
+                DEFAULT_DISK_LIMIT_BYTES,
+                10,
+                3,
+                0,
+            )
+            .unwrap();
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "start".to_string(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec![mock.to_string_lossy().to_string()],
+                    cwd: tmp.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let delivered = runtime
+            .steer_running_task(&task.id, "focus on tests".to_string())
+            .unwrap();
+        assert!(delivered, "codex must accept live steer");
+        wait_task_idle(&runtime, &task.id).await;
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("steered.txt")).unwrap(),
+            "focus on tests"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

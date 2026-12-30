@@ -5,8 +5,10 @@
 use crate::adapters::{
     claude_code::ClaudeCodeAdapter,
     codex::CodexAdapter,
+    cursor::CursorAdapter,
     normalize_adapter_kind,
     opencode_acp::{AcpSpawnConfig, OpencodeAcpAdapter},
+    pi_cli::PiAdapter,
     AdapterRunContext, AgentAdapter,
 };
 use crate::event_hub::EventHub;
@@ -43,6 +45,7 @@ impl Sampling {
 struct ActiveTurn {
     sampling: Sampling,
     cancel: mpsc::Sender<()>,
+    steer: Option<mpsc::Sender<String>>,
     cwd: std::path::PathBuf,
     cancelling: bool,
 }
@@ -109,9 +112,13 @@ impl RuntimeManager {
         let opencode: Arc<dyn AgentAdapter> = Arc::new(OpencodeAcpAdapter);
         let claude: Arc<dyn AgentAdapter> = Arc::new(ClaudeCodeAdapter);
         let codex: Arc<dyn AgentAdapter> = Arc::new(CodexAdapter);
+        let cursor: Arc<dyn AgentAdapter> = Arc::new(CursorAdapter);
+        let pi: Arc<dyn AgentAdapter> = Arc::new(PiAdapter);
         adapters.insert(opencode.kind(), opencode);
         adapters.insert(claude.kind(), claude);
         adapters.insert(codex.kind(), codex);
+        adapters.insert(cursor.kind(), cursor);
+        adapters.insert(pi.kind(), pi);
 
         Self {
             store,
@@ -136,7 +143,8 @@ impl RuntimeManager {
 
     pub fn adapter(&self, kind: &str) -> Option<Arc<dyn AgentAdapter>> {
         match kind.trim().to_ascii_lowercase().as_str() {
-            "opencode" | "claude" | "claude_code" | "claude-code" | "codex" => {
+            "opencode" | "claude" | "claude_code" | "claude-code" | "codex" | "cursor"
+            | "cursor-agent" | "cursor_agent" | "pi" => {
                 self.adapters.get(normalize_adapter_kind(kind)).cloned()
             }
             _ => None,
@@ -168,6 +176,8 @@ impl RuntimeManager {
         let wt = crate::worktree::expand_tilde(&task.worktree_path);
         let cwd = wt.canonicalize().unwrap_or_else(|_| wt.clone());
         let (cancel_tx, cancel_rx) = mpsc::channel(1);
+        let (steer_tx, steer_rx) = mpsc::channel(8);
+        let supports_live_steer = normalize_adapter_kind(&task.adapter_kind) == "codex";
         let sampling = Sampling::default();
         {
             let mut map = self.active_tasks.lock().map_err(|_| "任务注册表不可用")?;
@@ -184,6 +194,7 @@ impl RuntimeManager {
                 task_id.clone(),
                 ActiveTurn {
                     cancel: cancel_tx,
+                    steer: supports_live_steer.then_some(steer_tx),
                     sampling: sampling.clone(),
                     cwd,
                     cancelling: false,
@@ -215,6 +226,8 @@ impl RuntimeManager {
             let raw = match adapter.kind() {
                 "claude_code" => &settings.claude_bin,
                 "codex" => &settings.codex_bin,
+                "cursor" => &settings.cursor_bin,
+                "pi" => &settings.pi_bin,
                 _ => &settings.opencode_bin,
             };
             let bin = adapter
@@ -245,6 +258,7 @@ impl RuntimeManager {
             vault_approvals: self.vault_approvals.clone(),
             sampling,
             cancel_rx,
+            steer_rx,
         };
         handle.spawn(async move {
             let _guard = guard;
@@ -298,6 +312,26 @@ impl RuntimeManager {
         turn.cancelling = true;
         *current = None;
         Ok(())
+    }
+
+    /// Injects a mid-turn instruction directly into a running adapter that supports live steer.
+    /// Returns `Ok(true)` if delivered live, or `Ok(false)` if caller should queue it instead.
+    pub fn steer_running_task(&self, task_id: &str, body: String) -> Result<bool, String> {
+        let map = self.active_tasks.lock().map_err(|_| "任务注册表不可用")?;
+        let Some(turn) = map.get(task_id) else {
+            return Ok(false);
+        };
+        if turn.cancelling {
+            return Ok(false);
+        }
+        let Some(tx) = &turn.steer else {
+            return Ok(false);
+        };
+        match tx.try_send(body) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Err("当前纠偏队列已满，请稍后再试".into()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(false),
+        }
     }
 
     pub fn cancel_task(&self, task_id: &str) -> bool {

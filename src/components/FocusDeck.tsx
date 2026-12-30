@@ -36,6 +36,7 @@ import { AcceptanceFocusCard } from "./deck/AcceptanceFocusCard";
 import { DecisionFocusCard } from "./deck/DecisionFocusCard";
 import { PlanFocusCard } from "./deck/PlanFocusCard";
 import { RunningFocusCard } from "./deck/RunningFocusCard";
+import { AgentIcon, agentDisplayName } from "./ui/AgentIcon";
 import { DotMatrix } from "./ui/DotMatrix";
 
 function formatElapsed(iso: string, nowMs: number): string {
@@ -299,6 +300,9 @@ export function FocusDeck() {
                                 </Show>
                               </span>
                               <span class="actor-name">{task.title}</span>
+                              <span class="actor-agent" title={agentDisplayName(task.adapter_kind)}>
+                                <AgentIcon kind={task.adapter_kind} size={12.5} />
+                              </span>
                               <span class="actor-badge mono">{decisionShortBadge(task)}</span>
                             </button>
                           );
@@ -334,6 +338,9 @@ export function FocusDeck() {
                                 <Check size={14.5} strokeWidth={2.2} />
                               </span>
                               <span class="actor-name">{task.title}</span>
+                              <span class="actor-agent" title={agentDisplayName(task.adapter_kind)}>
+                                <AgentIcon kind={task.adapter_kind} size={12.5} />
+                              </span>
                               <Show when={(acc()?.changed_files?.length ?? 0) > 0}>
                                 <span class="actor-badge mono">{acc()!.changed_files.length}f</span>
                               </Show>
@@ -374,6 +381,9 @@ export function FocusDeck() {
                                 />
                               </span>
                               <span class="actor-name">{task.title}</span>
+                              <span class="actor-agent" title={agentDisplayName(task.adapter_kind)}>
+                                <AgentIcon kind={task.adapter_kind} size={12.5} />
+                              </span>
                               <span class="actor-slot-tag mono">{slotCode(idx())}</span>
                               <span class="actor-badge mono">
                                 {formatElapsed(task.updated_at || task.created_at, nowMs())}
@@ -428,7 +438,18 @@ export function FocusDeck() {
                         onClick={() => slot.task && toggleExpandCard(`task:${slot.task.id}`)}
                       >
                         <div class="slot-tile-top">
-                          <small class="mono">{slot.code}</small>
+                          <span class="slot-code-group">
+                            <small class="mono">{slot.code}</small>
+                            <Show when={slot.task}>
+                              {(t) => (
+                                <AgentIcon
+                                  kind={t().adapter_kind}
+                                  size={11.5}
+                                  class="slot-agent-icon"
+                                />
+                              )}
+                            </Show>
+                          </span>
                           <DotMatrix
                             size="sm"
                             mode={

@@ -1,7 +1,8 @@
-import { onCleanup, onMount, Show } from "solid-js";
+import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { produce } from "solid-js/store";
 import { kerbApi } from "./api/kerb";
 import { AmbientPill } from "./components/AmbientPill";
+import { AutopilotsModal } from "./components/AutopilotsModal";
 import { CheckpointModal } from "./components/CheckpointModal";
 import { DiffDrawer } from "./components/DiffDrawer";
 import { DiscardConfirmModal } from "./components/DiscardConfirmModal";
@@ -36,6 +37,8 @@ import {
 } from "./store/appStore";
 
 export function App() {
+  const [autopilotsOpen, setAutopilotsOpen] = createSignal(false);
+
   onMount(() => {
     void bootstrapApp();
 
@@ -109,6 +112,10 @@ export function App() {
           setAppStore("settingsModalOpen", false);
           return;
         }
+        if (autopilotsOpen()) {
+          setAutopilotsOpen(false);
+          return;
+        }
         if (appStore.repoModalOpen) {
           setAppStore("repoModalOpen", false);
           return;
@@ -170,6 +177,7 @@ export function App() {
         appStore.quickDispatchOpen ||
         appStore.checkpointModalTaskId !== null ||
         appStore.settingsModalOpen ||
+        autopilotsOpen() ||
         appStore.repoModalOpen
       ) {
         return;
@@ -308,7 +316,7 @@ export function App() {
         }
       >
         <div class="app blackbox-shell">
-          <AmbientPill />
+          <AmbientPill onOpenAutopilots={() => setAutopilotsOpen(true)} />
           <FocusDeck />
           <QuickDispatchModal />
           <DiffDrawer />
@@ -317,6 +325,10 @@ export function App() {
           <Show when={appStore.mode === "live"}>
             <RepoConfigModal />
             <SettingsModal />
+            <AutopilotsModal
+              open={autopilotsOpen()}
+              onClose={() => setAutopilotsOpen(false)}
+            />
           </Show>
           <Show when={appStore.actionError}>
             <div class="action-error" role="alert">

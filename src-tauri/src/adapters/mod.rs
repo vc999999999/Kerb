@@ -3,7 +3,9 @@
 
 pub mod claude_code;
 pub mod codex;
+pub mod cursor;
 pub mod opencode_acp;
+pub mod pi_cli;
 mod process;
 pub mod runtime;
 
@@ -48,6 +50,7 @@ pub struct AdapterRunContext {
     pub vault_approvals: Arc<VaultApprovals>,
     pub sampling: runtime::Sampling,
     pub cancel_rx: mpsc::Receiver<()>,
+    pub steer_rx: mpsc::Receiver<String>,
 }
 
 #[async_trait::async_trait]
@@ -177,8 +180,14 @@ pub fn normalize_adapter_kind(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude_code" | "claude-code" => "claude_code",
         "codex" => "codex",
+        "cursor" | "cursor-agent" | "cursor_agent" => "cursor",
+        "pi" => "pi",
         _ => "opencode",
     }
+}
+
+pub fn resolve_gemini_binary() -> Option<PathBuf> {
+    resolve_named_binary(None, "KERB_GEMINI_BIN", &["gemini"])
 }
 
 pub fn resolve_named_binary(

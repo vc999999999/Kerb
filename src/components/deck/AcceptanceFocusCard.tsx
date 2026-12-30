@@ -18,6 +18,7 @@ import {
   type MergeSafetyStatus,
   type Task,
 } from "../../types/protocol";
+import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 
 function testBadge(status: string, label?: string): { text: string; cls: string } {
   if (status === "passed") return { text: label || "Tests Passed", cls: "passed" };
@@ -177,6 +178,11 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
           <span class={`focus-test-badge ${badge().cls}`}>{badge().text}</span>
         </div>
         <span class="focus-meta-right">
+          <span class="meta-agent">
+            <AgentIcon kind={props.task.adapter_kind} size={12} />
+            <span>{agentDisplayName(props.task.adapter_kind)}</span>
+          </span>
+          <span>·</span>
           <span>{projectName(props.task.project_id)}</span>
           <Show when={!isLocalDir()}>
             <span>·</span>

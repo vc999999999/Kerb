@@ -1,4 +1,7 @@
+import { invoke } from "@tauri-apps/api/core";
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import type { SteerTaskResult } from "../../types/extensions";
+import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { DotMatrix } from "../ui/DotMatrix";
 import {
   appStore,
@@ -27,10 +30,16 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [queueDraft, setQueueDraft] = createSignal("");
   const [steering, setSteering] = createSignal(false);
+  const [steeringMsg, setSteeringMsg] = createSignal(false);
+  const [steeredNotice, setSteeredNotice] = createSignal(false);
+
+  const supportsLiveSteer = () =>
+    appStore.mode === "live" && props.task.adapter_kind === "codex";
 
   createEffect(() => {
     void props.task.id;
     setQueueDraft("");
+    setSteeredNotice(false);
   });
 
   createEffect(() => {
@@ -92,9 +101,30 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
     return Math.min(100, Math.round((props.task.disk_usage_bytes / limit) * 100));
   };
 
-  const handleQueueSubmit = () => {
+  const handleQueueSubmit = async () => {
     const val = queueDraft().trim();
-    if (!val) return;
+    if (!val || steeringMsg()) return;
+    if (appStore.mode === "live") {
+      setSteeringMsg(true);
+      try {
+        const res = await invoke<SteerTaskResult>("steer_task", {
+          taskId: props.task.id,
+          body: val,
+        });
+        setQueueDraft("");
+        if (res.delivered === "live_steer") {
+          setSteeredNotice(true);
+          window.setTimeout(() => setSteeredNotice(false), 2500);
+        } else {
+          queueTaskFollowUp(props.task.id, val);
+        }
+      } catch (err) {
+        showActionError(err);
+      } finally {
+        setSteeringMsg(false);
+      }
+      return;
+    }
     queueTaskFollowUp(props.task.id, val);
     setQueueDraft("");
   };
@@ -127,6 +157,11 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
           <span>{props.task.state === "reviewing" ? "REVIEWING" : "RUNNING"}</span>
         </span>
         <span class="focus-meta-right">
+          <span class="meta-agent">
+            <AgentIcon kind={props.task.adapter_kind} size={12} />
+            <span>{agentDisplayName(props.task.adapter_kind)}</span>
+          </span>
+          <span>·</span>
           <span>{projectName(props.task.project_id)}</span>
           <Show when={props.task.branch_name !== "local"}>
             <span>·</span>
@@ -195,6 +230,10 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
         )}
       </Show>
 
+      <Show when={steeredNotice()}>
+        <div class="steered-live-notice">Steered live</div>
+      </Show>
+
       <Show when={queuedText()}>
         {(q) => (
           <div class="queued-followup-bar">
@@ -251,18 +290,22 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.isComposing) {
               e.preventDefault();
-              handleQueueSubmit();
+              void handleQueueSubmit();
             }
           }}
-          placeholder="Queue a follow-up instruction…"
+          placeholder={
+            supportsLiveSteer()
+              ? "Steer running agent live…"
+              : "Queue a follow-up instruction…"
+          }
         />
         <button
           type="button"
           class="btn ghost sm"
-          disabled={!queueDraft().trim()}
-          onClick={handleQueueSubmit}
+          disabled={steeringMsg() || !queueDraft().trim()}
+          onClick={() => void handleQueueSubmit()}
         >
-          Queue
+          {supportsLiveSteer() ? "Steer" : "Queue"}
         </button>
       </div>
     </article>

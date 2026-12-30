@@ -591,6 +591,72 @@ export function getLatestConflictFiles(taskId: string): string[] {
   return [];
 }
 
+export interface TaskMilestone {
+  label: string;
+  time: string;
+  tone: "done" | "active" | "decision" | "ready";
+}
+
+export function taskMilestones(taskId: string): TaskMilestone[] {
+  const task = appStore.tasks.find((t) => t.id === taskId);
+  if (!task) return [];
+  const detail = appStore.taskDetails[taskId];
+  const out: TaskMilestone[] = [];
+  const fmt = (iso: string) => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(11, 16);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
+
+  out.push({
+    label: task.branch_name !== "local" ? `Started on ${task.branch_name}` : "Started in workspace",
+    time: fmt(task.created_at),
+    tone: "done",
+  });
+
+  if (detail && detail.checkpoints.length > 0) {
+    const latestCp = detail.checkpoints[detail.checkpoints.length - 1];
+    out.push({
+      label: `Snapshot #${detail.checkpoints.length} · ${latestCp.changed_files_count} files`,
+      time: fmt(latestCp.created_at),
+      tone: "done",
+    });
+  }
+
+  if (detail) {
+    const conflicts = detail.events.filter((e) => e.kind === "conflict_detected");
+    if (conflicts.length > 0) {
+      out.push({
+        label: "Merge conflict detected",
+        time: fmt(conflicts[conflicts.length - 1].timestamp),
+        tone: "decision",
+      });
+    }
+  }
+
+  if (task.state === "blocked") {
+    const lbl =
+      task.blocked_kind === "quota"
+        ? "Disk quota exceeded"
+        : task.blocked_kind === "permission"
+          ? "Awaiting approval"
+          : "Awaiting decision";
+    out.push({ label: lbl, time: fmt(task.updated_at), tone: "decision" });
+  } else if (task.state === "failed") {
+    out.push({ label: "Paused after error", time: fmt(task.updated_at), tone: "decision" });
+  } else if (task.state === "done") {
+    out.push({ label: "Ready to accept", time: fmt(task.updated_at), tone: "ready" });
+  } else if (task.state === "running" || task.state === "queued" || task.state === "reviewing") {
+    out.push({
+      label: task.stage || "Running in slot",
+      time: fmt(task.updated_at),
+      tone: "active",
+    });
+  }
+
+  return out.slice(-4);
+}
+
 export function shouldSaveAcceptanceLesson(taskId: string): boolean {
   const v = appStore.acceptanceSaveLesson[taskId];
   return v !== false;
@@ -972,7 +1038,7 @@ export async function bootstrapApp(): Promise<void> {
       }),
     );
 
-    applyTheme(boot.mode === "demo" ? "carbon" : loadInitialTheme());
+    applyTheme(boot.mode === "demo" ? "paper" : loadInitialTheme());
     await refreshAllRuntimeStatuses();
 
     // Auto-select an installed CLI on first Live boot when default `opencode` is absent

@@ -5,8 +5,9 @@ use crate::coordinator;
 use crate::event_hub::EventHub;
 use crate::protocol::{
     new_id, Autopilot, AutopilotCreateInput, BlockedKind, BootstrapState, CompactionReport,
-    DiffFileSnapshot, EventKind, EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent,
-    PlanTaskItem, Project, ReviewComment, Task, TaskDetail,
+    DiffFileSnapshot, EventKind, EventSource, GlobalSettings, HarnessDnaSnapshot, HarnessEvent,
+    HarnessProposal, HarnessRule, HarnessRuleCreateInput, HubEnvelope, NewEvent, PlanTaskItem,
+    ProbeResult, Project, ReviewComment, Task, TaskDetail,
 };
 use crate::quota;
 use crate::store::{blobs, EventStore};
@@ -562,13 +563,15 @@ pub async fn send_coordinator_message(
     state: State<'_, AppState>,
     project_id: String,
     message: String,
+    squad_adapters: Option<Vec<String>>,
 ) -> Result<coordinator::CoordinatorReply, String> {
-    coordinator::handle_coordinator_chat_async(
+    coordinator::handle_coordinator_chat_with_squad(
         &state.store,
         &state.hub,
         &state.runtime,
         &project_id,
         &message,
+        squad_adapters.as_deref(),
     )
     .await
 }
@@ -610,6 +613,7 @@ pub async fn create_task(
         title,
         prompt,
         template: None,
+        adapter_kind: None,
         scope_hint: String::new(),
         disk_limit_mb: settings.default_disk_limit_mb,
         timeout_secs: settings.default_timeout_secs,
@@ -879,7 +883,7 @@ pub async fn resolve_decision(
         .store
         .append_event(NewEvent {
             task_id: Some(task_id.clone()),
-            project_id: task.project_id,
+            project_id: task.project_id.clone(),
             source: EventSource::User,
             kind: EventKind::DecisionResolved,
             payload,
@@ -887,6 +891,14 @@ pub async fn resolve_decision(
         .map_err(|e| e.to_string())?;
 
     let env = emit_pair(&state.store, &state.hub, ev, updated.clone());
+    if kind == BlockedKind::Permission {
+        crate::harness::dna::record_permission_decision(
+            &state.store,
+            &task,
+            &card.payload,
+            &action_id,
+        );
+    }
     if matches!(action_id.as_str(), "allow_task" | "allow_always") {
         if let Some(rule_key) = card.payload["vault_rule"].as_str().filter(|s| !s.is_empty()) {
             state.runtime.allow_vault_rule_for_task(&task_id, rule_key);
@@ -1000,7 +1012,7 @@ pub fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<HubEnv
         .store
         .append_event(NewEvent {
             task_id: Some(task_id),
-            project_id: task.project_id,
+            project_id: task.project_id.clone(),
             source: EventSource::User,
             kind: EventKind::StateChanged,
             payload: json!({
@@ -1010,7 +1022,9 @@ pub fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<HubEnv
             }),
         })
         .map_err(|e| e.to_string())?;
-    Ok(emit_pair(&state.store, &state.hub, ev, updated))
+    let env = emit_pair(&state.store, &state.hub, ev, updated.clone());
+    crate::harness::dna::record_task_outcome(&state.store, &task, "failed", &[]);
+    Ok(env)
 }
 
 #[tauri::command]
@@ -1285,6 +1299,9 @@ pub async fn submit_review_comments(
         .map_err(|e| e.to_string())?;
 
     let env = emit_pair(&state.store, &state.hub, ev.clone(), updated.clone());
+    if let Some(ref t) = updated {
+        crate::harness::dna::record_review_feedback(&state.store, t, &ev.payload);
+    }
     if !state.store.is_demo() {
         if let Some(task) = updated {
             let mut prompt_lines = vec!["请根据以下行内代码审阅批注继续修改：".to_string()];
@@ -1386,6 +1403,7 @@ pub fn merge_task(state: State<'_, AppState>, task_id: String) -> Result<Vec<Hub
         }
     }
 
+    crate::harness::dna::record_merge_outcome(&state.store, &task);
     let emitted = state
         .store
         .merge_task(&task_id)
@@ -1439,58 +1457,6 @@ pub struct AutopilotRunResult {
     pub precheck_output: Option<String>,
 }
 
-fn tail_chars(input: &str, max_chars: usize) -> String {
-    let trimmed = input.trim();
-    let count = trimmed.chars().count();
-    if count <= max_chars {
-        return trimmed.to_string();
-    }
-    let skip = count.saturating_sub(max_chars);
-    let mut out = String::from("…\n");
-    out.extend(trimmed.chars().skip(skip));
-    out
-}
-
-async fn run_precheck_command(
-    cwd: &std::path::Path,
-    command: &str,
-) -> Result<(bool, i32, String), String> {
-    let mut cmd = if cfg!(unix) {
-        let mut c = tokio::process::Command::new("/bin/sh");
-        c.arg("-c").arg(command);
-        c
-    } else {
-        let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(command);
-        c
-    };
-    cmd.current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| "前置哨兵命令执行超时 (120s)".to_string())?
-        .map_err(|e| format!("前置哨兵命令启动失败: {e}"))?;
-
-    let mut combined = String::new();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stdout.trim().is_empty() {
-        combined.push_str(stdout.trim());
-    }
-    if !stderr.trim().is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(stderr.trim());
-    }
-    let code = output.status.code().unwrap_or(-1);
-    Ok((output.status.success(), code, tail_chars(&combined, 4000)))
-}
-
 pub(crate) async fn dispatch_autopilot_task(
     store: &Arc<EventStore>,
     hub: &Arc<EventHub>,
@@ -1510,7 +1476,8 @@ pub(crate) async fn dispatch_autopilot_task(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let (ok, code, tail) = run_precheck_command(&repo.root, cmd).await?;
+        let probe = crate::harness::verify_gate::run_shell_probe(&repo.root, cmd, 120, 4000).await?;
+        let (ok, code, tail) = (probe.passed, probe.exit_code, probe.output_tail);
         if ok {
             let _ = store.mark_autopilot_precheck_passed(&ap.id);
             return Ok(AutopilotRunResult {
@@ -1533,6 +1500,7 @@ pub(crate) async fn dispatch_autopilot_task(
         title: format!("[Auto] {}", ap.name),
         prompt: effective_prompt,
         template: Some("feat".to_string()),
+        adapter_kind: None,
         scope_hint: String::new(),
         disk_limit_mb: settings.default_disk_limit_mb,
         timeout_secs: settings.default_timeout_secs,
@@ -1662,15 +1630,123 @@ mod autopilot_precheck_tests {
     async fn autopilot_precheck_failure_captures_output() {
         let dir = std::env::temp_dir().join(format!("kerb-ap-fail-{}", new_id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (ok, code, tail) =
-            run_precheck_command(&dir, "echo \"ERR_SENTINEL_99\" >&2; exit 2")
-                .await
-                .unwrap();
-        assert!(!ok);
-        assert_eq!(code, 2);
-        assert!(tail.contains("ERR_SENTINEL_99"));
+        let probe = crate::harness::verify_gate::run_shell_probe(
+            &dir,
+            "echo \"ERR_SENTINEL_99\" >&2; exit 2",
+            120,
+            4000,
+        )
+        .await
+        .unwrap();
+        assert!(!probe.passed);
+        assert_eq!(probe.exit_code, 2);
+        assert!(probe.output_tail.contains("ERR_SENTINEL_99"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[tauri::command]
+pub fn get_harness_dna(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<HarnessDnaSnapshot, String> {
+    crate::harness::dna::list_harness_snapshot(&state.store, &project_id)
+}
+
+#[tauri::command]
+pub fn list_harness_proposals(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<Vec<HarnessProposal>, String> {
+    crate::harness::dna::list_pending_proposals(&state.store, project_id.as_deref())
+}
+
+#[tauri::command]
+pub fn create_harness_rule(
+    state: State<'_, AppState>,
+    input: HarnessRuleCreateInput,
+) -> Result<HarnessRule, String> {
+    crate::harness::dna::create_harness_rule(&state.store, input)
+}
+
+#[tauri::command]
+pub fn toggle_harness_rule(
+    state: State<'_, AppState>,
+    rule_id: String,
+    enabled: bool,
+) -> Result<HarnessRule, String> {
+    crate::harness::dna::toggle_harness_rule(&state.store, &rule_id, enabled)
+}
+
+#[tauri::command]
+pub fn delete_harness_rule(state: State<'_, AppState>, rule_id: String) -> Result<(), String> {
+    crate::harness::dna::delete_harness_rule(&state.store, &rule_id)
+}
+
+#[tauri::command]
+pub fn resolve_harness_proposal(
+    state: State<'_, AppState>,
+    proposal_id: String,
+    adopt: bool,
+) -> Result<HarnessProposal, String> {
+    crate::harness::dna::resolve_harness_proposal(&state.store, &proposal_id, adopt)
+}
+
+#[tauri::command]
+pub async fn probe_harness_proposal(
+    state: State<'_, AppState>,
+    proposal_id: String,
+) -> Result<HarnessProposal, String> {
+    let prop = crate::harness::dna::get_proposal(&state.store, &proposal_id)?;
+    if state.store.is_demo() {
+        return crate::harness::dna::update_proposal_probe(
+            &state.store,
+            &proposal_id,
+            true,
+            "Demo mode: probe simulated as passed",
+        );
+    }
+    let project = state
+        .store
+        .get_project(&prop.project_id)
+        .map_err(|e| e.to_string())?;
+    let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
+    let res = crate::harness::verify_gate::run_shell_probe(&repo.root, &prop.pattern, 120, 3000)
+        .await?;
+    crate::harness::dna::update_proposal_probe(&state.store, &proposal_id, res.passed, &res.output_tail)
+}
+
+#[tauri::command]
+pub async fn probe_verify_gate_command(
+    state: State<'_, AppState>,
+    project_id: String,
+    command: String,
+) -> Result<ProbeResult, String> {
+    let clean = command.trim();
+    if clean.is_empty() {
+        return Err("校验命令不能为空".into());
+    }
+    if state.store.is_demo() {
+        return Ok(ProbeResult {
+            passed: true,
+            exit_code: 0,
+            output_tail: format!("Demo mode: simulated `{clean}` → ok"),
+        });
+    }
+    let project = state
+        .store
+        .get_project(&project_id)
+        .map_err(|e| e.to_string())?;
+    let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
+    crate::harness::verify_gate::run_shell_probe(&repo.root, clean, 120, 3000).await
+}
+
+#[tauri::command]
+pub fn export_harness_dna(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<String, String> {
+    crate::harness::dna::export_harness_file(&state.store, &project_id)
 }
 
 #[tauri::command]

@@ -505,7 +505,7 @@ impl crate::adapters::AgentAdapter for OpencodeAcpAdapter {
         &self,
         ctx: crate::adapters::AdapterRunContext,
     ) -> Result<crate::adapters::TurnOutcome, String> {
-        run_acp_turn_with_vault(
+        run_acp_turn_with_vault_and_gate(
             ctx.task,
             ctx.prompt,
             ctx.spawn,
@@ -514,9 +514,10 @@ impl crate::adapters::AgentAdapter for OpencodeAcpAdapter {
             ctx.pending_decisions,
             ctx.vault_approvals,
             ctx.cancel_rx,
+            ctx.verify_rework_remaining,
+            ctx.verify_rework_round,
         )
-        .await?;
-        Ok(crate::adapters::TurnOutcome::default())
+        .await
     }
 }
 
@@ -551,8 +552,37 @@ pub async fn run_acp_turn_with_vault(
     hub: Arc<EventHub>,
     pending_decisions: Arc<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>>,
     vault_approvals: Arc<crate::security::vault_guard::VaultApprovals>,
-    mut cancel_rx: mpsc::Receiver<()>,
+    cancel_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
+    run_acp_turn_with_vault_and_gate(
+        task,
+        prompt,
+        spawn,
+        store,
+        hub,
+        pending_decisions,
+        vault_approvals,
+        cancel_rx,
+        0,
+        0,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_acp_turn_with_vault_and_gate(
+    task: Task,
+    prompt: String,
+    spawn: AcpSpawnConfig,
+    store: Arc<EventStore>,
+    hub: Arc<EventHub>,
+    pending_decisions: Arc<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>>,
+    vault_approvals: Arc<crate::security::vault_guard::VaultApprovals>,
+    mut cancel_rx: mpsc::Receiver<()>,
+    verify_rework_remaining: u8,
+    verify_rework_round: u8,
+) -> Result<crate::adapters::TurnOutcome, String> {
     // Capture pre-turn Shadow Checkpoint without polluting git log
     let pre_label = if task.state == crate::protocol::TaskState::Reviewing {
         "打回重改前"
@@ -733,14 +763,61 @@ pub async fn run_acp_turn_with_vault(
                             "bypass" => "bypass",
                             _ => "guardrail",
                         };
+                        if let Some(pat) = vault_risk
+                            .as_ref()
+                            .and_then(crate::security::vault_guard::VaultRisk::dna_deny_pattern)
+                        {
+                            crate::harness::dna::increment_rule_hit(
+                                &store_r,
+                                &task_r.project_id,
+                                "guard_deny",
+                                pat,
+                            );
+                            let _ = write_tx_r.send(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": { "outcome": { "outcome": "cancelled" } }
+                                })
+                                .to_string(),
+                            );
+                            emit_event(
+                                &store_r,
+                                &hub_r,
+                                NewEvent {
+                                    task_id: Some(task_r.id.clone()),
+                                    project_id: task_r.project_id.clone(),
+                                    source: EventSource::AdapterOpencode,
+                                    kind: EventKind::StateChanged,
+                                    payload: json!({
+                                        "to": "running",
+                                        "stage": format!("已按学习习惯拦截：{summary_title}")
+                                    }),
+                                },
+                            );
+                            continue;
+                        }
+                        let learned_allow_match = if vault_risk.is_none() {
+                            custom_vault_r.matches_learned_allow(Some(summary_title))
+                        } else {
+                            None
+                        };
                         let pre_approved = if let Some(ref risk) = vault_risk {
                             policy == "bypass"
                                 || vault_r.is_allowed(&task_r.id, &risk.rule_key)
                                 || store_r.has_task_permission_grant(&task_r.id, &risk.rule_key)
                         } else {
-                            policy == "bypass" || policy == "guardrail"
+                            policy == "bypass" || policy == "guardrail" || learned_allow_match.is_some()
                         };
                         if pre_approved {
+                            if let Some(pat) = learned_allow_match {
+                                crate::harness::dna::increment_rule_hit(
+                                    &store_r,
+                                    &task_r.project_id,
+                                    "guard_allow",
+                                    &pat,
+                                );
+                            }
                             if let Some(first_allow) = options
                                 .iter()
                                 .find(|o| {
@@ -798,6 +875,7 @@ pub async fn run_acp_turn_with_vault(
                         let mut dec_payload = json!({
                             "card_id": card_id,
                             "kind": "permission",
+                            "command": summary_title,
                             "summary": summary,
                             "context_preview": context_preview,
                             "actions": actions
@@ -980,7 +1058,10 @@ pub async fn run_acp_turn_with_vault(
         res = init_rx => res.map_err(|_| "ACP 子进程在 initialize 期间退出".to_string()),
         _ = cancel_rx.recv() => {
             let _ = child.kill().await;
-            return Ok(());
+            return Ok(crate::adapters::TurnOutcome {
+                cancelled: true,
+                ..Default::default()
+            });
         }
     };
     if let Err(err) = init_res.and_then(|r| r.map_err(|e| e.to_string())) {
@@ -1018,7 +1099,7 @@ pub async fn run_acp_turn_with_vault(
                 res = load_rx => res,
                 _ = cancel_rx.recv() => {
                     let _ = child.kill().await;
-                    return Ok(());
+                    return Ok(crate::adapters::TurnOutcome::default());
                 }
             };
             if let Ok(Ok(_)) = load_res {
@@ -1043,7 +1124,7 @@ pub async fn run_acp_turn_with_vault(
                     res = new_rx => res,
                     _ = cancel_rx.recv() => {
                         let _ = child.kill().await;
-                        return Ok(());
+                        return Ok(crate::adapters::TurnOutcome::default());
                     }
                 };
                 let val = match new_res {
@@ -1102,7 +1183,7 @@ pub async fn run_acp_turn_with_vault(
             let _ = child.kill().await;
             flush_tools(&batch_buf, &store, &hub, &task, true);
             emit_quota_breach(&store, &hub, &task, breach);
-            return Ok(());
+            return Ok(crate::adapters::TurnOutcome::default());
         }
         _ = cancel_rx.recv() => {
             let cancel_notif = json!({
@@ -1114,7 +1195,7 @@ pub async fn run_acp_turn_with_vault(
             tokio::time::sleep(Duration::from_millis(120)).await;
             let _ = child.kill().await;
             flush_tools(&batch_buf, &store, &hub, &task, true);
-            return Ok(());
+            return Ok(crate::adapters::TurnOutcome::default());
         }
     };
 
@@ -1130,39 +1211,20 @@ pub async fn run_acp_turn_with_vault(
     let outcome = match turn {
         Ok(_turn_result) => {
             capture_and_emit_checkpoint(&store, &hub, &task, &spawn.cwd, "本轮修改完成", true);
-
-            let diff = worktree::collect_worktree_diff(&spawn.cwd).unwrap_or(
-                worktree::WorktreeDiffSummary {
-                    changed_files: Vec::new(),
-                    diff_files: Vec::new(),
-                    disk_usage_bytes: task.disk_usage_bytes,
-                },
-            );
             let raw_summary = assistant_text
                 .lock()
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            let payload = crate::coordinator::finalize_acceptance_payload(
-                &store,
-                &task,
-                &diff,
-                &raw_summary,
-                "unknown",
-            )
-            .await;
-
-            emit_event(
+            crate::harness::verify_gate::complete_turn_or_rework(
                 &store,
                 &hub,
-                NewEvent {
-                    task_id: Some(task.id.clone()),
-                    project_id: task.project_id.clone(),
-                    source: EventSource::Coordinator,
-                    kind: EventKind::AcceptanceReady,
-                    payload,
-                },
-            );
-            Ok(())
+                &task,
+                &spawn.cwd,
+                &raw_summary,
+                verify_rework_remaining,
+                verify_rework_round,
+            )
+            .await
         }
         Err(err) => {
             let tail = read_stderr(&stderr_tail);

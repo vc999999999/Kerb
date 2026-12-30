@@ -38,6 +38,7 @@ pub struct AdapterCapabilities {
 pub struct TurnOutcome {
     pub halted_by_guard: bool,
     pub cancelled: bool,
+    pub rework_prompt: Option<String>,
 }
 
 pub struct AdapterRunContext {
@@ -51,6 +52,8 @@ pub struct AdapterRunContext {
     pub sampling: runtime::Sampling,
     pub cancel_rx: mpsc::Receiver<()>,
     pub steer_rx: mpsc::Receiver<String>,
+    pub verify_rework_remaining: u8,
+    pub verify_rework_round: u8,
 }
 
 #[async_trait::async_trait]

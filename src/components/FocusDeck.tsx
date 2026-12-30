@@ -1,14 +1,10 @@
 import {
-  AlertTriangle,
   ArrowRight,
-  Check,
   ChevronLeft,
   ChevronRight,
-  Gauge,
-  Layers,
-  Plus,
   X,
 } from "lucide-solid";
+import { PhIcon } from "./ui/PhIcon";
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import {
   allCapsules,
@@ -32,6 +28,8 @@ import {
   type CapsuleItem,
 } from "../store/appStore";
 import { t } from "../i18n";
+import { harnessApi, onHarnessDnaChanged, openHarnessDnaModal } from "../api/harness";
+import type { HarnessProposal } from "../types/extensions";
 import { formatMB, type Task } from "../types/protocol";
 import { AcceptanceFocusCard } from "./deck/AcceptanceFocusCard";
 import { DecisionFocusCard } from "./deck/DecisionFocusCard";
@@ -39,6 +37,8 @@ import { PlanFocusCard } from "./deck/PlanFocusCard";
 import { RunningFocusCard } from "./deck/RunningFocusCard";
 import { AgentIcon, agentDisplayName } from "./ui/AgentIcon";
 import { DotMatrix } from "./ui/DotMatrix";
+import { LaunchButton } from "./ui/LaunchButton";
+import { SquadCommandDeck } from "./SquadCommandDeck";
 
 function formatElapsed(iso: string, nowMs: number): string {
   const start = Date.parse(iso);
@@ -118,6 +118,46 @@ export function FocusDeck() {
   const [quickInitializing, setQuickInitializing] = createSignal(false);
   const [quickInitError, setQuickInitError] = createSignal<string | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
+  const [dnaProposals, setDnaProposals] = createSignal<HarnessProposal[]>([]);
+  const [dnaBusyId, setDnaBusyId] = createSignal<string | null>(null);
+  const [dnaDoneId, setDnaDoneId] = createSignal<string | null>(null);
+
+  const loadDnaProposals = async () => {
+    try {
+      const list = await harnessApi.listProposals(appStore.activeProjectId);
+      setDnaProposals(list);
+    } catch {
+      setDnaProposals([]);
+    }
+  };
+
+  createEffect(() => {
+    void appStore.activeProjectId;
+    void decisionCount();
+    void readies().length;
+    void loadDnaProposals();
+  });
+
+  createEffect(() => {
+    onCleanup(onHarnessDnaChanged(() => void loadDnaProposals()));
+  });
+
+  const handleProposalAction = async (id: string, adopt: boolean) => {
+    setDnaBusyId(id);
+    try {
+      await harnessApi.resolveProposal(id, adopt);
+      if (adopt) {
+        setDnaDoneId(id);
+        await new Promise((r) => window.setTimeout(r, 420));
+        setDnaDoneId(null);
+      }
+      await loadDnaProposals();
+    } catch {
+      // Keep quiet on non-fatal errors; full error shown in DNA modal
+    } finally {
+      setDnaBusyId(null);
+    }
+  };
 
   const decisions = () => decisionTasks();
   const readies = () => readyTasks();
@@ -214,51 +254,41 @@ export function FocusDeck() {
               </div>
             </Show>
             <div class="card-actions">
-              <button
-                type="button"
-                class="btn primary"
-                disabled={quickInitializing()}
+              <LaunchButton
+                variant="launch"
+                size="md"
+                state={quickInitializing() ? "loading" : "idle"}
+                label={t("Quick Start", "快速开始")}
+                loadingLabels={[t("Initializing…", "初始化工作区…")]}
+                doneLabel={t("Ready", "已就绪")}
                 onClick={() => void handleQuickInit()}
-              >
-                {quickInitializing() ? t("Starting…", "启动中…") : t("Quick Start", "快速开始")}
-              </button>
+              />
               <button
                 type="button"
                 class="btn"
                 onClick={() => setAppStore("repoModalOpen", true)}
               >
-                {t("Open Folder", "打开目录")}
+                <PhIcon name="folder-open" size={15} class="ph-anim-lift" />
+                <span>{t("Open Folder", "打开目录")}</span>
               </button>
             </div>
           </div>
         }
       >
-        <Show
-          when={totalCount() > 0}
-          fallback={
-            <div class="queue-zero" role="status">
-              <DotMatrix size="md" mode="idle" class="empty-mark" />
-              <div class="queue-zero-title">{t("No active tasks", "暂无进行中的任务")}</div>
-              <div class="queue-zero-sub">
-                {t("Press ", "按 ")}<span class="kbd">⌘N</span>{t(" to start a task · ", " 新建任务 · ")}<span class="kbd">T</span>{t(" to switch theme", " 切换主题")}
-              </div>
-              <button
-                type="button"
-                class="fleet-primary-cta"
-                onClick={() => openQuickDispatch()}
-              >
-                <Plus size={14} strokeWidth={2} aria-hidden="true" />
-                <span>{t("New Task", "新建任务")}</span>
-                <span class="kbd cta-kbd">⌘N</span>
-              </button>
-            </div>
-          }
-        >
-          {/* Full-bleed Native Split-Pane Workbench */}
-          <div class="fleet-workbench">
+        {/* Full-bleed Native Split-Pane Workbench (always visible once workspace exists) */}
+        <div class="fleet-workbench">
             {/* LEFT: Flat Task List & Compact Slot Strip */}
             <section class="fleet-console" aria-label="Tasks and worker slots">
               <div class="actors-tray">
+                <Show when={totalCount() === 0 && dnaProposals().length === 0}>
+                  <div class="queue-zero inline-empty" role="status">
+                    <DotMatrix size="md" mode="idle" class="empty-mark" />
+                    <div class="queue-zero-title">{t("No active tasks", "暂无进行中的任务")}</div>
+                    <div class="queue-zero-sub">
+                      {t("Deploy a solo agent or squad from the deck →", "在右侧总指挥台派发单兵或小队 →")}
+                    </div>
+                  </div>
+                </Show>
                 {/* Decision Group */}
                 <Show when={decisionCount() > 0}>
                   <div class="actor-group" data-group="decision">
@@ -281,7 +311,7 @@ export function FocusDeck() {
                               onClick={() => toggleExpandCard(cid())}
                             >
                               <span class="actor-icon" aria-hidden="true">
-                                <Layers size={14.5} strokeWidth={1.85} />
+                                <PhIcon name="stack" size={15} />
                               </span>
                               <span class="actor-name">{ps().plan.original_prompt}</span>
                               <span class="actor-badge mono">{ps().plan.items.length}</span>
@@ -307,9 +337,9 @@ export function FocusDeck() {
                               <span class="actor-icon" aria-hidden="true">
                                 <Show
                                   when={task.blocked_kind === "quota"}
-                                  fallback={<AlertTriangle size={14.5} strokeWidth={1.85} />}
+                                  fallback={<PhIcon name="warning" size={15} class="ph-pulse-warn" />}
                                 >
-                                  <Gauge size={14.5} strokeWidth={1.85} />
+                                  <PhIcon name="gauge" size={15} class="ph-pulse-warn" />
                                 </Show>
                               </span>
                               <span class="actor-name">{task.title}</span>
@@ -322,6 +352,49 @@ export function FocusDeck() {
                         }}
                       </For>
                     </div>
+                  </div>
+                </Show>
+
+                {/* Pending Harness DNA Proposals (hidden completely when 0) */}
+                <Show when={dnaProposals().length > 0}>
+                  <div class="dna-proposal-strip" data-group="dna">
+                    <For each={dnaProposals().slice(0, 2)}>
+                      {(prop) => (
+                        <div class="dna-proposal-row">
+                          <button
+                            type="button"
+                            class="dna-proposal-main"
+                            onClick={() => openHarnessDnaModal(prop.project_id)}
+                            title={prop.rationale}
+                          >
+                            <span class="dna-kind-pill mono" data-kind={prop.kind}>DNA</span>
+                            <span class="dna-proposal-title">{prop.title}</span>
+                            <span class="dna-hit mono">{prop.evidence_count}×</span>
+                          </button>
+                          <div class="dna-proposal-actions">
+                            <LaunchButton
+                              variant="adopt"
+                              size="xs"
+                              class="dna-adopt-btn"
+                              state={dnaDoneId() === prop.id ? "done" : dnaBusyId() === prop.id ? "loading" : "idle"}
+                              label={t("Adopt", "采纳")}
+                              loadingLabels={[t("Saving…", "沉淀中…")]}
+                              doneLabel={t("Learned", "已沉淀")}
+                              onClick={() => void handleProposalAction(prop.id, true)}
+                            />
+                            <button
+                              type="button"
+                              class="btn ghost icon-btn sm dna-mini-btn"
+                              disabled={dnaBusyId() === prop.id}
+                              onClick={() => void handleProposalAction(prop.id, false)}
+                              aria-label={t("Dismiss", "忽略")}
+                            >
+                              <X size={11.5} strokeWidth={2} />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </For>
                   </div>
                 </Show>
 
@@ -348,7 +421,7 @@ export function FocusDeck() {
                               onClick={() => toggleExpandCard(cid)}
                             >
                               <span class="actor-icon" aria-hidden="true">
-                                <Check size={14.5} strokeWidth={2.2} />
+                                <PhIcon name="check-circle" size={15} class="ph-ready-icon" />
                               </span>
                               <span class="actor-name">{task.title}</span>
                               <span class="actor-agent" title={agentDisplayName(task.adapter_kind)}>
@@ -493,39 +566,9 @@ export function FocusDeck() {
               </div>
             </section>
 
-            {/* RIGHT: Flat Native Result Inspector */}
-            <aside class="fleet-inspector" aria-label="Task result inspector">
-              <Show
-                when={activeItem()}
-                keyed
-                fallback={
-                  <div class="inspector-empty">
-                    <DotMatrix size="md" mode="idle" class="empty-mark" />
-                    <div class="inspector-empty-title">{t("Select a task to inspect", "选择一个任务查看结果")}</div>
-                    <div class="inspector-empty-hints">
-                      <span class="hint-item">
-                        <span class="kbd">↑</span>
-                        <span class="kbd">↓</span>
-                        <span>{t("navigate", "切换")}</span>
-                      </span>
-                      <span class="hint-sep">·</span>
-                      <span class="hint-item">
-                        <span class="kbd">ESC</span>
-                        <span>{t("close", "关闭")}</span>
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      class="fleet-primary-cta"
-                      onClick={() => openQuickDispatch()}
-                    >
-                      <Plus size={14} strokeWidth={2} aria-hidden="true" />
-                      <span>{t("New Task", "新建任务")}</span>
-                      <span class="kbd cta-kbd">⌘N</span>
-                    </button>
-                  </div>
-                }
-              >
+            {/* RIGHT: Flat Native Result Inspector / Always-Ready Squad Command Deck */}
+            <aside class="fleet-inspector" aria-label="Command deck and task inspector">
+              <Show when={activeItem()} keyed fallback={<SquadCommandDeck />}>
                 {(item) => {
                   const color = () => capsuleTone(item);
                   const milestones = () =>
@@ -640,7 +683,6 @@ export function FocusDeck() {
               </Show>
             </aside>
           </div>
-        </Show>
       </Show>
     </main>
   );

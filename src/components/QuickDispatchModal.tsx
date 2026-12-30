@@ -1,17 +1,26 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import {
+  classifyPromptScope,
+  harnessApi,
+  loadSquadPool,
+  saveSquadPool,
+} from "../api/harness";
 import { t } from "../i18n";
 import {
   appStore,
   bumpRunningPulse,
   closeQuickDispatch,
-  dispatchNewTask,
   effectiveDispatchProject,
   isProjectLive,
   setActivePlan,
   setAppStore,
 } from "../store/appStore";
+import type { AdapterKind, HarnessRule } from "../types/extensions";
+import type { PlanPreviewPayload, Task } from "../types/protocol";
+import { availableAdaptersForProject, SquadAgentPicker } from "./dna/SquadAgentPicker";
 import { AgentIcon, agentDisplayName } from "./ui/AgentIcon";
-import { TextSwapButton } from "./ui/TextSwapButton";
+import { LaunchButton, type LaunchState } from "./ui/LaunchButton";
+import { PhIcon } from "./ui/PhIcon";
 
 const SLASH_ITEMS = [
   { key: "bug", labelEn: "Bug Fix", labelZh: "修 Bug", descEn: "Reproduce, apply minimal fix, add regression test", descZh: "复现问题、最小化修复并补回归测试" },
@@ -39,11 +48,24 @@ function templateLabel(key: string): string {
 export function QuickDispatchModal() {
   const [text, setText] = createSignal("");
   const [busy, setBusy] = createSignal(false);
+  const [dispatchState, setDispatchState] = createSignal<LaunchState>("idle");
   const [inlineErr, setInlineErr] = createSignal<string | null>(null);
   const [inlineNotice, setInlineNotice] = createSignal<string | null>(null);
   const [slashOpen, setSlashOpen] = createSignal(false);
   const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
+  const [routeRules, setRouteRules] = createSignal<HarnessRule[]>([]);
+  const [pool, setPool] = createSignal<AdapterKind[]>([]);
   let textareaRef: HTMLTextAreaElement | undefined;
+  let closeTimer: number | undefined;
+
+  const clearCloseTimer = () => {
+    if (closeTimer !== undefined) {
+      window.clearTimeout(closeTimer);
+      closeTimer = undefined;
+    }
+  };
+
+  onCleanup(clearCloseTimer);
 
   const autoResize = () => {
     if (!textareaRef) return;
@@ -53,6 +75,8 @@ export function QuickDispatchModal() {
 
   createEffect(() => {
     if (appStore.quickDispatchOpen) {
+      clearCloseTimer();
+      setDispatchState("idle");
       setInlineErr(null);
       setInlineNotice(null);
       setSlashOpen(false);
@@ -61,11 +85,51 @@ export function QuickDispatchModal() {
         autoResize();
         textareaRef?.focus();
       });
+    } else {
+      clearCloseTimer();
     }
+  });
+
+  createEffect(() => {
+    const pid = dispatchProject()?.id;
+    if (!appStore.quickDispatchOpen || !pid) return;
+    const avail = availableAdaptersForProject(pid);
+    setPool((cur) => {
+      const kept = (cur.length > 0 ? cur : loadSquadPool(pid)).filter((k) => avail.includes(k));
+      return kept.length > 0 ? kept : [avail[0]];
+    });
+  });
+
+  createEffect(() => {
+    const pid = dispatchProject()?.id;
+    if (appStore.quickDispatchOpen && pid) {
+      void harnessApi
+        .getDna(pid)
+        .then((s) => setRouteRules(s.rules.filter((r) => r.kind === "route_pref" && r.enabled)))
+        .catch(() => setRouteRules([]));
+    }
+  });
+
+  const handlePoolChange = (next: AdapterKind[]) => {
+    setPool(next);
+    const pid = dispatchProject()?.id;
+    if (pid) saveSquadPool(pid, next);
+  };
+
+  const matchedRouteAdapter = createMemo(() => {
+    const rules = routeRules();
+    if (!rules.length) return null;
+    const scope = classifyPromptScope(text());
+    return (
+      rules.find((r) => r.pattern === scope)?.value ??
+      rules.find((r) => r.pattern === "general")?.value ??
+      null
+    );
   });
 
   const dispatchProject = () => effectiveDispatchProject();
   const effectiveAdapter = () =>
+    matchedRouteAdapter() ||
     dispatchProject()?.adapter_override?.trim() ||
     appStore.globalSettings?.default_adapter ||
     "opencode";
@@ -96,6 +160,7 @@ export function QuickDispatchModal() {
     }
 
     setBusy(true);
+    setDispatchState("loading");
     setInlineErr(null);
     setInlineNotice(null);
     setSlashOpen(false);
@@ -107,34 +172,42 @@ export function QuickDispatchModal() {
           ? `/plan ${body}`
           : body;
 
-      const reply = await dispatchNewTask(message, proj.id);
+      const reply = await harnessApi.dispatchSquad(proj.id, message, pool());
       if (reply.kind === "plan") {
-        if (!reply.plan.items.length) throw new Error("Plan is empty. Please refine your request.");
-        setActivePlan(proj.id, reply.plan);
+        const plan = reply.plan as PlanPreviewPayload;
+        if (!plan.items.length) throw new Error("Plan is empty. Please refine your request.");
+        setActivePlan(proj.id, plan);
         setText("");
         setAppStore("homeTemplate", null);
         setAppStore("homePlanMode", false);
-        closeQuickDispatch();
+        setDispatchState("done");
+        clearCloseTimer();
+        closeTimer = window.setTimeout(() => closeQuickDispatch(), 360);
       } else if (reply.kind === "tasks") {
-        if (!reply.tasks.length) throw new Error("No tasks were created.");
+        const tasks = reply.tasks as Task[];
+        if (!tasks.length) throw new Error("No tasks were created.");
         setText("");
         setAppStore("homeTemplate", null);
         bumpRunningPulse();
-        closeQuickDispatch();
+        setDispatchState("done");
+        clearCloseTimer();
+        closeTimer = window.setTimeout(() => closeQuickDispatch(), 360);
       } else {
         setText("");
         setInlineNotice(reply.text);
+        setDispatchState("idle");
       }
     } catch (err) {
+      setDispatchState("idle");
       setInlineErr(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
   };
 
-  const buttonText = () => {
-    if (busy()) return appStore.homePlanMode ? t("Planning…", "规划中…") : t("Starting…", "启动中…");
-    return appStore.homePlanMode ? t("Generate Plan", "生成计划") : t("Run", "运行");
+  const idleButtonLabel = () => {
+    if (appStore.homePlanMode) return t("Generate Plan", "生成计划");
+    return pool().length >= 2 ? t("Dispatch Squad", "派发小队") : t("Run", "运行");
   };
 
   return (
@@ -221,6 +294,13 @@ export function QuickDispatchModal() {
             <div class="composer-inline-notice">{inlineNotice()}</div>
           </Show>
 
+          <SquadAgentPicker
+            projectId={dispatchProject()?.id}
+            selected={pool()}
+            onChange={handlePoolChange}
+            compact
+          />
+
           <div class="ai-composer-bar">
             <div class="ai-composer-left">
               <Show when={dispatchProject()}>
@@ -293,7 +373,11 @@ export function QuickDispatchModal() {
 
               <span class="dispatch-agent-pill" title="Active Agent CLI">
                 <AgentIcon kind={effectiveAdapter()} size={12.5} />
-                <span>{agentDisplayName(effectiveAdapter())}</span>
+                <span>
+                  {matchedRouteAdapter()
+                    ? `${t("Auto", "自动")} · ${agentDisplayName(effectiveAdapter())}`
+                    : agentDisplayName(effectiveAdapter())}
+                </span>
               </span>
 
               <button
@@ -303,7 +387,7 @@ export function QuickDispatchModal() {
                 onClick={() => setSlashOpen((v) => !v)}
                 title="Templates"
               >
-                /
+                <PhIcon name="terminal" size={13.5} class="ph-anim-tilt" />
               </button>
 
               <Show when={appStore.homeTemplate}>
@@ -327,20 +411,36 @@ export function QuickDispatchModal() {
                 onClick={() => setAppStore("homePlanMode", (v) => !v)}
                 title={t("Split into a reviewable plan before running", "执行前先拆分为可审核的计划")}
               >
-                {t("Plan", "先出计划")}
+                <span class="chip-led" aria-hidden="true" />
+                <PhIcon name="git-branch" size={13} class="ph-anim-nudge" />
+                <span>{t("Plan", "先出计划")}</span>
               </button>
             </div>
 
-            <TextSwapButton
-              text={buttonText()}
-              allLabels={[
-                t("Run", "运行"),
-                t("Generate Plan", "生成计划"),
-                t("Starting…", "启动中…"),
-                t("Planning…", "规划中…"),
-              ]}
-              class="primary sm"
-              disabled={disabledNew() || busy() || !text().trim()}
+            <LaunchButton
+              variant="launch"
+              size="sm"
+              state={dispatchState()}
+              squadCount={pool().length}
+              label={idleButtonLabel()}
+              loadingLabels={
+                appStore.homePlanMode
+                  ? [
+                      t("Drafting plan…", "正在拟定计划…"),
+                      t("Splitting subtasks…", "拆分并行子任务…"),
+                    ]
+                  : pool().length >= 2
+                    ? [
+                        t("Assembling squad…", "集结小队…"),
+                        t("Assigning slots…", "分配槽位…"),
+                      ]
+                    : [
+                        t("Booting agent…", "唤醒 Agent…"),
+                        t("Preparing slot…", "准备槽位…"),
+                      ]
+              }
+              doneLabel={appStore.homePlanMode ? t("Plan Ready", "计划已生成") : t("Dispatched", "已派发")}
+              disabled={disabledNew() || !text().trim()}
               onClick={() => void handleDispatch()}
             />
           </div>

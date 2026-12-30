@@ -3,6 +3,8 @@ import { produce } from "solid-js/store";
 import { kerbApi } from "./api/kerb";
 import { AmbientPill } from "./components/AmbientPill";
 import { AutopilotsModal } from "./components/AutopilotsModal";
+import { HarnessDnaModal } from "./components/HarnessDnaModal";
+import { onOpenHarnessDna } from "./api/harness";
 import { t } from "./i18n";
 import { CheckpointModal } from "./components/CheckpointModal";
 import { DiffDrawer } from "./components/DiffDrawer";
@@ -39,9 +41,12 @@ import {
 
 export function App() {
   const [autopilotsOpen, setAutopilotsOpen] = createSignal(false);
+  const [dnaProjectId, setDnaProjectId] = createSignal<string | null>(null);
 
   onMount(() => {
     void bootstrapApp();
+
+    const offOpenDna = onOpenHarnessDna((pid) => setDnaProjectId(pid));
 
     let unlisten: (() => void) | undefined;
     let unlistenFocus: (() => void) | undefined;
@@ -115,6 +120,10 @@ export function App() {
         }
         if (autopilotsOpen()) {
           setAutopilotsOpen(false);
+          return;
+        }
+        if (dnaProjectId() !== null) {
+          setDnaProjectId(null);
           return;
         }
         if (appStore.repoModalOpen) {
@@ -298,6 +307,7 @@ export function App() {
     document.addEventListener("keydown", onKeyDown);
     onCleanup(() => {
       document.removeEventListener("keydown", onKeyDown);
+      offOpenDna();
       unlisten?.();
       unlistenFocus?.();
     });
@@ -323,6 +333,10 @@ export function App() {
           <DiffDrawer />
           <CheckpointModal />
           <DiscardConfirmModal />
+          <HarnessDnaModal
+            projectId={dnaProjectId()}
+            onClose={() => setDnaProjectId(null)}
+          />
           <Show when={appStore.mode === "live"}>
             <RepoConfigModal />
             <SettingsModal />

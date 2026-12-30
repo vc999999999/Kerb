@@ -75,8 +75,7 @@ impl AgentAdapter for CodexAdapter {
     }
 
     async fn run_turn(&self, ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
-        run_codex_turn(ctx).await?;
-        Ok(TurnOutcome::default())
+        run_codex_turn(ctx).await
     }
 }
 
@@ -160,6 +159,7 @@ fn approval_payload(
     card: &str,
     params: &Value,
     risk: Option<&vault_guard::VaultRisk>,
+    command: Option<&str>,
     detail: &str,
     wants_escalation: bool,
 ) -> Value {
@@ -207,6 +207,7 @@ fn approval_payload(
         "card_id": card,
         "kind": "permission",
         "live_request": true,
+        "command": command,
         "vault_rule": risk.map(|r| &r.rule_key),
         "summary": summary,
         "context_preview": detail,
@@ -214,7 +215,7 @@ fn approval_payload(
     })
 }
 
-async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
+async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
     let AdapterRunContext {
         task,
         spawn,
@@ -226,7 +227,8 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
         sampling,
         mut cancel_rx,
         mut steer_rx,
-        ..
+        verify_rework_remaining,
+        verify_rework_round,
     } = ctx;
     let permission_policy = normalize_permission_policy(
         &store.get_global_settings().permission_policy,
@@ -434,7 +436,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
             biased;
             _ = cancel_rx.recv() => {
                 let _ = child.kill().await;
-                return Ok(());
+                return Ok(TurnOutcome::default());
             }
             steer_opt = steer_rx.recv() => {
                 if let Some(text) = steer_opt {
@@ -495,7 +497,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
                     let _ = child.kill().await;
                     flush_batch(&mut tool_items);
                     emit_quota_breach_card(&store, &hub, &task, b);
-                    return Ok(());
+                    return Ok(TurnOutcome::default());
                 }
                 if let Some((id, tool, elapsed)) = quota.check_slow_command(soft_limit) {
                     let token = sampling.arm(&id);
@@ -697,6 +699,36 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
                 .as_array()
                 .is_none_or(|a| a.iter().any(|x| x == "accept"));
             let rule_key = risk.as_ref().map(|r| r.rule_key.as_str());
+            if let Some(pat) = risk.as_ref().and_then(vault_guard::VaultRisk::dna_deny_pattern) {
+                crate::harness::dna::increment_rule_hit(
+                    &store,
+                    &task.project_id,
+                    "guard_deny",
+                    pat,
+                );
+                publish(
+                    EventKind::StateChanged,
+                    json!({
+                        "to": "running",
+                        "stage": format!(
+                            "已按学习习惯拦截：{}",
+                            truncate_cmd(command.unwrap_or("受限操作"), 40)
+                        )
+                    }),
+                );
+                send(
+                    &mut stdin,
+                    json!({ "id": msg["id"], "result": { "decision": "decline" } }),
+                )
+                .await?;
+                last_activity = Instant::now();
+                continue;
+            }
+            let learned_allow_match = if risk.is_none() && !wants_escalation {
+                custom_vault.matches_learned_allow(command)
+            } else {
+                None
+            };
             let task_granted = rule_key.is_some_and(|rk| {
                 vault_approvals.is_allowed(&task.id, rk)
                     || store.has_task_permission_grant(&task.id, rk)
@@ -704,8 +736,17 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
             let auto_approve = can_accept
                 && (permission_policy == "bypass"
                     || (permission_policy == "guardrail" && risk.is_none() && !wants_escalation)
+                    || learned_allow_match.is_some()
                     || (task_granted && !wants_escalation));
             if auto_approve {
+                if let Some(pat) = learned_allow_match {
+                    crate::harness::dna::increment_rule_hit(
+                        &store,
+                        &task.project_id,
+                        "guard_allow",
+                        &pat,
+                    );
+                }
                 approved.insert(id.to_owned());
                 quota.restart_command(id, command.unwrap_or("file_change"));
                 publish(
@@ -738,7 +779,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
             flush_batch(&mut tool_items);
             publish(
                 EventKind::DecisionRequired,
-                approval_payload(&card, params, risk.as_ref(), &detail, wants_escalation),
+                approval_payload(&card, params, risk.as_ref(), command, &detail, wants_escalation),
             );
             let decision = tokio::select! {
                 biased;
@@ -760,7 +801,10 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
                 .map_err(|_| "审批不可用")?
                 .remove(&card);
             let Some(action) = decision? else {
-                return Ok(());
+                return Ok(TurnOutcome {
+                    cancelled: true,
+                    ..Default::default()
+                });
             };
             let accept = action == "allow_once" || action == "allow_task";
             if action == "allow_task" {
@@ -910,7 +954,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
                 let _ = child.kill().await;
                 flush_batch(&mut tool_items);
                 emit_quota_breach_card(&store, &hub, &task, b);
-                return Ok(());
+                return Ok(TurnOutcome::default());
             }
             if tool_items.len() >= 3 {
                 flush_batch(&mut tool_items);
@@ -920,7 +964,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
     flush_batch(&mut tool_items);
     drop(stdin);
     let Some(status) = child.finish_after_eof(&mut cancel_rx).await? else {
-        return Ok(());
+        return Ok(TurnOutcome::default());
     };
     let ok = status.success();
     if ok && !completed {
@@ -965,32 +1009,16 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<(), String> {
                 }
             }
         }
-        let diff =
-            worktree::collect_worktree_diff(&spawn.cwd).unwrap_or(worktree::WorktreeDiffSummary {
-                changed_files: Vec::new(),
-                diff_files: Vec::new(),
-                disk_usage_bytes: task.disk_usage_bytes,
-            });
-        let payload = coordinator::finalize_acceptance_payload(
-            &store,
-            &task,
-            &diff,
-            &assistant_text,
-            "unknown",
-        )
-        .await;
-        emit_event(
+        crate::harness::verify_gate::complete_turn_or_rework(
             &store,
             &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Coordinator,
-                kind: EventKind::AcceptanceReady,
-                payload,
-            },
-        );
-        Ok(())
+            &task,
+            &spawn.cwd,
+            &assistant_text,
+            verify_rework_remaining,
+            verify_rework_round,
+        )
+        .await
     } else {
         let stderr_str = stderr_tail
             .lock()

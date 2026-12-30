@@ -1,4 +1,4 @@
-import { createSignal, For, Show } from "solid-js";
+import { createSignal, For, onCleanup, Show } from "solid-js";
 import { produce } from "solid-js/store";
 import { t } from "../../i18n";
 import {
@@ -9,10 +9,20 @@ import {
   setAppStore,
   showActionError,
 } from "../../store/appStore";
+import type { ExtendedPlanTaskItem } from "../../types/extensions";
 import type { PlanPreviewPayload } from "../../types/protocol";
+import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
+import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
+import { PhIcon } from "../ui/PhIcon";
 
 export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPayload; embedded?: boolean }) {
   const [busy, setBusy] = createSignal(false);
+  const [launchState, setLaunchState] = createSignal<LaunchState>("idle");
+  let resetTimer: number | undefined;
+
+  onCleanup(() => {
+    if (resetTimer !== undefined) window.clearTimeout(resetTimer);
+  });
 
   const draft = () => appStore.planDraft;
   const items = () => draft()?.items ?? props.plan.items;
@@ -64,9 +74,14 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
   const handleConfirm = async () => {
     if (busy() || chosenCount() === 0) return;
     setBusy(true);
+    setLaunchState("loading");
     try {
       await confirmActivePlan();
+      setLaunchState("done");
+      if (resetTimer !== undefined) window.clearTimeout(resetTimer);
+      resetTimer = window.setTimeout(() => setLaunchState("idle"), 600);
     } catch (err) {
+      setLaunchState("idle");
       showActionError(err);
     } finally {
       setBusy(false);
@@ -136,6 +151,17 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
                   </Show>
                 </div>
                 <div class="focus-plan-item-meta">
+                  <Show when={(item as ExtendedPlanTaskItem).adapter_kind}>
+                    {(ak) => (
+                      <>
+                        <span class="plan-agent-chip">
+                          <AgentIcon kind={ak()} size={11.5} />
+                          <span>{agentDisplayName(ak())}</span>
+                        </span>
+                        <span>·</span>
+                      </>
+                    )}
+                  </Show>
                   <span>{item.scope_hint || "auto scope"}</span>
                   <span>·</span>
                   <span class="mono">{item.disk_limit_mb} MB / {item.timeout_secs}s</span>
@@ -148,20 +174,27 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
 
       <div class="focus-card-actions">
         <div class="focus-actions-main">
-          <button
-            type="button"
-            class="btn primary sm"
-            disabled={busy() || chosenCount() === 0}
+          <LaunchButton
+            variant="launch"
+            size="sm"
+            state={launchState()}
+            squadCount={chosenCount()}
+            label={t(`Launch (${chosenCount()})`, `启动 (${chosenCount()})`)}
+            loadingLabels={[
+              t("Spawning squad…", "正在启动小队…"),
+              t("Assigning slots…", "分配 Worktree 槽位…"),
+            ]}
+            doneLabel={t("Launched", "已启动")}
+            kbd="Y"
+            disabled={chosenCount() === 0}
             onClick={() => void handleConfirm()}
-          >
-            <span>{busy() ? t("Launching…", "启动中…") : t(`Launch (${chosenCount()})`, `启动 (${chosenCount()})`)}</span>
-            <span class="kbd">Y</span>
-          </button>
+          />
           <button
             type="button"
             class={`btn sm ${editing() ? "active-toggle" : ""}`}
             onClick={toggleEditing}
           >
+            <PhIcon name="pencil" size={13} class="ph-anim-tilt" />
             <span>{editing() ? t("Done Editing", "完成编辑") : t("Edit Plan", "编辑计划")}</span>
             <span class="kbd">E</span>
           </button>
@@ -174,6 +207,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
             disabled={busy()}
             onClick={() => void cancelActivePlan()}
           >
+            <PhIcon name="x-circle" size={13.5} />
             <span>{t("Cancel", "取消")}</span>
             <span class="kbd">X</span>
           </button>

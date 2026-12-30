@@ -82,6 +82,20 @@ fn report_failure(store: &EventStore, hub: &EventHub, task: &Task, reason: &str)
     });
     match result {
         Ok((event, updated)) => {
+            let scope = crate::harness::dna::classify_scope(&task.title, &[]);
+            let fp = crate::harness::dna::normalize_command_fingerprint(reason)
+                .unwrap_or_else(|| reason.chars().take(60).collect());
+            crate::harness::dna::record_friction(
+                store,
+                &task.project_id,
+                Some(&task.id),
+                "error_hit",
+                &task.adapter_kind,
+                &scope,
+                &fp,
+                reason,
+            );
+            crate::harness::dna::record_task_outcome(store, task, "failed", &[]);
             let toast = crate::attention::evaluate_toast(&event, updated.as_ref());
             hub.publish(HubEnvelope {
                 event: event.clone(),
@@ -243,31 +257,125 @@ impl RuntimeManager {
             );
             Ok((handle, adapter, spawn))
         };
-        let (handle, adapter, spawn) =
+        let (handle, adapter, initial_spawn) =
             prepare().inspect_err(|err| report_failure(&self.store, &self.hub, &task, err))?;
         let monitor_task = task.clone();
         let store = self.store.clone();
         let hub = self.hub.clone();
-        let ctx = AdapterRunContext {
-            task,
-            prompt,
-            spawn,
-            store: self.store.clone(),
-            hub: self.hub.clone(),
-            pending_decisions: self.pending_decisions.clone(),
-            vault_approvals: self.vault_approvals.clone(),
-            sampling,
-            cancel_rx,
-            steer_rx,
-        };
+        let active_tasks = self.active_tasks.clone();
+        let pending_decisions = self.pending_decisions.clone();
+        let vault_approvals = self.vault_approvals.clone();
+        let max_rework = crate::harness::verify_gate::project_verify_max_rework(
+            &self.store,
+            &task.project_id,
+        );
+        let initial_cwd = initial_spawn.cwd.clone();
         handle.spawn(async move {
             let _guard = guard;
-            // Await a separate Tokio task so an adapter panic cannot bypass cleanup.
-            let result = tokio::spawn(async move { adapter.run_turn(ctx).await }).await;
-            let failure = match result {
-                Ok(Ok(_)) => None,
-                Ok(Err(err)) => Some(err),
-                Err(err) => Some(format!("适配器异常终止: {err}")),
+            let mut cur_task = task;
+            let mut cur_prompt = prompt;
+            let mut cur_spawn = initial_spawn;
+            let mut cur_cancel_rx = cancel_rx;
+            let mut cur_steer_rx = steer_rx;
+            let mut cur_sampling = sampling;
+            let mut rework_remaining = max_rework;
+            let mut rework_round: u8 = 0;
+
+            let failure = loop {
+                let ctx = AdapterRunContext {
+                    task: cur_task.clone(),
+                    prompt: cur_prompt.clone(),
+                    spawn: cur_spawn.clone(),
+                    store: store.clone(),
+                    hub: hub.clone(),
+                    pending_decisions: pending_decisions.clone(),
+                    vault_approvals: vault_approvals.clone(),
+                    sampling: cur_sampling.clone(),
+                    cancel_rx: cur_cancel_rx,
+                    steer_rx: cur_steer_rx,
+                    verify_rework_remaining: rework_remaining,
+                    verify_rework_round: rework_round,
+                };
+                let adapter_cloned = adapter.clone();
+                // Await a separate Tokio task so an adapter panic cannot bypass cleanup.
+                let result =
+                    tokio::spawn(async move { adapter_cloned.run_turn(ctx).await }).await;
+                match result {
+                    Ok(Ok(outcome)) => {
+                        if let Some(next_prompt) = outcome.rework_prompt {
+                            if rework_remaining > 0 {
+                                rework_remaining -= 1;
+                                rework_round = rework_round.saturating_add(1);
+                                crate::harness::dna::record_task_outcome(
+                                    &store,
+                                    &cur_task,
+                                    "rework",
+                                    &[],
+                                );
+                                if let Ok(fresh) = store.get_task(&cur_task.id) {
+                                    cur_task = fresh;
+                                }
+                                let (new_cancel_tx, new_cancel_rx) = mpsc::channel(1);
+                                let (new_steer_tx, new_steer_rx) = mpsc::channel(8);
+                                let new_sampling = Sampling::default();
+                                if let Ok(mut map) = active_tasks.lock() {
+                                    if let Some(active) = map.get_mut(&cur_task.id) {
+                                        if active.cancelling {
+                                            break None;
+                                        }
+                                        active.cancel = new_cancel_tx;
+                                        active.steer = supports_live_steer.then_some(new_steer_tx);
+                                        active.sampling = new_sampling.clone();
+                                    }
+                                }
+                                cur_cancel_rx = new_cancel_rx;
+                                cur_steer_rx = new_steer_rx;
+                                cur_sampling = new_sampling;
+                                cur_prompt = next_prompt;
+                                let settings = store.get_global_settings();
+                                let raw = match adapter.kind() {
+                                    "claude_code" => &settings.claude_bin,
+                                    "codex" => &settings.codex_bin,
+                                    "cursor" => &settings.cursor_bin,
+                                    "pi" => &settings.pi_bin,
+                                    _ => &settings.opencode_bin,
+                                };
+                                if let Some(bin) = adapter.probe_binary(Some(raw)) {
+                                    cur_spawn = adapter.build_spawn(
+                                        bin,
+                                        initial_cwd.clone(),
+                                        &cur_prompt,
+                                        cur_task.session_id.as_deref(),
+                                        &cur_task.project_id,
+                                        &settings,
+                                    );
+                                }
+                                if let Ok((ev, updated)) = store.append_event(NewEvent {
+                                    task_id: Some(cur_task.id.clone()),
+                                    project_id: cur_task.project_id.clone(),
+                                    source: EventSource::Harness,
+                                    kind: EventKind::StateChanged,
+                                    payload: json!({
+                                        "to": "running",
+                                        "stage": format!(
+                                            "Verify Gate 未通过，自动返工 ({rework_round}/{max_rework})..."
+                                        )
+                                    }),
+                                }) {
+                                    hub.publish(HubEnvelope {
+                                        event: ev,
+                                        task: updated,
+                                        toast: None,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                        break None;
+                    }
+                    Ok(Err(err)) => break Some(err),
+                    Err(err) => break Some(format!("适配器异常终止: {err}")),
+                }
             };
             if let Some(err) = failure {
                 report_failure(&store, &hub, &monitor_task, &err);
@@ -516,6 +624,149 @@ mod tests {
         assert_eq!(sampling.finish("c2").as_deref(), Some(tok2.as_str()));
         assert_ne!(tok1, tok2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct VerifyReworkAdapter {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentAdapter for VerifyReworkAdapter {
+        fn kind(&self) -> &'static str {
+            "codex"
+        }
+
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                adapter_kind: "codex".to_string(),
+                supports_acp: false,
+                supports_session_resume: false,
+                supports_permission_prompts: false,
+            }
+        }
+
+        fn probe_binary(&self, _override_path: Option<&str>) -> Option<PathBuf> {
+            None
+        }
+
+        fn build_spawn(
+            &self,
+            binary: PathBuf,
+            worktree_path: PathBuf,
+            _prompt: &str,
+            _session_id: Option<&str>,
+            _project_id: &str,
+            _settings: &GlobalSettings,
+        ) -> AcpSpawnConfig {
+            AcpSpawnConfig {
+                program: binary,
+                args: Vec::new(),
+                cwd: worktree_path,
+                env: Vec::new(),
+            }
+        }
+
+        async fn run_turn(&self, ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 1 {
+                assert!(ctx.prompt.contains("Kerb Verify Gate Failed"));
+                assert!(ctx.prompt.contains("Auto-Rework 1"));
+                std::fs::write(ctx.spawn.cwd.join("ok.txt"), "fixed").unwrap();
+            }
+            crate::harness::verify_gate::complete_turn_or_rework(
+                &ctx.store,
+                &ctx.hub,
+                &ctx.task,
+                &ctx.spawn.cwd,
+                "done",
+                ctx.verify_rework_remaining,
+                ctx.verify_rework_round,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_gate_triggers_bounded_auto_rework_until_pass() {
+        let dir = std::env::temp_dir().join(format!("kerb-rt-gate-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            Arc::new(EventStore::open_with_blobs(&dir.join("test.db"), dir.join("blobs")).unwrap());
+        let hub = Arc::new(EventHub::new(32));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = RuntimeManager::with_test_adapter(
+            store.clone(),
+            hub,
+            Arc::new(VerifyReworkAdapter {
+                calls: calls.clone(),
+            }),
+        );
+        let project = store
+            .create_project("gate-proj", dir.to_str().unwrap(), "main", "")
+            .unwrap();
+        crate::harness::dna::create_harness_rule(
+            &store,
+            crate::protocol::HarnessRuleCreateInput {
+                project_id: project.id.clone(),
+                kind: "verify_gate".into(),
+                pattern: "test -f ok.txt".into(),
+                value: "2".into(),
+                source: Some("manual".into()),
+            },
+        )
+        .unwrap();
+        let task = store
+            .insert_task_row_full(
+                &project.id,
+                "Gate Task",
+                TaskState::Running,
+                "running",
+                dir.to_str().unwrap(),
+                "main",
+                "codex",
+                None,
+                1 << 30,
+                30,
+                3,
+                0,
+            )
+            .unwrap();
+
+        runtime
+            .spawn_task_turn(
+                task.clone(),
+                "initial prompt".into(),
+                Some(AcpSpawnConfig {
+                    program: PathBuf::from("/usr/bin/false"),
+                    args: Vec::new(),
+                    cwd: dir.clone(),
+                    env: Vec::new(),
+                }),
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.is_task_running(&task.id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("rework loop should finish");
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let detail = store.get_task_detail(&task.id).unwrap();
+        let accept_events: Vec<_> = detail
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::AcceptanceReady)
+            .collect();
+        assert_eq!(accept_events.len(), 1);
+        assert_eq!(accept_events[0].payload["test_status"], "passed");
+        assert_eq!(accept_events[0].payload["verify_gate_report"]["passed"], true);
+
+        drop(runtime);
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

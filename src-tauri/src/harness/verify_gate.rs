@@ -1,0 +1,248 @@
+//! Deterministic shell probe runner, pre-acceptance Verify Gate, and unified turn finalization.
+//! Every adapter calls `complete_turn_or_rework` so gate checks, bounded auto-rework, diff
+//! collection, and `AcceptanceReady` emission share a single authoritative path.
+
+use super::{dna, policy, store as dna_store};
+use crate::adapters::TurnOutcome;
+use crate::coordinator;
+use crate::event_hub::EventHub;
+use crate::protocol::{
+    EventKind, EventSource, HubEnvelope, NewEvent, ProbeResult, Task, VerifyGateReport,
+};
+use crate::store::EventStore;
+use crate::worktree;
+use serde_json::{json, Value};
+use std::path::Path;
+
+pub struct VerifyGateEvaluation {
+    pub test_status: String,
+    pub report: Option<VerifyGateReport>,
+    pub rework_prompt: Option<String>,
+}
+
+/// Runs a shell command inside `cwd` with timeout and returns bounded stdout+stderr tail.
+pub async fn run_shell_probe(
+    cwd: &Path,
+    command: &str,
+    timeout_secs: u64,
+    max_tail_chars: usize,
+) -> Result<ProbeResult, String> {
+    let mut cmd = if cfg!(unix) {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg(command);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs.clamp(5, 300)),
+        cmd.output(),
+    )
+    .await
+    .map_err(|_| format!("校验命令执行超时 ({timeout_secs}s)"))?
+    .map_err(|e| format!("校验命令启动失败: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = match (stdout.trim(), stderr.trim()) {
+        ("", s) => s.to_string(),
+        (o, "") => o.to_string(),
+        (o, s) => format!("{o}\n{s}"),
+    };
+    Ok(ProbeResult {
+        passed: output.status.success(),
+        exit_code: output.status.code().unwrap_or(-1),
+        output_tail: policy::tail_chars(&combined, max_tail_chars),
+    })
+}
+
+/// Returns the maximum auto-rework rounds across enabled verify gates (clamped 0..=3).
+pub fn project_verify_max_rework(store: &EventStore, project_id: &str) -> u8 {
+    let gates = dna_store::load_enabled_gates(store, project_id);
+    if gates.is_empty() {
+        return 0;
+    }
+    gates
+        .into_iter()
+        .map(|(_, val)| {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                2
+            } else {
+                trimmed.parse::<u8>().unwrap_or(2).min(3)
+            }
+        })
+        .max()
+        .unwrap_or(2)
+}
+
+fn emit_stage(store: &EventStore, hub: &EventHub, task: &Task, stage: &str) {
+    if let Ok((ev, updated)) = store.append_event(NewEvent {
+        task_id: Some(task.id.clone()),
+        project_id: task.project_id.clone(),
+        source: EventSource::Harness,
+        kind: EventKind::StateChanged,
+        payload: json!({ "to": "running", "stage": stage }),
+    }) {
+        hub.publish(HubEnvelope {
+            event: ev,
+            task: updated,
+            toast: None,
+        });
+    }
+}
+
+pub async fn evaluate_before_acceptance(
+    store: &EventStore,
+    hub: &EventHub,
+    task: &Task,
+    cwd: &Path,
+    rework_remaining: u8,
+    current_round: u8,
+) -> VerifyGateEvaluation {
+    if store.is_demo() || !cwd.is_dir() {
+        return VerifyGateEvaluation {
+            test_status: "unknown".to_string(),
+            report: None,
+            rework_prompt: None,
+        };
+    }
+    let gates = dna_store::load_enabled_gates(store, &task.project_id);
+    if gates.is_empty() {
+        return VerifyGateEvaluation {
+            test_status: "unknown".to_string(),
+            report: None,
+            rework_prompt: None,
+        };
+    }
+
+    emit_stage(store, hub, task, "Verify Gate 校验中...");
+    let scope = policy::classify_scope(&task.title, &[]);
+    let mut last_report: Option<VerifyGateReport> = None;
+
+    for (cmd, _) in gates {
+        let trimmed_cmd = cmd.trim();
+        if trimmed_cmd.is_empty() {
+            continue;
+        }
+        dna_store::increment_rule_hit(store, &task.project_id, "verify_gate", &cmd);
+        let probe = run_shell_probe(cwd, trimmed_cmd, 120, 3000)
+            .await
+            .unwrap_or_else(|err| ProbeResult {
+                passed: false,
+                exit_code: -1,
+                output_tail: err,
+            });
+        let report = VerifyGateReport {
+            command: trimmed_cmd.to_string(),
+            passed: probe.passed,
+            exit_code: probe.exit_code,
+            output_tail: probe.output_tail.clone(),
+            rework_round: current_round,
+        };
+        if !probe.passed {
+            let fp = policy::normalize_command_fingerprint(trimmed_cmd)
+                .unwrap_or_else(|| trimmed_cmd.to_string());
+            dna::record_friction(
+                store,
+                &task.project_id,
+                Some(&task.id),
+                "verify_failed",
+                &task.adapter_kind,
+                &scope,
+                &fp,
+                &format!("{trimmed_cmd} failed: {}", probe.output_tail),
+            );
+            let rework_prompt = (rework_remaining > 0).then(|| {
+                let next_round = current_round.saturating_add(1);
+                format!(
+                    "[Kerb Verify Gate Failed — Auto-Rework {next_round}]\nCommand: `{trimmed_cmd}`\nExit code: {}\nOutput tail:\n```\n{}\n```\nFix the root cause cleanly in this worktree and re-verify `{trimmed_cmd}` passes.",
+                    probe.exit_code, probe.output_tail
+                )
+            });
+            return VerifyGateEvaluation {
+                test_status: "failed".to_string(),
+                report: Some(report),
+                rework_prompt,
+            };
+        }
+        last_report = Some(report);
+    }
+
+    dna::record_friction(
+        store,
+        &task.project_id,
+        Some(&task.id),
+        "verify_passed",
+        &task.adapter_kind,
+        &scope,
+        "verify_gate",
+        "All enabled verify gates passed",
+    );
+    VerifyGateEvaluation {
+        test_status: "passed".to_string(),
+        report: last_report,
+        rework_prompt: None,
+    }
+}
+
+/// Shared turn finalizer for all adapters: runs Verify Gate, requests bounded rework on failure,
+/// or collects diff and emits `AcceptanceReady`.
+pub async fn complete_turn_or_rework(
+    store: &EventStore,
+    hub: &EventHub,
+    task: &Task,
+    cwd: &Path,
+    assistant_text: &str,
+    rework_remaining: u8,
+    rework_round: u8,
+) -> Result<TurnOutcome, String> {
+    let gate =
+        evaluate_before_acceptance(store, hub, task, cwd, rework_remaining, rework_round).await;
+    if let Some(rework_prompt) = gate.rework_prompt {
+        return Ok(TurnOutcome {
+            rework_prompt: Some(rework_prompt),
+            ..Default::default()
+        });
+    }
+    let diff = worktree::collect_worktree_diff(cwd).unwrap_or(worktree::WorktreeDiffSummary {
+        changed_files: Vec::new(),
+        diff_files: Vec::new(),
+        disk_usage_bytes: task.disk_usage_bytes,
+    });
+    let mut payload = coordinator::finalize_acceptance_payload(
+        store,
+        task,
+        &diff,
+        assistant_text,
+        &gate.test_status,
+    )
+    .await;
+    if let Some(report) = gate.report {
+        payload["verify_gate_report"] = serde_json::to_value(report).unwrap_or(Value::Null);
+    }
+    if let Ok((event, updated)) = store.append_event(NewEvent {
+        task_id: Some(task.id.clone()),
+        project_id: task.project_id.clone(),
+        source: EventSource::Coordinator,
+        kind: EventKind::AcceptanceReady,
+        payload,
+    }) {
+        let toast = crate::attention::evaluate_toast(&event, updated.as_ref());
+        hub.publish(HubEnvelope {
+            event: event.clone(),
+            task: updated.clone(),
+            toast,
+        });
+        coordinator::report_task_transition(store, hub, &event, updated.as_ref());
+    }
+    Ok(TurnOutcome::default())
+}

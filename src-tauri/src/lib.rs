@@ -3,6 +3,7 @@ pub mod attention;
 pub mod commands;
 pub mod coordinator;
 pub mod event_hub;
+pub mod harness;
 pub mod protocol;
 pub mod quota;
 pub mod security;
@@ -98,6 +99,9 @@ pub fn run() {
 
             let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
             let ap_runtime = runtime.clone();
+            let bridge_store = store.clone();
+            let bridge_hub = hub.clone();
+            let bridge_runtime = runtime.clone();
 
             app.manage(AppState {
                 store,
@@ -105,6 +109,23 @@ pub fn run() {
                 runtime,
             });
             if !is_demo {
+                let sock_path = harness::lead_bridge::resolve_control_sock_path();
+                let rt_handle =
+                    tauri::async_runtime::block_on(async { tokio::runtime::Handle::current() });
+                match harness::lead_bridge::start_lead_bridge_with_handle(
+                    bridge_store,
+                    bridge_hub,
+                    bridge_runtime,
+                    sock_path,
+                    rt_handle,
+                ) {
+                    Ok(bridge) => {
+                        app.manage(bridge);
+                    }
+                    Err(err) => {
+                        eprintln!("Kerb lead bridge failed to start: {err}");
+                    }
+                }
                 tauri::async_runtime::spawn(async move {
                     let mut interval =
                         tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -178,6 +199,15 @@ pub fn run() {
             commands::toggle_autopilot,
             commands::delete_autopilot,
             commands::run_autopilot_now,
+            commands::get_harness_dna,
+            commands::list_harness_proposals,
+            commands::create_harness_rule,
+            commands::toggle_harness_rule,
+            commands::delete_harness_rule,
+            commands::resolve_harness_proposal,
+            commands::probe_harness_proposal,
+            commands::probe_verify_gate_command,
+            commands::export_harness_dna,
             commands::cancel_task,
             commands::retry_task,
             commands::archive_task,

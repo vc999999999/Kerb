@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { kerbApi } from "../api/kerb";
+import { openHarnessDnaModal } from "../api/harness";
 import { t } from "../i18n";
 import {
   addNewProject,
@@ -214,6 +215,16 @@ export function RepoConfigModal() {
                         </button>
 
                         <div class="workspace-row-actions">
+                          <button
+                            type="button"
+                            class="btn ghost sm"
+                            onClick={() => {
+                              setAppStore("repoModalOpen", false);
+                              openHarnessDnaModal(proj.id);
+                            }}
+                          >
+                            {t("DNA", "DNA")}
+                          </button>
                           <button
                             type="button"
                             class="btn ghost sm"

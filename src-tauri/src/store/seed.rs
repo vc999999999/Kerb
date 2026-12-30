@@ -305,6 +305,54 @@ impl EventStore {
 
         {
             let conn = self.conn();
+            let rules = [
+                (
+                    new_id(),
+                    "guard_allow",
+                    "pnpm test",
+                    "Approved 4x in workspace",
+                    6_i64,
+                    "evolved",
+                ),
+                (
+                    new_id(),
+                    "verify_gate",
+                    "cargo test --quiet",
+                    "2",
+                    4_i64,
+                    "manual",
+                ),
+                (
+                    new_id(),
+                    "pitfall",
+                    "Use pnpm add instead of npm install in this repo",
+                    "Avoids lockfile mismatch",
+                    3_i64,
+                    "evolved",
+                ),
+            ];
+            for (rid, kind, pattern, value, hits, source) in rules {
+                conn.execute(
+                    "INSERT OR IGNORE INTO harness_rules (id, project_id, kind, pattern, value, enabled, hit_count, last_hit_at, source, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?7)",
+                    params![rid, project_id, kind, pattern, value, hits, now, source],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO harness_proposals (id, project_id, kind, pattern, value, title, rationale, evidence_count, status, probe_status, probe_output, created_at)
+                 VALUES (?1, ?2, 'guard_allow', 'cargo check', '', 'Auto-allow `cargo check`', 'Manually approved 3 times with zero rollbacks', 3, 'pending', 'none', '', ?3)",
+                params![new_id(), project_id, now],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_route_stats (project_id, scope_tag, adapter_kind, merged_count, first_pass_count, rework_count, failed_count, updated_at)
+                 VALUES (?1, 'rust', 'codex', 5, 4, 1, 0, ?2)",
+                params![project_id, now],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_route_stats (project_id, scope_tag, adapter_kind, merged_count, first_pass_count, rework_count, failed_count, updated_at)
+                 VALUES (?1, 'frontend', 'opencode', 3, 3, 0, 0, ?2)",
+                params![project_id, now],
+            )?;
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES (?1, ?2)",
                 params![SEED_KEY, now],

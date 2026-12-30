@@ -120,6 +120,7 @@ fn build_plan_preview(
     repo_root: &Path,
     raw_prompt: &str,
     settings: &GlobalSettings,
+    squad_pool: &[String],
 ) -> PlanPreviewPayload {
     let cleaned = raw_prompt
         .trim()
@@ -156,6 +157,10 @@ fn build_plan_preview(
     }
     raw_parts.truncate(4);
 
+    let project_opt = match (store, project_id) {
+        (Some(st), Some(pid)) => st.get_project(pid).ok(),
+        _ => None,
+    };
     let items: Vec<PlanTaskItem> = raw_parts
         .into_iter()
         .enumerate()
@@ -176,12 +181,34 @@ fn build_plan_preview(
                 .cloned()
                 .or_else(|| scopes.get(idx).cloned())
                 .unwrap_or_else(|| "自动探测".to_string());
+            let adapter_kind = match (store, project_opt.as_ref()) {
+                (Some(st), Some(proj)) => Some(
+                    if !squad_pool.is_empty() {
+                        crate::harness::dna::choose_adapter_from_pool(
+                            st,
+                            proj,
+                            settings,
+                            &body,
+                            &scope_hint,
+                            squad_pool,
+                            idx,
+                        )
+                    } else {
+                        crate::harness::dna::resolve_routed_adapter(
+                            st, proj, settings, &body, None,
+                        )
+                    }
+                    .to_string(),
+                ),
+                _ => squad_pool.get(idx % squad_pool.len().max(1)).cloned(),
+            };
 
             PlanTaskItem {
                 id: new_id(),
                 title: body.chars().take(28).collect(),
                 prompt: body,
                 template: tpl.map(|t| t.id),
+                adapter_kind,
                 scope_hint,
                 disk_limit_mb: disk_mb,
                 timeout_secs,
@@ -225,6 +252,7 @@ pub async fn try_llm_plan_preview(
     store: &EventStore,
     raw_prompt: &str,
     settings: &GlobalSettings,
+    squad_pool: &[String],
 ) -> Option<PlanPreviewPayload> {
     if store.is_demo() || std::env::var("KERB_DISABLE_LLM_PLANNER").is_ok() {
         return None;
@@ -256,9 +284,15 @@ pub async fn try_llm_plan_preview(
     let scopes = scan_repo_scopes(&repo_root);
     let commits = recent_commit_titles(&repo_root, 10);
     let active_mods = collect_active_modified_files(store, &project.id);
+    let pool_hint = if squad_pool.is_empty() {
+        adapter_kind.to_string()
+    } else {
+        squad_pool.join(", ")
+    };
     let prompt = format!(
         "你是只读任务拆解规划器。仅输出严格 JSON，不要调用写文件工具。\n\
-         输出格式: {{\"tasks\":[{{\"title\":\"...\",\"prompt\":\"...\",\"template\":\"feat|bug|refactor|test|brief|data\",\"paths_hint\":\"src/...\"}}],\"conflict_notes\":[\"...\"]}}\n\
+         输出格式: {{\"tasks\":[{{\"title\":\"...\",\"prompt\":\"...\",\"template\":\"feat|bug|refactor|test|brief|data\",\"adapter\":\"...\",\"paths_hint\":\"src/...\"}}],\"conflict_notes\":[\"...\"]}}\n\
+         可用小队 Agent: {pool_hint}\n\
          仓库目录树(<=3层): {}\n\
          最近提交: {}\n\
          活跃任务改动文件: {:?}\n\
@@ -334,7 +368,7 @@ pub async fn try_llm_plan_preview(
         .or_else(|| parsed.get("result").and_then(|r| r.get("tasks")))
         .and_then(|v| v.as_array())?;
     let mut items = Vec::new();
-    for entry in arr.iter().take(4) {
+    for (idx, entry) in arr.iter().take(4).enumerate() {
         let title = entry.get("title").and_then(|v| v.as_str())?.trim();
         let body = entry
             .get("prompt")
@@ -343,6 +377,34 @@ pub async fn try_llm_plan_preview(
             .trim();
         let tpl_id = entry.get("template").and_then(|v| v.as_str());
         let tpl = tpl_id.and_then(|k| templates::parse_template_prefix(&format!("/{k} x")).0);
+        let scope_hint = entry
+            .get("paths_hint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("自动探测")
+            .to_string();
+        let requested_adapter = entry
+            .get("adapter")
+            .and_then(|v| v.as_str())
+            .map(normalize_adapter_kind)
+            .filter(|k| {
+                squad_pool.is_empty()
+                    || squad_pool.iter().any(|p| normalize_adapter_kind(p) == *k)
+            });
+        let assigned = requested_adapter.unwrap_or_else(|| {
+            if !squad_pool.is_empty() {
+                crate::harness::dna::choose_adapter_from_pool(
+                    store,
+                    project,
+                    settings,
+                    body,
+                    &scope_hint,
+                    squad_pool,
+                    idx,
+                )
+            } else {
+                crate::harness::dna::resolve_routed_adapter(store, project, settings, body, None)
+            }
+        });
         let (disk_mb, timeout_secs, max_errors) =
             templates::effective_limits(tpl.as_ref(), settings);
         items.push(PlanTaskItem {
@@ -350,11 +412,8 @@ pub async fn try_llm_plan_preview(
             title: title.chars().take(28).collect(),
             prompt: body.to_string(),
             template: tpl.map(|t| t.id),
-            scope_hint: entry
-                .get("paths_hint")
-                .and_then(|v| v.as_str())
-                .unwrap_or("自动探测")
-                .to_string(),
+            adapter_kind: Some(assigned.to_string()),
+            scope_hint,
             disk_limit_mb: disk_mb,
             timeout_secs,
             max_errors,
@@ -854,6 +913,7 @@ fn spec_to_plan_item(spec: brain::LeadTaskSpec, settings: &GlobalSettings) -> Pl
         title: spec.title,
         prompt: spec.brief,
         template: tpl.map(|t| t.id),
+        adapter_kind: None,
         scope_hint: String::new(),
         disk_limit_mb: disk_mb,
         timeout_secs,
@@ -868,13 +928,37 @@ pub async fn handle_coordinator_chat_async(
     project_id: &str,
     message: &str,
 ) -> Result<CoordinatorReply, String> {
+    handle_coordinator_chat_with_squad(store, hub, runtime, project_id, message, None).await
+}
+
+pub async fn handle_coordinator_chat_with_squad(
+    store: &EventStore,
+    hub: &EventHub,
+    runtime: &RuntimeManager,
+    project_id: &str,
+    message: &str,
+    squad_adapters: Option<&[String]>,
+) -> Result<CoordinatorReply, String> {
+    let squad_pool: Vec<String> = squad_adapters
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let project = store.get_project(project_id).map_err(|e| e.to_string())?;
     let settings = store.get_global_settings();
     let trimmed = message.trim();
 
     // Preserve explicit slash-command fast paths without invoking the Lead Brain
     let explicit_slash = trimmed.starts_with('/');
-    let action = classify_and_split_input(message);
+    let mut action = classify_and_split_input(message);
+    if squad_pool.len() >= 2 && !explicit_slash {
+        if let CoordinatorAction::DispatchTasks(ref parts) = action {
+            if parts.len() == 1 {
+                action = CoordinatorAction::PlanRequest(trimmed.to_string());
+            }
+        }
+    }
     if !explicit_slash && !matches!(action, CoordinatorAction::StatusQuery) && !store.is_demo() {
         if let Some(decision) = brain::lead_decide(store, &project, trimmed).await {
             match decision {
@@ -952,6 +1036,8 @@ pub async fn handle_coordinator_chat_async(
                         &items,
                         None,
                         Some(&reply),
+                        None,
+                        &squad_pool,
                     )?;
                     return Ok(CoordinatorReply::Tasks { tasks: created });
                 }
@@ -1045,18 +1131,73 @@ pub async fn handle_coordinator_chat_async(
             json!({ "role": "user", "text": raw_prompt.trim() }),
         );
         let repo_root = worktree::expand_tilde(&project.repo_path);
-        let plan = match try_llm_plan_preview(&project, store, &raw_prompt, &settings).await {
-            Some(p) => p,
-            None => build_plan_preview(
-                Some(store),
-                Some(project_id),
-                &repo_root,
-                &raw_prompt,
-                &settings,
-            ),
-        };
+        let plan =
+            match try_llm_plan_preview(&project, store, &raw_prompt, &settings, &squad_pool).await {
+                Some(p) => p,
+                None => build_plan_preview(
+                    Some(store),
+                    Some(project_id),
+                    &repo_root,
+                    &raw_prompt,
+                    &settings,
+                    &squad_pool,
+                ),
+            };
         publish_plan_proposed(store, hub, project_id, &plan);
         return Ok(CoordinatorReply::Plan { plan });
+    }
+
+    if let CoordinatorAction::DispatchTasks(parts) = action {
+        if !squad_pool.is_empty() {
+            publish_coord_msg(
+                store,
+                hub,
+                project_id,
+                EventSource::User,
+                json!({ "role": "user", "text": trimmed }),
+            );
+            let plan_items: Vec<PlanTaskItem> = parts
+                .into_iter()
+                .enumerate()
+                .map(|(idx, raw)| {
+                    let (tpl, body) = templates::parse_template_prefix(&raw);
+                    let (disk_mb, timeout_secs, max_errors) =
+                        templates::effective_limits(tpl.as_ref(), &settings);
+                    let assigned = crate::harness::dna::choose_adapter_from_pool(
+                        store,
+                        &project,
+                        &settings,
+                        &body,
+                        "",
+                        &squad_pool,
+                        idx,
+                    );
+                    PlanTaskItem {
+                        id: new_id(),
+                        title: body.chars().take(28).collect(),
+                        prompt: body,
+                        template: tpl.map(|t| t.id),
+                        adapter_kind: Some(assigned.to_string()),
+                        scope_hint: String::new(),
+                        disk_limit_mb: disk_mb,
+                        timeout_secs,
+                        max_errors,
+                    }
+                })
+                .collect();
+            let tasks = dispatch_plan_items_inner::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
+                store,
+                hub,
+                runtime,
+                project_id,
+                &plan_items,
+                None,
+                None,
+                None,
+                &squad_pool,
+            )?;
+            return Ok(CoordinatorReply::Tasks { tasks });
+        }
     }
 
     let tasks = handle_coordinator_chat::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
@@ -1119,6 +1260,7 @@ where
                 &repo_root,
                 &raw_prompt,
                 &settings,
+                &[],
             );
             publish_plan_proposed(store, hub, project_id, &plan);
             Ok(Vec::new())
@@ -1142,6 +1284,7 @@ where
                         title: body.chars().take(28).collect(),
                         prompt: body,
                         template: tpl.map(|t| t.id),
+                        adapter_kind: None,
                         scope_hint: String::new(),
                         disk_limit_mb: disk_mb,
                         timeout_secs,
@@ -1165,9 +1308,35 @@ pub fn dispatch_plan_items<F>(
 where
     F: Fn(&Task, usize) -> Option<AcpSpawnConfig>,
 {
-    dispatch_plan_items_inner(store, hub, runtime, project_id, items, spawn_factory, None)
+    dispatch_plan_items_inner(store, hub, runtime, project_id, items, spawn_factory, None, None, &[])
 }
 
+pub fn dispatch_plan_items_with_adapter<F>(
+    store: &EventStore,
+    hub: &EventHub,
+    runtime: &RuntimeManager,
+    project_id: &str,
+    items: &[PlanTaskItem],
+    spawn_factory: Option<F>,
+    adapter_override: Option<&str>,
+) -> Result<Vec<Task>, String>
+where
+    F: Fn(&Task, usize) -> Option<AcpSpawnConfig>,
+{
+    dispatch_plan_items_inner(
+        store,
+        hub,
+        runtime,
+        project_id,
+        items,
+        spawn_factory,
+        None,
+        adapter_override,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_plan_items_inner<F>(
     store: &EventStore,
     hub: &EventHub,
@@ -1176,13 +1345,41 @@ fn dispatch_plan_items_inner<F>(
     items: &[PlanTaskItem],
     spawn_factory: Option<F>,
     custom_reply: Option<&str>,
+    adapter_override: Option<&str>,
+    squad_pool: &[String],
 ) -> Result<Vec<Task>, String>
 where
     F: Fn(&Task, usize) -> Option<AcpSpawnConfig>,
 {
     let project = store.get_project(project_id).map_err(|e| e.to_string())?;
     let settings = store.get_global_settings();
-    let adapter_kind = resolve_effective_adapter(&project, &settings);
+    let default_adapter_kind = if let Some(ov) = adapter_override.filter(|s| !s.trim().is_empty()) {
+        normalize_adapter_kind(ov)
+    } else if let Some(first_item_adapter) = items
+        .first()
+        .and_then(|i| i.adapter_kind.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        normalize_adapter_kind(first_item_adapter)
+    } else if !squad_pool.is_empty() {
+        crate::harness::dna::choose_adapter_from_pool(
+            store,
+            &project,
+            &settings,
+            items.first().map(|i| i.prompt.as_str()).unwrap_or(""),
+            items.first().map(|i| i.scope_hint.as_str()).unwrap_or(""),
+            squad_pool,
+            0,
+        )
+    } else {
+        crate::harness::dna::resolve_routed_adapter(
+            store,
+            &project,
+            &settings,
+            items.first().map(|i| i.prompt.as_str()).unwrap_or(""),
+            adapter_override,
+        )
+    };
     if items.is_empty()
         || items
             .iter()
@@ -1199,8 +1396,10 @@ where
         {
             return Err("工作目录或当前分支与项目绑定不一致".into());
         }
-        if spawn_factory.is_none() && !is_adapter_binary_available(adapter_kind, &settings) {
-            return Err(format!("未找到可执行的 {adapter_kind} CLI，请检查全局设置"));
+        if spawn_factory.is_none() && !is_adapter_binary_available(default_adapter_kind, &settings) {
+            return Err(format!(
+                "未找到可执行的 {default_adapter_kind} CLI，请检查全局设置"
+            ));
         }
         Some(repo)
     };
@@ -1211,7 +1410,43 @@ where
 
     let mut created = Vec::new();
     let allow_direct_mode = settings.default_workspace_mode == "direct" && items.len() == 1;
+    let mut adapter_kind = default_adapter_kind;
     for (idx, item) in items.iter().enumerate() {
+        let item_adapter = if let Some(ov) = adapter_override.filter(|s| !s.trim().is_empty()) {
+            normalize_adapter_kind(ov)
+        } else if let Some(ak) = item
+            .adapter_kind
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            normalize_adapter_kind(ak)
+        } else if !squad_pool.is_empty() {
+            crate::harness::dna::choose_adapter_from_pool(
+                store,
+                &project,
+                &settings,
+                &item.prompt,
+                &item.scope_hint,
+                squad_pool,
+                idx,
+            )
+        } else {
+            crate::harness::dna::resolve_routed_adapter(
+                store,
+                &project,
+                &settings,
+                &item.prompt,
+                None,
+            )
+        };
+        if spawn_factory.is_some()
+            || store.is_demo()
+            || is_adapter_binary_available(item_adapter, &settings)
+        {
+            adapter_kind = item_adapter;
+        } else {
+            adapter_kind = default_adapter_kind;
+        }
         let title: String = item.title.trim().chars().take(28).collect();
         let branch = format!("kerb/{}", slugify_short(&title));
         let (wt_display, br_display) = if let Some(repo) = &repo_info {
@@ -1303,6 +1538,8 @@ where
         });
 
         if is_live {
+            let pitfall_block =
+                crate::harness::dna::format_pitfalls_for_prompt(store, project_id, 5);
             let recalled = store.recall_memories_for_prompt(project_id, &item.prompt, 6);
             let memory_block = crate::store::memory::format_memories_for_prompt(&recalled);
             let tpl_constraint = item
@@ -1312,6 +1549,9 @@ where
                 .map(|t| format!("[模板约束: {}]\n{}", t.label, t.constraint))
                 .unwrap_or_default();
             let mut sections = Vec::new();
+            if !pitfall_block.is_empty() {
+                sections.push(pitfall_block);
+            }
             if !memory_block.is_empty() {
                 sections.push(memory_block);
             }
@@ -1805,6 +2045,7 @@ rl.on("line", (line) => {
             title: "查订单".into(),
             prompt: "统计昨日订单".into(),
             template: Some("data".into()),
+            adapter_kind: None,
             scope_hint: String::new(),
             disk_limit_mb: 512,
             timeout_secs: 60,

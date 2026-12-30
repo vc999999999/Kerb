@@ -48,7 +48,7 @@ def application(browser, url, mode, tmp):
                KERB_WORKTREE_ROOT=str(tmp / "worktrees"),
                KERB_BLOBS_DIR=str(tmp / "blobs"),
                HOME=str(tmp))
-    for cli in ("OPENCODE", "CLAUDE", "CODEX"):
+    for cli in ("OPENCODE", "CLAUDE", "CODEX", "CURSOR", "PI"):
         env[f"KERB_{cli}_BIN"] = str(tmp / "missing-cli")
     backend = subprocess.Popen([str(BRIDGE), mode], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, text=True, env=env, cwd=tmp)
@@ -113,10 +113,17 @@ def run_flows(browser, url, tmp):
         expect(page.locator("html")).to_have_attribute("data-theme", "paper")
         expect(page.locator(".fleet-workbench")).to_be_visible()
 
-        # Three-state counters: 2 Decision, 1 Ready, 1 Running
-        expect(page.locator(".pill-counter.decision")).to_contain_text("2")
-        expect(page.locator(".pill-counter.ready")).to_contain_text("1")
-        expect(page.locator(".pill-counter.running")).to_contain_text("1")
+        # Minimal toolbar invariants: no redundant counters, no theme icon, no horizontal ws strip
+        expect(page.locator(".ambient-counters")).to_have_count(0)
+        expect(page.locator(".ambient-theme-icon")).to_have_count(0)
+        expect(page.locator(".ambient-ws-chip")).to_have_count(0)
+        expect(page.locator(".ambient-repo-btn")).to_be_visible()
+        expect(page.locator(".ambient-new-icon")).to_be_visible()
+
+        # Three-state group badges: 2 Decision, 1 Ready, 1 Running
+        expect(page.locator('.actor-group[data-group="decision"] .group-count-badge')).to_have_text("2")
+        expect(page.locator('.actor-group[data-group="ready"] .group-count-badge')).to_have_text("1")
+        expect(page.locator('.actor-group[data-group="running"] .group-count-badge')).to_have_text("1")
 
         # All task capsules start unselected; right inspector shows calm empty state
         expect(page.locator(".actor-pill")).to_have_count(4)
@@ -151,16 +158,16 @@ def run_flows(browser, url, tmp):
         page.locator('.actor-group[data-group="decision"] .actor-pill').first.click()
         expect(page.locator(".inspector-sheet .focus-card.decision")).to_be_visible()
         page.keyboard.press("y")
-        expect(page.locator(".pill-counter.decision")).to_contain_text("1")
-        expect(page.locator(".pill-counter.running")).to_contain_text("2")
+        expect(page.locator('.actor-group[data-group="decision"] .group-count-badge')).to_have_text("1")
+        expect(page.locator('.actor-group[data-group="running"] .group-count-badge')).to_have_text("2")
         expect(page.locator(".slot-tile.occupied")).to_have_count(2)
         expect(page.locator(".inspector-empty")).to_be_visible()
 
         page.locator('.actor-group[data-group="decision"] .actor-pill').first.click()
         expect(page.locator(".inspector-sheet .focus-card.decision")).to_be_visible()
         page.keyboard.press("y")
-        expect(page.locator(".pill-counter.decision")).to_contain_text("0")
-        expect(page.locator(".pill-counter.running")).to_contain_text("3")
+        expect(page.locator('.actor-group[data-group="decision"]')).to_have_count(0)
+        expect(page.locator('.actor-group[data-group="running"] .group-count-badge')).to_have_text("3")
         expect(page.locator(".slot-tile.occupied")).to_have_count(3)
         expect(page.locator(".inspector-empty")).to_be_visible()
 
@@ -179,7 +186,6 @@ def run_flows(browser, url, tmp):
         expect(page.locator(".drawer")).to_have_count(0)
 
         page.keyboard.press("m")
-        expect(page.locator(".pill-counter.ready")).to_contain_text("0")
         expect(page.locator('.actor-group[data-group="ready"]')).to_have_count(0)
         expect(page.locator(".inspector-empty")).to_be_visible()
 
@@ -195,13 +201,13 @@ def run_flows(browser, url, tmp):
         expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
         expect(page.locator(".actor-pill.plan")).to_be_visible()
         expect(page.locator(".inspector-empty")).to_be_visible()
-        expect(page.locator(".pill-counter.decision")).to_contain_text("1")
+        expect(page.locator('.actor-group[data-group="decision"] .group-count-badge')).to_have_text("1")
 
         page.locator(".actor-pill.plan").click()
         expect(page.locator(".inspector-sheet .focus-card.plan")).to_be_visible()
         page.keyboard.press("y")
         expect(page.locator(".actor-pill.plan")).to_have_count(0)
-        expect(page.locator(".pill-counter.running")).to_contain_text("5")
+        expect(page.locator('.actor-group[data-group="running"] .group-count-badge')).to_have_text("5")
         expect(page.locator(".slot-tile.occupied")).to_have_count(5)
 
         # Theme toggle via T: paper -> carbon -> paper
@@ -229,12 +235,13 @@ def run_flows(browser, url, tmp):
         expect(page.locator(".demo-trigger")).to_have_count(0)
 
         page.get_by_role("button", name="Quick Start").click()
-        expect(page.locator(".ambient-ws-chip", has_text="默认工作区")).to_be_visible()
+        expect(page.locator(".ambient-repo-btn", has_text="默认工作区")).to_be_visible()
         expect(page.locator(".quick-dispatch-modal")).to_be_visible()
         page.keyboard.press("Escape")
         expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
 
-        page.locator(".ambient-ws-add-pill", has_text="+ Folder").click()
+        page.locator(".ambient-repo-btn").click()
+        page.locator(".repo-popover").get_by_role("button", name="Manage Folders…").click()
         expect(page.locator(".modal-title")).to_contain_text("Workspaces")
         plain = tmp / "plain data dir"
         plain.mkdir()

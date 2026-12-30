@@ -2,11 +2,20 @@
 name = "kerb"
 version = "0.1.0"
 edition = "2021"
+default-run = "kerb"
 description = "Kerb — Local-first Personal ADE & Attention Console"
 
 [lib]
 name = "kerb_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "kerb"
+path = "src/main.rs"
+
+[[bin]]
+name = "kerb-ctl"
+path = "src/bin/kerb_ctl.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

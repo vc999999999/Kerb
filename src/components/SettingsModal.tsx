@@ -1,8 +1,11 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { Check } from "lucide-solid";
+import { isAdapterEnabled, toggleAdapterEnabled } from "../api/harness";
 import { kerbApi } from "../api/kerb";
 import { locale, setLocale, t, type Locale } from "../i18n";
 import type { AdapterKind, ExtendedRuntimeStatus } from "../types/extensions";
 import { AgentIcon } from "./ui/AgentIcon";
+import { LaunchButton, type LaunchState } from "./ui/LaunchButton";
 import {
   appStore,
   effectiveDispatchProject,
@@ -36,10 +39,21 @@ export function SettingsModal() {
   const [cleaning, setCleaning] = createSignal(false);
   const [maintNotice, setMaintNotice] = createSignal<string | null>(null);
   const [saving, setSaving] = createSignal(false);
+  const [saveState, setSaveState] = createSignal<LaunchState>("idle");
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  let saveResetTimer: number | undefined;
+
+  onCleanup(() => {
+    if (saveResetTimer !== undefined) window.clearTimeout(saveResetTimer);
+  });
 
   createEffect(() => {
     if (appStore.settingsModalOpen) {
+      setSaveState("idle");
+      if (saveResetTimer !== undefined) {
+        window.clearTimeout(saveResetTimer);
+        saveResetTimer = undefined;
+      }
       void refreshAllRuntimeStatuses();
       const proj = effectiveDispatchProject() ?? appStore.projects[0];
       const gs = appStore.globalSettings;
@@ -95,6 +109,7 @@ export function SettingsModal() {
   const handleSave = async () => {
     const pid = selectedProjectId() || appStore.projects[0]?.id || null;
     setSaving(true);
+    setSaveState("loading");
     setErrorMsg(null);
     try {
       if (pid) {
@@ -125,7 +140,11 @@ export function SettingsModal() {
         worktree_setup_command: prev?.worktree_setup_command ?? "",
         permission_policy: permissionPolicy(),
       });
+      setSaveState("done");
+      if (saveResetTimer !== undefined) window.clearTimeout(saveResetTimer);
+      saveResetTimer = window.setTimeout(() => setSaveState("idle"), 750);
     } catch (err) {
+      setSaveState("idle");
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
@@ -144,14 +163,19 @@ export function SettingsModal() {
   const detectedClis = () => {
     const rt = firstRt();
     return [
-      { key: "codex", label: "Codex", ready: Boolean(rt?.codex_available), path: rt?.codex_path ?? null },
-      { key: "claude_code", label: "Claude", ready: Boolean(rt?.claude_available), path: rt?.claude_path ?? null },
-      { key: "opencode", label: "OpenCode", ready: Boolean(rt?.opencode_available), path: rt?.opencode_path ?? null },
-      { key: "cursor", label: "Cursor", ready: Boolean(rt?.cursor_available), path: rt?.cursor_path ?? null },
-      { key: "pi", label: "Pi", ready: Boolean(rt?.pi_available), path: rt?.pi_path ?? null },
-      { key: "gemini", label: "Gemini", ready: Boolean(rt?.gemini_available), path: rt?.gemini_path ?? null },
+      { key: "codex", label: "Codex", runnable: true, ready: Boolean(rt?.codex_available), path: rt?.codex_path ?? null },
+      { key: "claude_code", label: "Claude", runnable: true, ready: Boolean(rt?.claude_available), path: rt?.claude_path ?? null },
+      { key: "opencode", label: "OpenCode", runnable: true, ready: Boolean(rt?.opencode_available), path: rt?.opencode_path ?? null },
+      { key: "cursor", label: "Cursor", runnable: true, ready: Boolean(rt?.cursor_available), path: rt?.cursor_path ?? null },
+      { key: "pi", label: "Pi", runnable: true, ready: Boolean(rt?.pi_available), path: rt?.pi_path ?? null },
+      { key: "gemini", label: "Gemini", runnable: false, ready: Boolean(rt?.gemini_available), path: rt?.gemini_path ?? null },
     ];
   };
+
+  const readyRunnableKeys = () =>
+    detectedClis()
+      .filter((c) => c.runnable && c.ready)
+      .map((c) => c.key as AdapterKind);
 
   return (
     <Show when={appStore.settingsModalOpen}>
@@ -174,21 +198,54 @@ export function SettingsModal() {
           </div>
 
           <div class="settings-pane">
-            {/* 0. Detected CLIs status strip */}
+            {/* 0. Local Agents visibility selector */}
             <div class="field">
-              <label class="field-label">{t("Detected CLIs", "已检测 CLI")}</label>
+              <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
+                <label class="field-label" style={{ margin: 0 }}>{t("Local Agents", "可用本地 Agent")}</label>
+                <span style={{ "font-size": "11px", color: "var(--text-muted)" }}>
+                  {t("Checked agents appear in dispatch", "勾选的 Agent 才会出现在派发栏")}
+                </span>
+              </div>
               <div class="cli-detect-grid">
                 <For each={detectedClis()}>
-                  {(cli) => (
-                    <span
-                      class={`cli-detect-chip ${cli.ready ? "ready" : "missing"}`}
-                      title={cli.path ?? `${cli.label} ${t("not found in PATH", "未在 PATH 中找到")}`}
-                    >
-                      <span class="cli-detect-dot" aria-hidden="true" />
-                      <AgentIcon kind={cli.key} size={12} />
-                      <span>{cli.label}</span>
-                    </span>
-                  )}
+                  {(cli) => {
+                    const checked = () => cli.runnable && isAdapterEnabled(cli.key as AdapterKind);
+                    return (
+                      <Show
+                        when={cli.runnable && cli.ready}
+                        fallback={
+                          <span
+                            class={`cli-detect-chip ${cli.ready ? "ready" : "missing"}`}
+                            title={cli.path ?? `${cli.label} ${t("not found in PATH", "未在 PATH 中找到")}`}
+                          >
+                            <span class="cli-detect-dot" aria-hidden="true" />
+                            <AgentIcon kind={cli.key} size={12} />
+                            <span>{cli.label}</span>
+                          </span>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class={`cli-detect-chip ready interactive ${checked() ? "checked" : "unchecked"}`}
+                          aria-pressed={checked()}
+                          onClick={() => toggleAdapterEnabled(cli.key as AdapterKind, readyRunnableKeys())}
+                          title={
+                            checked()
+                              ? t("Click to hide from dispatch bar", "点击在派发栏隐藏")
+                              : t("Click to show in dispatch bar", "点击在派发栏显示")
+                          }
+                        >
+                          <span class={`cli-check-box ${checked() ? "on" : ""}`} aria-hidden="true">
+                            <Show when={checked()}>
+                              <Check size={9} strokeWidth={3} />
+                            </Show>
+                          </span>
+                          <AgentIcon kind={cli.key} size={12} />
+                          <span>{cli.label}</span>
+                        </button>
+                      </Show>
+                    );
+                  }}
                 </For>
               </div>
             </div>
@@ -504,14 +561,16 @@ export function SettingsModal() {
             >
               {t("Cancel", "取消")}
             </button>
-            <button
-              type="button"
-              class="btn primary sm"
+            <LaunchButton
+              variant="approve"
+              size="sm"
+              state={saveState()}
+              label={t("Save", "保存")}
+              loadingLabels={[t("Saving…", "保存中…")]}
+              doneLabel={t("Saved", "已保存")}
               disabled={saving()}
               onClick={() => void handleSave()}
-            >
-              {saving() ? t("Saving…", "保存中…") : t("Save", "保存")}
-            </button>
+            />
           </div>
         </div>
       </div>

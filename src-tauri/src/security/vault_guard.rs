@@ -15,6 +15,14 @@ pub struct VaultRisk {
     pub detail: String,
 }
 
+impl VaultRisk {
+    pub fn dna_deny_pattern(&self) -> Option<&str> {
+        (self.category == "dna_deny")
+            .then(|| self.rule_key.strip_prefix("dna_deny:"))
+            .flatten()
+    }
+}
+
 /// Manages task-scoped approvals granted via `[E] 本任务内允许同类操作`.
 #[derive(Default)]
 pub struct VaultApprovals {
@@ -397,6 +405,8 @@ fn detect_unbounded_sql_query(cmd: &str, strict_tables: &[String]) -> Option<(&'
 pub struct GuardRules {
     patterns: Vec<String>,
     tables: Vec<String>,
+    learned_allow: Vec<String>,
+    learned_deny: Vec<String>,
 }
 
 impl GuardRules {
@@ -411,7 +421,16 @@ impl GuardRules {
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<String>, _>>()
             .map_err(|e| e.to_string())?;
-        Ok(Self { patterns, tables })
+        drop(stmt);
+        drop(conn);
+        let (learned_allow, learned_deny) =
+            crate::harness::dna::load_learned_guard_rules(store, project_id);
+        Ok(Self {
+            patterns,
+            tables,
+            learned_allow,
+            learned_deny,
+        })
     }
 
     pub fn inspect(
@@ -421,7 +440,54 @@ impl GuardRules {
         paths: &[String],
         root: &Path,
     ) -> Option<VaultRisk> {
-        inspect_with_rules(tool, command, paths, root, &self.patterns, &self.tables)
+        if let Some(risk) =
+            inspect_with_rules(tool, command, paths, root, &self.patterns, &self.tables)
+        {
+            return Some(risk);
+        }
+        if let Some(cmd) = command {
+            let low = cmd.to_ascii_lowercase();
+            let norm = crate::harness::dna::normalize_command_fingerprint(cmd);
+            for pat in &self.learned_deny {
+                let p_low = pat.trim().to_ascii_lowercase();
+                if p_low.is_empty() {
+                    continue;
+                }
+                if low.contains(&p_low) || norm.as_deref().is_some_and(|fp| fp == p_low) {
+                    return Some(VaultRisk {
+                        rule_key: format!("dna_deny:{pat}"),
+                        category: "dna_deny".to_string(),
+                        reason: format!("命中已学习的拦截习惯「{pat}」"),
+                        detail: cmd.to_string(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the matching learned `guard_allow` pattern if and only if the command
+    /// does not violate the immutable safety floor.
+    pub fn matches_learned_allow(&self, command: Option<&str>) -> Option<String> {
+        let cmd = command?.trim();
+        if cmd.is_empty() || crate::harness::dna::is_safety_floor_pattern(cmd) {
+            return None;
+        }
+        let low = cmd.to_ascii_lowercase();
+        let norm = crate::harness::dna::normalize_command_fingerprint(cmd);
+        for pat in &self.learned_allow {
+            let p_low = pat.trim().to_ascii_lowercase();
+            if p_low.is_empty() || crate::harness::dna::is_safety_floor_pattern(pat) {
+                continue;
+            }
+            if low == p_low
+                || low.starts_with(&format!("{p_low} "))
+                || norm.as_deref().is_some_and(|fp| fp == p_low)
+            {
+                return Some(pat.clone());
+            }
+        }
+        None
     }
 }
 

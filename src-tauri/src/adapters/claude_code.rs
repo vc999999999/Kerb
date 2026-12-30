@@ -91,7 +91,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     async fn run_turn(&self, ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
-        run_claude_turn(
+        run_claude_turn_with_gate(
             ctx.task,
             ctx.spawn,
             ctx.store,
@@ -99,9 +99,10 @@ impl AgentAdapter for ClaudeCodeAdapter {
             ctx.vault_approvals,
             ctx.sampling,
             ctx.cancel_rx,
+            ctx.verify_rework_remaining,
+            ctx.verify_rework_round,
         )
-        .await?;
-        Ok(TurnOutcome::default())
+        .await
     }
 }
 
@@ -200,8 +201,35 @@ pub async fn run_claude_turn(
     hub: Arc<EventHub>,
     vault_approvals: Arc<vault_guard::VaultApprovals>,
     sampling: super::runtime::Sampling,
-    mut cancel_rx: mpsc::Receiver<()>,
+    cancel_rx: mpsc::Receiver<()>,
 ) -> Result<(), String> {
+    run_claude_turn_with_gate(
+        task,
+        spawn,
+        store,
+        hub,
+        vault_approvals,
+        sampling,
+        cancel_rx,
+        0,
+        0,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_claude_turn_with_gate(
+    task: Task,
+    spawn: AcpSpawnConfig,
+    store: Arc<EventStore>,
+    hub: Arc<EventHub>,
+    vault_approvals: Arc<vault_guard::VaultApprovals>,
+    sampling: super::runtime::Sampling,
+    mut cancel_rx: mpsc::Receiver<()>,
+    verify_rework_remaining: u8,
+    verify_rework_round: u8,
+) -> Result<TurnOutcome, String> {
     if worktree::is_real_worktree(&spawn.cwd.to_string_lossy()) {
         let existing = store.list_checkpoints(&task.id).unwrap_or_default();
         let prev_oid = existing.last().map(|c| c.git_tree_oid.clone());
@@ -413,7 +441,7 @@ pub async fn run_claude_turn(
                 #[cfg(not(unix))]
                 let _ = child.kill().await;
                 flush_batch(&mut tool_items);
-                return Ok(());
+                return Ok(TurnOutcome::default());
             }
         };
 
@@ -604,15 +632,15 @@ pub async fn run_claude_turn(
     flush_batch(&mut tool_items);
 
     if halted_by_guard {
-        return Ok(());
+        return Ok(TurnOutcome::default());
     }
     if let Some(breach) = error_breach {
         emit_quota_breach_card(&store, &hub, &task, breach);
-        return Ok(());
+        return Ok(TurnOutcome::default());
     }
 
     let Some(status) = child.finish_after_eof(&mut cancel_rx).await? else {
-        return Ok(());
+        return Ok(TurnOutcome::default());
     };
     let ok = status.success() && !result_is_error;
     if ok && !saw_result {
@@ -653,32 +681,16 @@ pub async fn run_claude_turn(
             }
         }
 
-        let diff =
-            worktree::collect_worktree_diff(&spawn.cwd).unwrap_or(worktree::WorktreeDiffSummary {
-                changed_files: Vec::new(),
-                diff_files: Vec::new(),
-                disk_usage_bytes: task.disk_usage_bytes,
-            });
-        let payload = coordinator::finalize_acceptance_payload(
-            &store,
-            &task,
-            &diff,
-            &assistant_text,
-            "unknown",
-        )
-        .await;
-        emit_event(
+        crate::harness::verify_gate::complete_turn_or_rework(
             &store,
             &hub,
-            NewEvent {
-                task_id: Some(task.id.clone()),
-                project_id: task.project_id.clone(),
-                source: EventSource::Coordinator,
-                kind: EventKind::AcceptanceReady,
-                payload,
-            },
-        );
-        Ok(())
+            &task,
+            &spawn.cwd,
+            &assistant_text,
+            verify_rework_remaining,
+            verify_rework_round,
+        )
+        .await
     } else {
         let mut stderr_str = stderr_tail
             .lock()

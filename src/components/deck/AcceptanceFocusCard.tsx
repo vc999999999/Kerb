@@ -20,6 +20,8 @@ import {
   type Task,
 } from "../../types/protocol";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
+import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
+import { PhIcon } from "../ui/PhIcon";
 
 function testBadge(status: string, label?: string): { text: string; cls: string } {
   if (status === "passed") return { text: label || t("Tests Passed", "测试通过"), cls: "passed" };
@@ -40,18 +42,29 @@ function pickPreviewLines(lines: DiffLineItem[], max = 7): DiffLineItem[] {
 export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
   const [mergeSafety, setMergeSafety] = createSignal<MergeSafetyStatus | null>(null);
   const [merging, setMerging] = createSignal(false);
+  const [mergeState, setMergeState] = createSignal<LaunchState>("idle");
   const [mergeError, setMergeError] = createSignal<string | null>(null);
   const [filesExpanded, setFilesExpanded] = createSignal(false);
   const [escapeMenuOpen, setEscapeMenuOpen] = createSignal(false);
   const [exportedNotice, setExportedNotice] = createSignal(false);
   let menuRef: HTMLDivElement | undefined;
+  let mergeResetTimer: number | undefined;
+
+  onCleanup(() => {
+    if (mergeResetTimer !== undefined) window.clearTimeout(mergeResetTimer);
+  });
 
   createEffect(() => {
     void props.task.id;
     setMergeError(null);
+    setMergeState("idle");
     setFilesExpanded(false);
     setEscapeMenuOpen(false);
     setExportedNotice(false);
+    if (mergeResetTimer !== undefined) {
+      window.clearTimeout(mergeResetTimer);
+      mergeResetTimer = undefined;
+    }
   });
 
   createEffect(() => {
@@ -97,7 +110,6 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
   };
 
   const mergeLabel = () => {
-    if (merging()) return isLocalDir() ? t("Finishing…", "完成中…") : t("Merging…", "合并中…");
     if (isLocalDir()) return t("Mark Done", "标记完成");
     if (mergeSafety()?.is_direct_checkout) return t("Mark Merged", "标记已合并");
     if (appStore.mode === "demo") return t("Simulate Merge", "模拟合并");
@@ -124,10 +136,15 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
   const handleMerge = async () => {
     if (merging() || !canMerge()) return;
     setMerging(true);
+    setMergeState("loading");
     setMergeError(null);
     try {
       await mergeAcceptanceTask(props.task.id);
+      setMergeState("done");
+      if (mergeResetTimer !== undefined) window.clearTimeout(mergeResetTimer);
+      mergeResetTimer = window.setTimeout(() => setMergeState("idle"), 650);
     } catch (err) {
+      setMergeState("idle");
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.includes("合并冲突")) setMergeError(msg);
     } finally {
@@ -300,15 +317,25 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
 
       <div class="focus-card-actions">
         <div class="focus-actions-main">
-          <button
-            type="button"
-            class="btn done sm"
-            disabled={merging() || !canMerge()}
+          <LaunchButton
+            variant="merge"
+            size="sm"
+            state={mergeState()}
+            label={mergeLabel()}
+            loadingLabels={
+              isLocalDir()
+                ? [t("Finalizing…", "收尾中…"), t("Closing slot…", "回收槽位…")]
+                : [
+                    t("Checking gate…", "校验门禁…"),
+                    t("Merging branch…", "合并分支中…"),
+                    t("Reclaiming slot…", "回收槽位…"),
+                  ]
+            }
+            doneLabel={isLocalDir() ? t("Done", "已完成") : t("Merged", "已合入")}
+            kbd="M"
+            disabled={!canMerge()}
             onClick={() => void handleMerge()}
-          >
-            <span>{mergeLabel()}</span>
-            <span class="kbd">M</span>
-          </button>
+          />
 
           <Show when={!isLocalDir()}>
             <button
@@ -316,6 +343,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
               class="btn sm"
               onClick={() => void openDiffDrawer(props.task.id, 0)}
             >
+              <PhIcon name="git-diff" size={13.5} class="ph-anim-nudge" />
               <span>{t("Diff", "查看差异")}</span>
               <span class="kbd">D</span>
             </button>
@@ -330,6 +358,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
               onClick={() => setAppStore("checkpointModalTaskId", props.task.id)}
               title={t("Rollback to checkpoint (B)", "回滚到检查点 (B)")}
             >
+              <PhIcon name="rollback" size={13.5} class="ph-anim-ccw" />
               <span>{t("Rollback", "回滚")}</span>
               <span class="kbd">B</span>
             </button>
@@ -341,6 +370,7 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
             onClick={() => setAppStore("discardConfirmTaskId", props.task.id)}
             title={t("Discard changes (X)", "丢弃改动 (X)")}
           >
+            <PhIcon name="trash" size={13.5} class="ph-anim-wiggle" />
             <span>{t("Discard", "丢弃")}</span>
             <span class="kbd">X</span>
           </button>

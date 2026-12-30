@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   appStore,
   getLatestConflictFiles,
@@ -13,6 +13,8 @@ import {
 import { t } from "../../i18n";
 import { formatMB, type DecisionAction, type Task } from "../../types/protocol";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
+import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
+import { PhIcon } from "../ui/PhIcon";
 
 function badgeLabel(kind: string | null | undefined, hasConflict: boolean): string {
   if (hasConflict) return t("CONFLICT", "冲突");
@@ -72,11 +74,59 @@ function previewLines(raw: string): string {
 export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
   const [customReply, setCustomReply] = createSignal("");
   const [sending, setSending] = createSignal(false);
+  const [busyActionId, setBusyActionId] = createSignal<string | null>(null);
+  const [doneActionId, setDoneActionId] = createSignal<string | null>(null);
+  let actionResetTimer: number | undefined;
+
+  onCleanup(() => {
+    if (actionResetTimer !== undefined) window.clearTimeout(actionResetTimer);
+  });
 
   createEffect(() => {
     void props.task.id;
     setCustomReply("");
+    setBusyActionId(null);
+    setDoneActionId(null);
+    if (actionResetTimer !== undefined) {
+      window.clearTimeout(actionResetTimer);
+      actionResetTimer = undefined;
+    }
   });
+
+  const actionState = (id: string): LaunchState => {
+    if (doneActionId() === id) return "done";
+    if (busyActionId() === id) return "loading";
+    return "idle";
+  };
+
+  const handleResolve = async (
+    dec: { card_id: string; kind: Parameters<typeof resolveDecision>[2] },
+    act: DecisionAction,
+  ) => {
+    if (busyActionId() !== null) return;
+    setBusyActionId(act.id);
+    try {
+      await resolveDecision(props.task.id, dec.card_id, dec.kind, act.id, act.label);
+      setDoneActionId(act.id);
+      if (actionResetTimer !== undefined) window.clearTimeout(actionResetTimer);
+      actionResetTimer = window.setTimeout(() => setDoneActionId(null), 420);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleRetry = async () => {
+    if (busyActionId() !== null) return;
+    setBusyActionId("__retry__");
+    try {
+      await retryFailedTask(props.task.id);
+      setDoneActionId("__retry__");
+      if (actionResetTimer !== undefined) window.clearTimeout(actionResetTimer);
+      actionResetTimer = window.setTimeout(() => setDoneActionId(null), 420);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
 
   const decision = () => getUnresolvedDecision(props.task.id);
   const conflictFiles = () => getLatestConflictFiles(props.task.id);
@@ -159,38 +209,54 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
             when={decision()}
             fallback={
               <Show when={props.task.state === "failed"}>
-                <button
-                  type="button"
-                  class="btn primary sm"
-                  onClick={() => void retryFailedTask(props.task.id)}
-                >
-                  <span>{isResume() ? t("Resume", "恢复") : t("Retry", "重试")}</span>
-                  <span class="kbd">Y</span>
-                </button>
+                <LaunchButton
+                  variant="approve"
+                  size="sm"
+                  state={actionState("__retry__")}
+                  label={isResume() ? t("Resume", "恢复") : t("Retry", "重试")}
+                  loadingLabels={[t("Applying…", "执行中…")]}
+                  doneLabel={t("Done", "已执行")}
+                  kbd="Y"
+                  disabled={busyActionId() !== null && busyActionId() !== "__retry__"}
+                  onClick={() => void handleRetry()}
+                />
               </Show>
             }
           >
             {(dec) => (
               <For each={dec().actions}>
                 {(act) => (
-                  <button
-                    type="button"
-                    class={`btn sm ${act.style ?? ""}`}
-                    onClick={() =>
-                      void resolveDecision(
-                        props.task.id,
-                        dec().card_id,
-                        dec().kind,
-                        act.id,
-                        act.label,
-                      )
+                  <Show
+                    when={act.style === "primary" || act.style === "done"}
+                    fallback={
+                      <button
+                        type="button"
+                        class={`btn sm ${act.style ?? ""}`}
+                        disabled={busyActionId() !== null}
+                        onClick={() => void handleResolve(dec(), act)}
+                      >
+                        <Show when={act.id === "reject" || act.id === "abort"}>
+                          <PhIcon name="x-circle" size={13.5} />
+                        </Show>
+                        <span>{displayDecisionActionLabel(act)}</span>
+                        <Show when={act.key}>
+                          <span class="kbd">{act.key}</span>
+                        </Show>
+                      </button>
                     }
                   >
-                    <span>{displayDecisionActionLabel(act)}</span>
-                    <Show when={act.key}>
-                      <span class="kbd">{act.key}</span>
-                    </Show>
-                  </button>
+                    <LaunchButton
+                      variant="approve"
+                      size="sm"
+                      state={actionState(act.id)}
+                      label={displayDecisionActionLabel(act)}
+                      loadingLabels={[t("Applying…", "执行中…")]}
+                      doneLabel={t("Done", "已执行")}
+                      kbd={act.key}
+                      disabled={busyActionId() !== null && busyActionId() !== act.id}
+                      onClick={() => void handleResolve(dec(), act)}
+                    />
+                  </Show>
                 )}
               </For>
             )}
@@ -205,6 +271,7 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
               onClick={() => setAppStore("checkpointModalTaskId", props.task.id)}
               title={t("Rollback to checkpoint (B)", "回滚到检查点 (B)")}
             >
+              <PhIcon name="rollback" size={13.5} class="ph-anim-ccw" />
               <span>{t("Rollback", "回滚")}</span>
               <span class="kbd">B</span>
             </button>
@@ -215,6 +282,7 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
             onClick={() => setAppStore("discardConfirmTaskId", props.task.id)}
             title={t("Discard task (X)", "丢弃任务 (X)")}
           >
+            <PhIcon name="trash" size={13.5} class="ph-anim-wiggle" />
             <span>{t("Discard", "丢弃")}</span>
             <span class="kbd">X</span>
           </button>
@@ -241,7 +309,8 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
           disabled={sending() || !customReply().trim()}
           onClick={() => void handleCustomSubmit()}
         >
-          {t("Send", "发送")}
+          <PhIcon name="send" size={13} class="ph-anim-send" />
+          <span>{t("Send", "发送")}</span>
         </button>
       </div>
     </article>

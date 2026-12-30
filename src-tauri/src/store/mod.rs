@@ -2604,7 +2604,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kerb-ap-test-{}", new_id()));
         let store =
             EventStore::open_with_blobs(&dir.join("test.db"), dir.join("blobs")).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), migrations::LATEST_SCHEMA_VERSION);
         let proj = store
             .create_project("demo", dir.to_str().unwrap(), "main", "")
             .unwrap();

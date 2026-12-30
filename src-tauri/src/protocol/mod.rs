@@ -517,6 +517,8 @@ pub struct PlanTaskItem {
     #[serde(default)]
     pub template: Option<String>,
     #[serde(default)]
+    pub adapter_kind: Option<String>,
+    #[serde(default)]
     pub scope_hint: String,
     pub disk_limit_mb: i64,
     pub timeout_secs: i64,
@@ -690,6 +692,116 @@ pub struct AutopilotCreateInput {
     #[serde(default)]
     pub precheck_command: Option<String>,
     pub interval_minutes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrictionEvent {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub adapter_kind: String,
+    pub scope_tag: String,
+    pub fingerprint: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessRule {
+    pub id: String,
+    pub project_id: String,
+    pub kind: String,
+    pub pattern: String,
+    pub value: String,
+    pub enabled: bool,
+    pub hit_count: i64,
+    #[serde(default)]
+    pub last_hit_at: Option<String>,
+    pub source: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessRuleCreateInput {
+    pub project_id: String,
+    pub kind: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessProposal {
+    pub id: String,
+    pub project_id: String,
+    pub kind: String,
+    pub pattern: String,
+    pub value: String,
+    pub title: String,
+    pub rationale: String,
+    pub evidence_count: i64,
+    pub status: String,
+    pub probe_status: String,
+    pub probe_output: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessProposalCreateInput {
+    pub project_id: String,
+    pub kind: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub value: String,
+    pub title: String,
+    pub rationale: String,
+    #[serde(default)]
+    pub evidence_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRouteStat {
+    pub project_id: String,
+    pub scope_tag: String,
+    pub adapter_kind: String,
+    pub merged_count: i64,
+    pub first_pass_count: i64,
+    pub rework_count: i64,
+    pub failed_count: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessDnaSnapshot {
+    pub project_id: String,
+    pub rules: Vec<HarnessRule>,
+    pub proposals: Vec<HarnessProposal>,
+    pub route_stats: Vec<AgentRouteStat>,
+    #[serde(default)]
+    pub control_sock_path: Option<String>,
+    pub control_sock_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyGateReport {
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub output_tail: String,
+    pub rework_round: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub passed: bool,
+    pub exit_code: i32,
+    pub output_tail: String,
 }
 
 #[derive(Debug, Clone)]

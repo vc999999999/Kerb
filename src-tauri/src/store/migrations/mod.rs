@@ -10,7 +10,7 @@ const V003_COLD_INDEX: &str = include_str!("v003_cold_archive_index.sql");
 const V004_GRANTS: &str = include_str!("v004_protocol_v2_grants.sql");
 const V005_MEMORIES: &str = include_str!("v005_memories.sql");
 
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const LATEST_SCHEMA_VERSION: i64 = 9;
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     let sql = format!("PRAGMA table_info({table});");
@@ -151,6 +151,12 @@ pub fn run_migrations_with_backup(
         ensure_column(&tx, "autopilots", "precheck_command", "TEXT")?;
         ensure_column(&tx, "autopilots", "last_precheck_status", "TEXT")?;
         version = 8;
+        tx.pragma_update(None, "user_version", version)?;
+    }
+
+    if version < 9 {
+        tx.execute_batch(include_str!("v009_harness_dna.sql"))?;
+        version = 9;
         tx.pragma_update(None, "user_version", version)?;
     }
     tx.commit()?;

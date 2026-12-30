@@ -52,3 +52,90 @@ export interface ExtendedRuntimeStatus {
   repo_root: string | null;
   repo_error: string | null;
 }
+
+export type HarnessRuleKind =
+  | "guard_allow"
+  | "guard_deny"
+  | "verify_gate"
+  | "pitfall"
+  | "route_pref";
+
+export interface HarnessRule {
+  id: string;
+  project_id: string;
+  kind: HarnessRuleKind;
+  pattern: string;
+  value: string;
+  enabled: boolean;
+  hit_count: number;
+  last_hit_at?: string | null;
+  source: "manual" | "evolved" | string;
+  created_at: string;
+}
+
+export interface HarnessRuleCreateInput {
+  project_id: string;
+  kind: HarnessRuleKind;
+  pattern: string;
+  value?: string;
+  source?: string;
+}
+
+export interface HarnessProposal {
+  id: string;
+  project_id: string;
+  kind: HarnessRuleKind;
+  pattern: string;
+  value: string;
+  title: string;
+  rationale: string;
+  evidence_count: number;
+  status: "pending" | "adopted" | "dismissed" | string;
+  probe_status: "none" | "passed" | "failed" | string;
+  probe_output: string;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface AgentRouteStat {
+  project_id: string;
+  scope_tag: string;
+  adapter_kind: string;
+  merged_count: number;
+  first_pass_count: number;
+  rework_count: number;
+  failed_count: number;
+  updated_at: string;
+}
+
+export interface HarnessDnaSnapshot {
+  project_id: string;
+  rules: HarnessRule[];
+  proposals: HarnessProposal[];
+  route_stats: AgentRouteStat[];
+  control_sock_path?: string | null;
+  control_sock_active: boolean;
+}
+
+export interface ProbeResult {
+  passed: boolean;
+  exit_code: number;
+  output_tail: string;
+}
+
+export interface ExtendedPlanTaskItem {
+  id: string;
+  title: string;
+  prompt: string;
+  template?: string | null;
+  adapter_kind?: string | null;
+  scope_hint?: string;
+  disk_limit_mb: number;
+  timeout_secs: number;
+  max_errors: number;
+}
+
+export type SquadCoordinatorReply =
+  | { kind: "tasks"; tasks: unknown[] }
+  | { kind: "plan"; plan: unknown }
+  | { kind: "status" | "reply"; text: string };

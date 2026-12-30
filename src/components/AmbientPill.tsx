@@ -1,116 +1,45 @@
 import {
+  Check,
   ChevronDown,
-  Clock,
-  Moon,
   MoreHorizontal,
-  Plus,
-  Settings,
-  ShieldAlert,
-  ShieldCheck,
-  Sun,
-  Zap,
 } from "lucide-solid";
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { openHarnessDnaModal } from "../api/harness";
+import { kerbApi } from "../api/kerb";
+import { t } from "../i18n";
+import { PhIcon } from "./ui/PhIcon";
 import {
   activeProject,
   appStore,
-  decisionTasks,
   isProjectLive,
   openQuickDispatch,
   openSettings,
-  pendingPlanCount,
   projectTaskCounts,
-  readyTasks,
   runningTasks,
   setActiveProject,
   setAppStore,
   simulateAlert,
   toggleTheme,
 } from "../store/appStore";
-import { t } from "../i18n";
-import { RollingNumber } from "./ui/RollingNumber";
-
-function highlightLane(group: "decision" | "ready" | "running"): void {
-  const el = document.querySelector(`.actor-group[data-group="${group}"]`) as HTMLElement | null;
-  if (el) {
-    el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
-    el.classList.remove("lane-ping");
-    void el.offsetWidth;
-    el.classList.add("lane-ping");
-    window.setTimeout(() => el.classList.remove("lane-ping"), 700);
-  }
-  setAppStore("ambientPopover", null);
-}
 
 export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
-  const [bumping, setBumping] = createSignal(false);
-  const [thumbStyle, setThumbStyle] = createSignal<{ x: number; w: number; visible: boolean }>({
-    x: 0,
-    w: 0,
-    visible: false,
-  });
-  let lastTick = appStore.runningPulseTick;
   let headerRef: HTMLElement | undefined;
-  let wsTrackRef: HTMLDivElement | undefined;
+  let pulseTimer: number | undefined;
+  const [policyOpen, setPolicyOpen] = createSignal(false);
+  const [policySaving, setPolicySaving] = createSignal(false);
+  const [policyPulse, setPolicyPulse] = createSignal(false);
 
-  const runningCount = () => runningTasks().length;
-  const decisionCount = () => decisionTasks().length + pendingPlanCount();
-  const readyCount = () => readyTasks().length;
-
-  const syncThumb = () => {
-    const track = wsTrackRef;
-    if (!track) {
-      setThumbStyle((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const activeChip = track.querySelector(".ambient-ws-chip.active") as HTMLElement | null;
-    if (!activeChip) {
-      setThumbStyle((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    setThumbStyle({
-      x: activeChip.offsetLeft,
-      w: activeChip.offsetWidth,
-      visible: true,
-    });
-  };
-
-  createEffect(() => {
-    void appStore.activeProjectId;
-    void appStore.projects.length;
-    void appStore.projects.map((p) => p.name).join("|");
-    const raf = window.requestAnimationFrame(syncThumb);
-    onCleanup(() => window.cancelAnimationFrame(raf));
+  onCleanup(() => {
+    if (pulseTimer !== undefined) window.clearTimeout(pulseTimer);
   });
 
   createEffect(() => {
-    const track = wsTrackRef;
-    if (!track || appStore.projects.length === 0 || appStore.projects.length > 3) return;
-    const ro = new ResizeObserver(() => syncThumb());
-    ro.observe(track);
-    window.addEventListener("resize", syncThumb);
-    onCleanup(() => {
-      ro.disconnect();
-      window.removeEventListener("resize", syncThumb);
-    });
-  });
-
-  createEffect(() => {
-    const tick = appStore.runningPulseTick;
-    if (tick > lastTick) {
-      lastTick = tick;
-      setBumping(true);
-      const t = window.setTimeout(() => setBumping(false), 480);
-      onCleanup(() => window.clearTimeout(t));
-    }
-  });
-
-  createEffect(() => {
-    if (!appStore.ambientPopover) return;
+    if (!appStore.ambientPopover && !policyOpen()) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (target && headerRef && !headerRef.contains(target)) {
         setAppStore("ambientPopover", null);
+        setPolicyOpen(false);
       }
     };
     window.addEventListener("mousedown", onDown);
@@ -118,14 +47,67 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
   });
 
   const togglePopover = (name: "repo" | "demo") => {
+    setPolicyOpen(false);
     setAppStore("ambientPopover", (cur) => (cur === name ? null : name));
   };
+
+  const currentPolicy = () =>
+    (appStore.globalSettings?.permission_policy ?? "guardrail") as "guardrail" | "strict" | "bypass";
+
+  const selectPolicy = async (next: "guardrail" | "strict" | "bypass") => {
+    setPolicyOpen(false);
+    if (next === currentPolicy() || policySaving()) return;
+    setPolicySaving(true);
+    try {
+      const base = appStore.globalSettings ?? (await kerbApi.getGlobalSettings());
+      const res = await kerbApi.updateGlobalSettings({
+        ...base,
+        permission_policy: next,
+      });
+      setAppStore("globalSettings", res.global_settings);
+      setPolicyPulse(true);
+      if (pulseTimer !== undefined) window.clearTimeout(pulseTimer);
+      pulseTimer = window.setTimeout(() => setPolicyPulse(false), 520);
+    } finally {
+      setPolicySaving(false);
+    }
+  };
+
+  const policyOptions: Array<{
+    value: "guardrail" | "strict" | "bypass";
+    labelEn: string;
+    labelZh: string;
+    descEn: string;
+    descZh: string;
+  }> = [
+    {
+      value: "guardrail",
+      labelEn: "Guardrail",
+      labelZh: "护栏",
+      descEn: "Auto-allow safe reads & tests, prompt on risky ops",
+      descZh: "安全操作自动放行，高危操作弹审批",
+    },
+    {
+      value: "strict",
+      labelEn: "Strict",
+      labelZh: "严格",
+      descEn: "Prompt before every write, install, or shell change",
+      descZh: "每次写入、安装或命令执行都先确认",
+    },
+    {
+      value: "bypass",
+      labelEn: "Auto",
+      labelZh: "全自动",
+      descEn: "Skip prompts except the immutable safety floor",
+      descZh: "除不可逾越的安全底线外自动放行",
+    },
+  ];
 
   const scopeLabel = () => {
     const ap = activeProject();
     if (ap) return ap.name;
     if (appStore.projects.length === 1) return appStore.projects[0].name;
-    return "All";
+    return t("All", "全部");
   };
 
   const scopeLive = () => {
@@ -146,8 +128,8 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
 
   return (
     <div class="ambient-bar-wrap">
-      <header class="ambient-header ambient-pill" ref={headerRef} aria-label="Kerb status bar">
-        {/* Left: Brand + Workspace Directory Capsules */}
+      <header class="ambient-header ambient-pill" ref={headerRef} aria-label="Kerb toolbar">
+        {/* Left: Brand + Single Workspace Scope Dropdown */}
         <div class="ambient-header-left">
           <span
             class="brand ambient-brand"
@@ -160,266 +142,233 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
             </Show>
           </span>
 
-          <span class="ambient-sep" aria-hidden="true" />
+          <Show when={appStore.projects.length > 0 || appStore.mode === "live"}>
+            <span class="ambient-sep" aria-hidden="true" />
+          </Show>
 
-          <div class="ambient-ws-strip">
-            <Show
-              when={appStore.projects.length > 0}
-              fallback={
-                <Show when={appStore.mode === "live"}>
-                  <button
-                    type="button"
-                    class="ambient-ws-add-pill"
-                    onClick={() => setAppStore("repoModalOpen", true)}
-                  >
-                    {t("+ Folder", "+ 添加目录")}
-                  </button>
-                </Show>
-              }
-            >
-              <Show
-                when={appStore.projects.length <= 3}
-                fallback={
-                  <div class="ambient-anchor">
-                    <button
-                      type="button"
-                      class={`ambient-repo-btn ${appStore.ambientPopover === "repo" ? "active" : ""}`}
-                      onClick={() => togglePopover("repo")}
-                      title={activeProject()?.repo_path ?? "Switch workspace"}
-                    >
-                      <span class={`proj-dot ${scopeLive() ? "live" : ""}`} />
-                      <span class="ambient-repo-label">{scopeLabel()}</span>
-                      <ChevronDown size={13} strokeWidth={2} class="ambient-caret" />
-                    </button>
-
-                    <Show when={appStore.ambientPopover === "repo"}>
-                      <div class="ambient-popover repo-popover" role="menu">
-                        <button
-                          type="button"
-                          class={`menu-item ${appStore.activeProjectId === "all" ? "selected" : ""}`}
-                          onClick={() => {
-                            setActiveProject("all");
-                            setAppStore("ambientPopover", null);
-                          }}
-                        >
-                          <span>{t("All Folders", "全部目录")}</span>
-                          <span class="mono" style={{ "font-size": "11px", color: "var(--text-muted)" }}>
-                            {appStore.projects.length}
-                          </span>
-                        </button>
-                        <div class="menu-sep" />
-                        <For each={appStore.projects}>
-                          {(proj) => {
-                            const counts = () => projectTaskCounts(proj.id);
-                            return (
-                              <button
-                                type="button"
-                                class={`menu-item ${appStore.activeProjectId === proj.id ? "selected" : ""}`}
-                                onClick={() => {
-                                  setActiveProject(proj.id);
-                                  setAppStore("ambientPopover", null);
-                                }}
-                                title={proj.repo_path}
-                              >
-                                <span class="ambient-menu-name">
-                                  <span class={`proj-dot ${isProjectLive(proj.id) ? "live" : ""}`} />
-                                  <span>{proj.name}</span>
-                                </span>
-                                <span class="ambient-ws-counts mono">
-                                  <Show when={counts().decision > 0}>
-                                    <span class="ws-count-dot decision">{counts().decision}</span>
-                                  </Show>
-                                  <Show when={counts().ready > 0}>
-                                    <span class="ws-count-dot ready">{counts().ready}</span>
-                                  </Show>
-                                  <Show when={counts().running > 0}>
-                                    <span class="ws-count-dot running">{counts().running}</span>
-                                  </Show>
-                                </span>
-                              </button>
-                            );
-                          }}
-                        </For>
-                        <Show when={appStore.mode === "live"}>
-                          <div class="menu-sep" />
-                          <button
-                            type="button"
-                            class="menu-item"
-                            onClick={() => {
-                              setAppStore("ambientPopover", null);
-                              setAppStore("repoModalOpen", true);
-                            }}
-                          >
-                            <span>{t("Manage Folders…", "管理目录…")}</span>
-                          </button>
-                        </Show>
-                      </div>
-                    </Show>
-                  </div>
-                }
-              >
-                <div class="ws-sliding-track" ref={wsTrackRef}>
-                  <span
-                    class={`ws-sliding-thumb ${thumbStyle().visible ? "visible" : ""}`}
-                    style={{
-                      transform: `translateX(${thumbStyle().x}px)`,
-                      width: `${thumbStyle().w}px`,
-                    }}
-                    aria-hidden="true"
-                  />
-                  <Show when={appStore.projects.length > 1}>
-                    <button
-                      type="button"
-                      class={`ambient-ws-chip ${appStore.activeProjectId === "all" ? "active" : ""}`}
-                      onClick={() => setActiveProject("all")}
-                    >
-                      {t("All", "全部")}
-                    </button>
-                  </Show>
-                  <For each={appStore.projects}>
-                    {(proj) => {
-                      const counts = () => projectTaskCounts(proj.id);
-                      const active = () =>
-                        appStore.projects.length === 1 || appStore.activeProjectId === proj.id;
-                      return (
-                        <button
-                          type="button"
-                          class={`ambient-ws-chip ${active() ? "active" : ""}`}
-                          onClick={() => setActiveProject(proj.id)}
-                          title={proj.repo_path}
-                        >
-                          <span class={`proj-dot ${isProjectLive(proj.id) ? "live" : ""}`} />
-                          <span class="ambient-ws-name">{proj.name}</span>
-                          <Show when={counts().decision > 0}>
-                            <span class="proj-alert-badge">{counts().decision}</span>
-                          </Show>
-                        </button>
-                      );
-                    }}
-                  </For>
-                </div>
-              </Show>
-
+          <Show
+            when={appStore.projects.length > 0}
+            fallback={
               <Show when={appStore.mode === "live"}>
                 <button
                   type="button"
                   class="ambient-ws-add-pill"
                   onClick={() => setAppStore("repoModalOpen", true)}
-                  title={t("Add or manage workspace folders", "添加或管理工作区目录")}
                 >
                   {t("+ Folder", "+ 添加目录")}
                 </button>
               </Show>
-            </Show>
-          </div>
+            }
+          >
+            <div class="ambient-anchor">
+              <button
+                type="button"
+                class={`ambient-repo-btn ${appStore.ambientPopover === "repo" ? "active" : ""}`}
+                onClick={() => togglePopover("repo")}
+                title={activeProject()?.repo_path ?? t("Switch workspace", "切换工作区")}
+                aria-expanded={appStore.ambientPopover === "repo"}
+              >
+                <span class={`proj-dot ${scopeLive() ? "live" : ""}`} />
+                <span class="ambient-repo-label">{scopeLabel()}</span>
+                <ChevronDown size={13} strokeWidth={2} class="ambient-caret" />
+              </button>
+
+              <Show when={appStore.ambientPopover === "repo"}>
+                <div class="ambient-popover repo-popover" role="menu">
+                  <Show when={appStore.projects.length > 1}>
+                    <button
+                      type="button"
+                      class={`menu-item ${appStore.activeProjectId === "all" ? "selected" : ""}`}
+                      onClick={() => {
+                        setActiveProject("all");
+                        setAppStore("ambientPopover", null);
+                      }}
+                    >
+                      <span>{t("All Folders", "全部目录")}</span>
+                      <span class="mono" style={{ "font-size": "11px", color: "var(--text-muted)" }}>
+                        {appStore.projects.length}
+                      </span>
+                    </button>
+                    <div class="menu-sep" />
+                  </Show>
+                  <For each={appStore.projects}>
+                    {(proj) => {
+                      const counts = () => projectTaskCounts(proj.id);
+                      const selected = () =>
+                        appStore.projects.length === 1 || appStore.activeProjectId === proj.id;
+                      return (
+                        <div class={`repo-popover-row ${selected() ? "selected" : ""}`}>
+                          <button
+                            type="button"
+                            class="menu-item repo-popover-select"
+                            onClick={() => {
+                              setActiveProject(proj.id);
+                              setAppStore("ambientPopover", null);
+                            }}
+                            title={proj.repo_path}
+                          >
+                            <span class="ambient-menu-name">
+                              <span class={`proj-dot ${isProjectLive(proj.id) ? "live" : ""}`} />
+                              <span>{proj.name}</span>
+                            </span>
+                            <span class="ambient-ws-counts mono">
+                              <Show when={counts().decision > 0}>
+                                <span class="ws-count-dot decision">{counts().decision}</span>
+                              </Show>
+                              <Show when={counts().ready > 0}>
+                                <span class="ws-count-dot ready">{counts().ready}</span>
+                              </Show>
+                              <Show when={counts().running > 0}>
+                                <span class="ws-count-dot running">{counts().running}</span>
+                              </Show>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            class="repo-popover-dna mono"
+                            title={t("Open Harness DNA", "打开 Harness DNA")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAppStore("ambientPopover", null);
+                              openHarnessDnaModal(proj.id);
+                            }}
+                          >
+                            DNA
+                          </button>
+                        </div>
+                      );
+                    }}
+                  </For>
+                  <Show when={appStore.mode === "live"}>
+                    <div class="menu-sep" />
+                    <button
+                      type="button"
+                      class="menu-item"
+                      onClick={() => {
+                        setAppStore("ambientPopover", null);
+                        setAppStore("repoModalOpen", true);
+                      }}
+                    >
+                      <span>{t("Manage Folders…", "添加 / 管理目录…")}</span>
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+            </div>
+          </Show>
         </div>
 
-        {/* Right: Three-State Counters + Actions */}
+        {/* Right: Minimal High-Frequency Controls */}
         <div class="ambient-header-right">
-          <div class="ambient-counters">
-            <button
-              type="button"
-              class={`pill-counter decision ${decisionCount() > 0 ? "has-items" : ""}`}
-              onClick={() => highlightLane("decision")}
-              title="Jump to Decision group"
-            >
-              <span class="pill-dot decision" />
-              <RollingNumber value={decisionCount()} class="mono" />
-              <span class="pill-counter-label">{t("Decision", "待决策")}</span>
-            </button>
-
-            <button
-              type="button"
-              class={`pill-counter ready ${readyCount() > 0 ? "has-items" : ""}`}
-              onClick={() => highlightLane("ready")}
-              title="Jump to Ready group"
-            >
-              <span class="pill-dot ready" />
-              <RollingNumber value={readyCount()} class="mono" />
-              <span class="pill-counter-label">{t("Ready", "待验收")}</span>
-            </button>
-
-            <button
-              type="button"
-              class={`pill-counter running ${runningCount() > 0 ? "has-items" : ""} ${bumping() ? "pill-bump" : ""}`}
-              onClick={() => highlightLane("running")}
-              title="Jump to Running group"
-            >
-              <span class={`pill-dot running ${runningCount() > 0 ? "live-breath" : ""}`} />
-              <RollingNumber value={runningCount()} class="mono" />
-              <span class="pill-counter-label">{t("Running", "运行中")}</span>
-            </button>
-          </div>
-
-          <span class="ambient-sep" aria-hidden="true" />
-
           <div class="ambient-actions">
             <button
               type="button"
-              class="ambient-new-btn"
+              class="ambient-icon-btn ambient-new-icon"
               disabled={appStore.mode === "live" && appStore.projects.length === 0}
-              onClick={() => openQuickDispatch()}
-              title="Dispatch a new task (⌘N / ⌘K)"
+              onClick={() => {
+                const deckInput = document.getElementById("squadCommandInput") as HTMLTextAreaElement | null;
+                if (deckInput && appStore.expandedCardId === null) {
+                  deckInput.focus();
+                } else {
+                  openQuickDispatch();
+                }
+              }}
+              title={t("New Task (⌘N)", "新建任务 (⌘N)")}
+              aria-label={t("New Task", "新建任务")}
             >
-              <Plus size={13} strokeWidth={2.2} aria-hidden="true" />
-              <span>{t("New", "新建")}</span>
-              <span class="kbd">⌘N</span>
-            </button>
-
-            <button
-              type="button"
-              class="ambient-icon-btn ambient-theme-icon"
-              onClick={toggleTheme}
-              title={`Switch to ${appStore.theme === "paper" ? "dark" : "light"} theme (T)`}
-              aria-label="Switch theme"
-            >
-              <Show
-                when={appStore.theme === "paper"}
-                fallback={<Sun size={14} strokeWidth={1.9} aria-hidden="true" />}
-              >
-                <Moon size={14} strokeWidth={1.9} aria-hidden="true" />
-              </Show>
+              <PhIcon name="plus" size={14.5} />
             </button>
 
             <Show when={appStore.mode === "live"}>
-              <button
-                type="button"
-                class={`ambient-policy-chip ${policyBadge().cls}`}
-                onClick={() => openSettings("general")}
-                title="Agent permission policy"
-              >
-                <Show
-                  when={policyBadge().cls === "strict"}
-                  fallback={
-                    <Show
-                      when={policyBadge().cls === "bypass"}
-                      fallback={<ShieldCheck size={12.5} strokeWidth={2} aria-hidden="true" />}
-                    >
-                      <Zap size={12} strokeWidth={2.1} aria-hidden="true" />
-                    </Show>
-                  }
+              <div class="ambient-anchor">
+                <button
+                  type="button"
+                  class={`ambient-policy-chip ${policyBadge().cls} ${policyOpen() ? "open" : ""} ${policyPulse() ? "pulsing" : ""}`}
+                  aria-haspopup="menu"
+                  aria-expanded={policyOpen()}
+                  disabled={policySaving()}
+                  onClick={() => {
+                    setAppStore("ambientPopover", null);
+                    setPolicyOpen((v) => !v);
+                  }}
+                  title={t("Agent permission policy", "Agent 权限策略")}
                 >
-                  <ShieldAlert size={12.5} strokeWidth={2} aria-hidden="true" />
+                  <Show
+                    when={policyBadge().cls === "strict"}
+                    fallback={
+                      <Show
+                        when={policyBadge().cls === "bypass"}
+                        fallback={<PhIcon name="shield-check" size={14} />}
+                      >
+                        <PhIcon name="lightning" size={13.5} />
+                      </Show>
+                    }
+                  >
+                    <PhIcon name="shield-warning" size={14} />
+                  </Show>
+                  <span>{policyBadge().label}</span>
+                  <ChevronDown size={11} strokeWidth={2} class="ambient-policy-caret" aria-hidden="true" />
+                </button>
+                <Show when={policyOpen()}>
+                  <div class="ambient-popover policy-popover" role="menu">
+                    <div class="menu-label">{t("Permission Policy", "权限策略")}</div>
+                    <For each={policyOptions}>
+                      {(opt) => {
+                        const active = () => currentPolicy() === opt.value;
+                        return (
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active()}
+                            class={`policy-option ${opt.value} ${active() ? "active" : ""}`}
+                            onClick={() => void selectPolicy(opt.value)}
+                          >
+                            <span class={`policy-option-icon ${opt.value}`} aria-hidden="true">
+                              <Show
+                                when={opt.value === "strict"}
+                                fallback={
+                                  <Show
+                                    when={opt.value === "bypass"}
+                                    fallback={<PhIcon name="shield-check" size={14.5} />}
+                                  >
+                                    <PhIcon name="lightning" size={14.5} />
+                                  </Show>
+                                }
+                              >
+                                <PhIcon name="shield-warning" size={14.5} />
+                              </Show>
+                            </span>
+                            <span class="policy-option-body">
+                              <span class="policy-option-title">{t(opt.labelEn, opt.labelZh)}</span>
+                              <span class="policy-option-desc">{t(opt.descEn, opt.descZh)}</span>
+                            </span>
+                            <Show when={active()}>
+                              <Check size={13} strokeWidth={2.4} class="policy-option-check" aria-hidden="true" />
+                            </Show>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
                 </Show>
-                <span>{policyBadge().label}</span>
-              </button>
+              </div>
               <button
                 type="button"
-                class="ambient-icon-btn"
+                class="ambient-icon-btn ambient-clock-btn"
                 onClick={() => props.onOpenAutopilots?.()}
                 title={t("Autopilots (scheduled checks)", "定时巡检")}
                 aria-label={t("Autopilots", "定时巡检")}
               >
-                <Clock size={14} strokeWidth={1.9} aria-hidden="true" />
+                <PhIcon name="clock" size={15} />
               </button>
               <button
                 type="button"
-                class="ambient-icon-btn"
+                class="ambient-icon-btn ambient-settings-btn"
                 onClick={() => openSettings("general")}
                 title={t("Settings", "设置")}
                 aria-label={t("Settings", "设置")}
               >
-                <Settings size={14} strokeWidth={1.9} aria-hidden="true" />
+                <PhIcon name="gear" size={15} />
               </button>
             </Show>
 
@@ -429,7 +378,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                   type="button"
                   class={`ambient-icon-btn demo-trigger ${appStore.ambientPopover === "demo" ? "active" : ""}`}
                   onClick={() => togglePopover("demo")}
-                  title="Demo actions & theme"
+                  title={t("Demo actions & theme", "演示操作与主题")}
                   aria-label="Demo menu"
                 >
                   <MoreHorizontal size={15} strokeWidth={2} aria-hidden="true" />

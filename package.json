@@ -13,6 +13,7 @@
     "test:e2e": "cargo build --locked --manifest-path src-tauri/Cargo.toml --example ui_bridge && python3 tests/ui_e2e.py"
   },
   "dependencies": {
+    "@phosphor-icons/core": "^2.1.1",
     "@tauri-apps/api": "^2.2.0",
     "lucide-solid": "^1.96.0",
     "shiki": "^4.8.2",

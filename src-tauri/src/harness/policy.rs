@@ -163,16 +163,7 @@ pub fn classify_scope(prompt: &str, changed_paths: &[String]) -> String {
     .to_string()
 }
 
-pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.chars().count() <= max_chars {
-        clean
-    } else {
-        let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
+pub use crate::protocol::truncate_chars;
 
 pub fn tail_chars(input: &str, max_chars: usize) -> String {
     let trimmed = input.trim();

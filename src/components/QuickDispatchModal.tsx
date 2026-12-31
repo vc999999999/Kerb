@@ -6,9 +6,11 @@ import {
   appStore,
   closeQuickDispatch,
   effectiveDispatchProject,
+  effectiveProjectAdapter,
   isProjectLive,
   setActivePlan,
   setAppStore,
+  upsertTask,
 } from "../store/appStore";
 import { buildDispatchMessage, SLASH_ITEMS } from "../utils/dispatch";
 import { createSquadSelection } from "./dna/createSquadSelection";
@@ -41,6 +43,7 @@ export function QuickDispatchModal() {
   const [slashOpen, setSlashOpen] = createSignal(false);
   const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
   let textareaRef: HTMLTextAreaElement | undefined;
+  let wsWrapRef: HTMLDivElement | undefined;
   let closeTimer: number | undefined;
 
   const clearCloseTimer = () => {
@@ -57,6 +60,29 @@ export function QuickDispatchModal() {
     textareaRef.style.height = "auto";
     textareaRef.style.height = `${Math.min(200, textareaRef.scrollHeight)}px`;
   };
+
+  createEffect(() => {
+    if (!wsMenuOpen()) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (target && wsWrapRef && !wsWrapRef.contains(target)) {
+        setWsMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setWsMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    onCleanup(() => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    });
+  });
 
   createEffect(() => {
     if (appStore.quickDispatchOpen) {
@@ -81,11 +107,10 @@ export function QuickDispatchModal() {
     () => appStore.quickDispatchOpen,
   );
   const matchedRouteAdapter = createMemo(() => preferredAdapter(text()));
-  const effectiveAdapter = () =>
-    matchedRouteAdapter() ||
-    dispatchProject()?.adapter_override?.trim() ||
-    appStore.globalSettings?.default_adapter ||
-    "opencode";
+  const effectiveAdapter = () => {
+    const pid = dispatchProject()?.id;
+    return matchedRouteAdapter() || (pid ? effectiveProjectAdapter(pid) : "opencode");
+  };
   const disabledNew = () => appStore.projects.length === 0;
 
   const applySlash = (key: string) => {
@@ -132,6 +157,7 @@ export function QuickDispatchModal() {
         closeTimer = window.setTimeout(() => closeQuickDispatch(), 360);
       } else if (reply.kind === "tasks") {
         if (!reply.tasks.length) throw new Error("No tasks were created.");
+        for (const task of reply.tasks) upsertTask(task);
         setText("");
         setAppStore("homeTemplate", null);
         setDispatchState("done");
@@ -254,7 +280,7 @@ export function QuickDispatchModal() {
             <div class="ai-composer-left">
               <Show when={dispatchProject()}>
                 {(proj) => (
-                  <div class="dispatch-ws-wrap">
+                  <div class="dispatch-ws-wrap" ref={wsWrapRef}>
                     <button
                       type="button"
                       class={`dispatch-ws-chip ${wsMenuOpen() ? "active" : ""}`}

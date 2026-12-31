@@ -4,7 +4,7 @@ import { appStore, setAppStore } from "./state";
 import type { GlobalSettings } from "../types/protocol";
 import { errorMessage } from "../utils/errors";
 import { refreshAllRuntimeStatuses } from "./projects";
-import { allCapsules, decisionTasks, readyTasks } from "./selectors";
+import { allCapsules } from "./selectors";
 import { ensureTaskDetail, upsertTask } from "./taskEvents";
 
 export { appStore, setAppStore } from "./state";
@@ -39,6 +39,7 @@ export {
   sendMessageToTask,
   simulateAlert,
   steerTaskToSampling,
+  upsertTask,
 } from "./taskEvents";
 
 const THEME_STORAGE_KEY = "kerb-theme";
@@ -113,7 +114,6 @@ export async function focusTaskCard(taskId: string): Promise<void> {
     setAppStore("activeProjectId", "all");
   }
 
-  setAppStore("pinnedFrontId", `task:${taskId}`);
   setAppStore({ expandedCardId: `task:${taskId}`, ambientPopover: null });
   await loadFocusedTask(taskId);
 }
@@ -141,13 +141,6 @@ async function selectInitialAdapter(settings: GlobalSettings): Promise<void> {
   }
 }
 
-function preloadSummaries(): void {
-  const tasks = [...decisionTasks(), ...readyTasks()];
-  const pinned = tasks.findIndex((task) => `task:${task.id}` === appStore.pinnedFrontId);
-  if (pinned > 0) tasks.unshift(...tasks.splice(pinned, 1));
-  for (const task of tasks) void ensureTaskDetail(task.id);
-}
-
 export async function bootstrapApp(): Promise<void> {
   try {
     const boot = await kerbApi.getBootstrapState();
@@ -169,7 +162,6 @@ export async function bootstrapApp(): Promise<void> {
 
     if (boot.mode === "live") await selectInitialAdapter(boot.global_settings);
     setAppStore("expandedCardId", null);
-    preloadSummaries();
   } catch (err) {
     setAppStore({
       loading: false,

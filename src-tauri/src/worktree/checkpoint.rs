@@ -2,7 +2,7 @@
 //! Never touches the user's `.git/index` or creates commits on `git log`.
 
 use crate::protocol::{new_id, DiffFileSnapshot};
-use crate::worktree::{estimate_dir_bytes, parse_unified_diff, WorktreeError};
+use crate::worktree::{estimate_dir_bytes, parse_unified_diff, run_git_with_env, WorktreeError};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -21,34 +21,6 @@ impl Drop for TempIndexGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
-}
-
-fn run_git_with_env(
-    repo_dir: &Path,
-    args: &[&str],
-    index_file: Option<&Path>,
-) -> Result<String, WorktreeError> {
-    let mut cmd = super::git_command(repo_dir);
-    cmd.args(args);
-    if let Some(idx) = index_file {
-        cmd.env("GIT_INDEX_FILE", idx);
-    }
-    let output = cmd.output()?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_string());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let detail = if !stderr.is_empty() {
-        stderr
-    } else if !stdout.is_empty() {
-        stdout
-    } else {
-        format!("exit code {:?}", output.status.code())
-    };
-    Err(WorktreeError::Git(detail))
 }
 
 /// Captures the full working tree (tracked + untracked non-ignored files) into a Git tree object
@@ -88,17 +60,22 @@ pub fn capture_shadow_checkpoint(
     })
 }
 
-/// Computes unified diff (`HEAD` vs full working tree including untracked files) using an
-/// isolated temporary `GIT_INDEX_FILE`. Never modifies the Worktree's real `.git/index`.
+/// Computes unified diff (`HEAD` or empty tree for unborn repos vs full working tree including
+/// untracked files) using an isolated temporary `GIT_INDEX_FILE`. Never modifies `.git/index`.
 pub fn diff_working_tree_via_temp_index(worktree_path: &Path) -> Result<String, WorktreeError> {
     let tmp_idx = std::env::temp_dir().join(format!("kerb-livediff-idx-{}", new_id()));
     let _guard = TempIndexGuard(tmp_idx.clone());
 
-    run_git_with_env(worktree_path, &["read-tree", "HEAD"], Some(&tmp_idx))?;
+    let base = if run_git_with_env(worktree_path, &["read-tree", "HEAD"], Some(&tmp_idx)).is_ok() {
+        "HEAD"
+    } else {
+        // Git's well-known empty tree OID handles unborn repositories with no HEAD commit.
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    };
     run_git_with_env(worktree_path, &["add", "-A"], Some(&tmp_idx))?;
     run_git_with_env(
         worktree_path,
-        &["diff", "--cached", "--unified=3", "--no-color", "HEAD"],
+        &["diff", "--cached", "--unified=3", "--no-color", base],
         Some(&tmp_idx),
     )
 }

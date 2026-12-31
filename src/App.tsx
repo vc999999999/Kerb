@@ -1,10 +1,9 @@
-import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { onCleanup, onMount, Show } from "solid-js";
 import { createShortcutHandler } from "./shortcuts";
 import { kerbApi } from "./api/kerb";
 import { AmbientPill } from "./components/AmbientPill";
 import { AutopilotsModal } from "./components/AutopilotsModal";
 import { HarnessDnaModal } from "./components/HarnessDnaModal";
-import { onOpenHarnessDna } from "./api/harness";
 import { t } from "./i18n";
 import { CheckpointModal } from "./components/CheckpointModal";
 import { DiffDrawer } from "./components/DiffDrawer";
@@ -14,19 +13,13 @@ import { QuickDispatchModal } from "./components/QuickDispatchModal";
 import { RepoConfigModal } from "./components/RepoConfigModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { ToastStack } from "./components/ToastStack";
-import { applyEnvelope, appStore, bootstrapApp, focusTaskCard, setAppStore } from "./store/appStore";
+import { applyEnvelope, appStore, bootstrapApp, setAppStore } from "./store/appStore";
 
 export function App() {
-  const [autopilotsOpen, setAutopilotsOpen] = createSignal(false);
-  const [dnaProjectId, setDnaProjectId] = createSignal<string | null>(null);
-
   onMount(() => {
     void bootstrapApp();
 
-    const offOpenDna = onOpenHarnessDna((pid) => setDnaProjectId(pid));
-
     let unlisten: (() => void) | undefined;
-    let unlistenFocus: (() => void) | undefined;
     void kerbApi
       .onHarnessEvent((env) => applyEnvelope(env))
       .then((fn) => {
@@ -35,28 +28,12 @@ export function App() {
       .catch(() => {
         // Running outside Tauri shell (e.g. plain Vite preview)
       });
-    void kerbApi
-      .onFocusTask((taskId) => {
-        void focusTaskCard(taskId);
-      })
-      .then((fn) => {
-        unlistenFocus = fn;
-      })
-      .catch(() => {});
 
-    const onKeyDown = createShortcutHandler({
-      autopilotsOpen,
-      closeAutopilots: () => setAutopilotsOpen(false),
-      dnaOpen: () => dnaProjectId() !== null,
-      closeDna: () => setDnaProjectId(null),
-    });
-
+    const onKeyDown = createShortcutHandler();
     document.addEventListener("keydown", onKeyDown);
     onCleanup(() => {
       document.removeEventListener("keydown", onKeyDown);
-      offOpenDna();
       unlisten?.();
-      unlistenFocus?.();
     });
   });
 
@@ -74,22 +51,22 @@ export function App() {
         }
       >
         <div class="app blackbox-shell">
-          <AmbientPill onOpenAutopilots={() => setAutopilotsOpen(true)} />
+          <AmbientPill />
           <FocusDeck />
           <QuickDispatchModal />
           <DiffDrawer />
           <CheckpointModal />
           <DiscardConfirmModal />
           <HarnessDnaModal
-            projectId={dnaProjectId()}
-            onClose={() => setDnaProjectId(null)}
+            projectId={appStore.dnaModalProjectId}
+            onClose={() => setAppStore("dnaModalProjectId", null)}
           />
           <Show when={appStore.mode === "live"}>
             <RepoConfigModal />
             <SettingsModal />
             <AutopilotsModal
-              open={autopilotsOpen()}
-              onClose={() => setAutopilotsOpen(false)}
+              open={appStore.autopilotsModalOpen}
+              onClose={() => setAppStore("autopilotsModalOpen", false)}
             />
           </Show>
           <Show when={appStore.actionError}>

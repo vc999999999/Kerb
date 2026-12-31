@@ -2,13 +2,14 @@ import { errorMessage } from "../utils/errors";
 import { Copy, Plus, X } from "lucide-solid";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { PhIcon } from "./ui/PhIcon";
-import { dnaKindLabel, emitHarnessDnaChanged, harnessApi } from "../api/harness";
+import { emitHarnessDnaChanged, harnessApi } from "../api/harness";
 import { t } from "../i18n";
 import { appStore } from "../store/appStore";
-import type { HarnessDnaSnapshot, HarnessRule } from "../types/extensions";
+import type { HarnessDnaSnapshot, HarnessRule } from "../types/protocol";
 import { DnaRoutingSection } from "./dna/DnaRoutingSection";
-import { DnaRuleRow } from "./dna/DnaRuleRow";
+import { dnaKindLabel, DnaRuleRow } from "./dna/DnaRuleRow";
 import { LaunchButton } from "./ui/LaunchButton";
+import { ModalShell } from "./ui/ModalShell";
 
 export function HarnessDnaModal(props: { projectId: string | null; onClose: () => void }) {
   const [snap, setSnap] = createSignal<HarnessDnaSnapshot | null>(null);
@@ -173,24 +174,28 @@ export function HarnessDnaModal(props: { projectId: string | null; onClose: () =
     });
 
   return (
-    <Show when={props.projectId}>
-      <div class="modal-backdrop" onClick={(e) => e.target === e.currentTarget && props.onClose()}>
-        <div class="modal dna-modal" role="dialog" aria-label="Harness DNA">
-          <div class="modal-header">
-            <div class="dna-modal-title-group">
-              <h2 class="modal-title">{project()?.name ?? t("Workspace", "工作区")} · Harness DNA</h2>
-              <span class="dna-subtle-tag mono">{t("3-power isolated", "三权分立")}</span>
-            </div>
-            <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
-              <button type="button" class="btn ghost sm" onClick={exportDna} title={t("Export .kerb/harness.json", "导出 .kerb/harness.json")}>
-                <PhIcon name="export" size={13} class="ph-anim-lift" />
-                <span>{t("Export", "导出")}</span>
-              </button>
-              <button type="button" class="btn ghost sm" onClick={props.onClose}>
-                {t("Close", "关闭")} <span class="kbd">ESC</span>
-              </button>
-            </div>
-          </div>
+    <ModalShell
+      open={Boolean(props.projectId)}
+      onClose={props.onClose}
+      class="dna-modal"
+      title={
+        <div class="dna-modal-title-group">
+          <span>{project()?.name ?? t("Workspace", "工作区")} · Harness DNA</span>
+          <span class="dna-subtle-tag mono">{t("3-power isolated", "三权分立")}</span>
+        </div>
+      }
+      headerActions={
+        <button
+          type="button"
+          class="btn ghost sm"
+          onClick={exportDna}
+          title={t("Export .kerb/harness.json", "导出 .kerb/harness.json")}
+        >
+          <PhIcon name="export" size={13} class="ph-anim-lift" />
+          <span>{t("Export", "导出")}</span>
+        </button>
+      }
+    >
 
           <Show when={errorMsg()}>
             <div class="inline-error-box" role="alert">{errorMsg()}</div>
@@ -336,8 +341,6 @@ export function HarnessDnaModal(props: { projectId: string | null; onClose: () =
               </button>
             </section>
           </div>
-        </div>
-      </div>
-    </Show>
+    </ModalShell>
   );
 }

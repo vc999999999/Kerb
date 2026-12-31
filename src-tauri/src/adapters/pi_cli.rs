@@ -2,26 +2,19 @@
 //! Maps Pi JSON stream events onto Kerb's unified HarnessEvent bus with
 //! Shadow Checkpoints, QuotaTracker, and Vault Guard interception.
 
-use super::{
-    process,
-    turn::{self, SessionAnchor},
+use super::turn::{
+    self, run_tool_paths, StreamLineResult, StreamRunSpec, StreamToolFinish, StreamToolStart,
+    ToolBatch,
 };
 use crate::adapters::opencode_acp::AcpSpawnConfig;
-use crate::adapters::{
-    emit_quota_breach_card, resolve_named_binary, AdapterCapabilities, AdapterRunContext,
-    AgentAdapter, TurnOutcome,
-};
+use crate::adapters::{resolve_named_binary, AdapterRunContext, AgentAdapter, TurnOutcome};
 use crate::event_hub::EventHub;
 use crate::protocol::{GlobalSettings, Task};
-use crate::quota::QuotaBreach;
 use crate::security::{sandbox, vault_guard};
 use crate::store::EventStore;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 pub struct PiAdapter;
@@ -30,15 +23,6 @@ pub struct PiAdapter;
 impl AgentAdapter for PiAdapter {
     fn kind(&self) -> &'static str {
         "pi"
-    }
-
-    fn capabilities(&self) -> AdapterCapabilities {
-        AdapterCapabilities {
-            adapter_kind: "pi".to_string(),
-            supports_acp: false,
-            supports_session_resume: true,
-            supports_permission_prompts: false,
-        }
     }
 
     fn probe_binary(&self, override_path: Option<&str>) -> Option<PathBuf> {
@@ -139,213 +123,111 @@ async fn run_pi_turn(
     store: Arc<EventStore>,
     hub: Arc<EventHub>,
     vault_approvals: Arc<vault_guard::VaultApprovals>,
-    mut cancel_rx: mpsc::Receiver<()>,
+    cancel_rx: mpsc::Receiver<()>,
     verify_rework_remaining: u8,
     verify_rework_round: u8,
 ) -> Result<TurnOutcome, String> {
-    turn::capture_checkpoint(
-        &store,
-        &hub,
-        &task,
-        &spawn.cwd,
-        "开始修改前",
-        SessionAnchor::Current,
-    );
+    let spec = StreamRunSpec {
+        name: "Pi CLI",
+        batch: ToolBatch::Pi,
+        spawn_error: "启动 Pi CLI 失败",
+        exit_error: "Pi CLI 异常退出。",
+        result_error: "Pi CLI 执行返回错误。",
+        source: "adapter:pi",
+        sigint_on_cancel: false,
+        slow_query_warnings: false,
+        require_result_event: false,
+        return_err_on_failure: false,
+    };
 
-    let mut quota = turn::quota_tracker(&task, &spawn.cwd);
-
-    let mut child = turn::spawn_cli(
-        &store,
-        &hub,
-        &task,
-        &spawn,
-        Stdio::null(),
-        "启动 Pi CLI 失败",
-    )?;
-    let stdout = child.stdout.take().ok_or("failed to capture pi stdout")?;
-    let stderr = child.stderr.take().ok_or("failed to capture pi stderr")?;
-    let stderr_tail = process::capture_stderr(stderr);
-
-    let mut lines = BufReader::new(stdout).lines();
-    let custom_vault = vault_guard::GuardRules::load(&store, &task.project_id)?;
-    let mut tool_items: Vec<Value> = Vec::new();
-    let mut assistant_text = String::new();
-    let mut halted_by_guard = false;
-    let mut error_breach: Option<QuotaBreach> = None;
-    let mut last_disk_check = Instant::now();
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let flush_batch =
-        |items: &mut Vec<Value>| turn::ToolBatch::Pi.flush(&store, &hub, &task, items);
-
-    loop {
-        let line_opt = tokio::select! {
-            biased;
-            _ = cancel_rx.recv() => {
-                let _ = child.kill().await;
-                return Ok(TurnOutcome::default());
+    turn::run_stream_turn(
+        spec,
+        task,
+        spawn,
+        store,
+        hub,
+        vault_approvals,
+        super::runtime::Sampling::default(),
+        cancel_rx,
+        verify_rework_remaining,
+        verify_rework_round,
+        |msg, actions| {
+            if let Some(sid) = msg
+                .get("sessionId")
+                .or_else(|| msg.get("session_id"))
+                .and_then(Value::as_str)
+            {
+                actions.persist_session_id(sid);
             }
-            _ = ticker.tick() => {
-                if let Some(b) = quota.check_timeout() {
-                    let _ = child.kill().await;
-                    flush_batch(&mut tool_items);
-                    emit_quota_breach_card(&store, &hub, &task, b);
-                    return Ok(TurnOutcome::default());
-                }
-                if last_disk_check.elapsed() >= std::time::Duration::from_secs(2) {
-                    last_disk_check = Instant::now();
-                    if let Some(b) = quota.check_disk_delta(&spawn.cwd) {
-                        let _ = child.kill().await;
-                        flush_batch(&mut tool_items);
-                        emit_quota_breach_card(&store, &hub, &task, b);
-                        return Ok(TurnOutcome::default());
+            match msg.get("type").and_then(Value::as_str).unwrap_or("") {
+                "tool_execution_start" => {
+                    let name = msg
+                        .get("toolName")
+                        .or_else(|| msg.get("tool"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let call_id = msg
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(name);
+                    let args = msg.get("args").unwrap_or(&Value::Null);
+                    let command = args
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let paths = run_tool_paths(args, &["path", "file_path", "filePath"]);
+                    if let Some(risk) = actions.handle_tool_start(StreamToolStart {
+                        name: name.to_string(),
+                        call_id: call_id.to_string(),
+                        command,
+                        paths,
+                        record_batch: true,
+                    }) {
+                        return StreamLineResult::HaltedByGuard(risk);
                     }
                 }
-                continue;
-            }
-            next = lines.next_line() => next.map_err(|e| format!("Pi stdout read error: {e}"))?,
-        };
-
-        let Some(raw) = line_opt else { break };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        if let Some(sid) = msg
-            .get("sessionId")
-            .or_else(|| msg.get("session_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            let _ = store.set_task_session_id(&task.id, sid);
-        }
-
-        let ev_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
-        match ev_type {
-            "tool_execution_start" => {
-                let name = msg
-                    .get("toolName")
-                    .or_else(|| msg.get("tool"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let call_id = msg
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .unwrap_or(name);
-                let args = msg.get("args").unwrap_or(&Value::Null);
-                let cmd_text = args.get("command").and_then(Value::as_str);
-                let mut paths = Vec::new();
-                for key in ["path", "file_path", "filePath"] {
-                    if let Some(p) = args.get(key).and_then(Value::as_str) {
-                        paths.push(p.to_string());
+                "tool_execution_end" => {
+                    let call_id = msg
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    if let Some(breach) = actions.handle_tool_finish(StreamToolFinish {
+                        call_id: call_id.to_string(),
+                        tool_label: "pi_tool",
+                        is_error,
+                        detail: String::new(),
+                    }) {
+                        return StreamLineResult::QuotaBreached(breach);
                     }
                 }
-                let bypass_guard = store
-                    .get_global_settings()
-                    .permission_policy
-                    .eq_ignore_ascii_case("bypass");
-                if !bypass_guard {
-                    if let Some(risk) = custom_vault.inspect(name, cmd_text, &paths, &spawn.cwd) {
-                        let approved = vault_approvals.is_allowed(&task.id, &risk.rule_key)
-                            || store.has_task_permission_grant(&task.id, &risk.rule_key);
-                        if !approved {
-                            flush_batch(&mut tool_items);
-                            let _ = child.kill().await;
-                            turn::emit_guard_card(&store, &hub, &task, &risk);
-                            halted_by_guard = true;
-                            break;
-                        }
-                    }
-                }
-                quota.on_command_start(call_id, cmd_text.unwrap_or(name));
-                tool_items.push(json!({
-                    "tool": name,
-                    "summary": cmd_text.or_else(|| paths.first().map(|s| s.as_str())).unwrap_or(name),
-                    "status": "ok"
-                }));
-                if tool_items.len() >= 3 {
-                    flush_batch(&mut tool_items);
-                }
-            }
-            "tool_execution_end" => {
-                let call_id = msg
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let is_err = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                if let Some(b) = quota.on_tool_finish(call_id, "pi_tool", is_err, "") {
-                    error_breach = Some(b);
-                    let _ = child.kill().await;
-                    break;
-                }
-            }
-            "message_end" | "assistant" => {
-                let content = msg
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_array);
-                if let Some(blocks) = content {
-                    for b in blocks {
-                        if b.get("type").and_then(Value::as_str) == Some("text") {
-                            if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                if !t.trim().is_empty() {
-                                    assistant_text = t.to_string();
+                "message_end" | "assistant" => {
+                    let content = msg
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array);
+                    if let Some(blocks) = content {
+                        for b in blocks {
+                            if b.get("type").and_then(Value::as_str) == Some("text") {
+                                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                    if !t.trim().is_empty() {
+                                        actions.state.assistant_text = t.to_string();
+                                    }
                                 }
                             }
                         }
-                    }
-                } else if let Some(t) = msg.get("text").and_then(Value::as_str) {
-                    if !t.trim().is_empty() {
-                        assistant_text = t.to_string();
+                    } else if let Some(t) = msg.get("text").and_then(Value::as_str) {
+                        if !t.trim().is_empty() {
+                            actions.state.assistant_text = t.to_string();
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-    }
-
-    flush_batch(&mut tool_items);
-
-    if halted_by_guard {
-        return Ok(TurnOutcome::default());
-    }
-    if let Some(breach) = error_breach {
-        emit_quota_breach_card(&store, &hub, &task, breach);
-        return Ok(TurnOutcome::default());
-    }
-
-    let Some(status) = child.finish_after_eof(&mut cancel_rx).await? else {
-        return Ok(TurnOutcome::default());
-    };
-    if status.success() {
-        turn::capture_checkpoint(
-            &store,
-            &hub,
-            &task,
-            &spawn.cwd,
-            "本轮修改完成",
-            SessionAnchor::Current,
-        );
-        crate::harness::verify_gate::complete_turn_or_rework(
-            &store,
-            &hub,
-            &task,
-            &spawn.cwd,
-            &assistant_text,
-            verify_rework_remaining,
-            verify_rework_round,
-        )
-        .await
-    } else {
-        let headline = "Pi CLI 异常退出。";
-        turn::report_failure(&store, &hub, &task, headline, &stderr_tail, "");
-        Ok(TurnOutcome::default())
-    }
+            StreamLineResult::Continue
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

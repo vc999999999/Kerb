@@ -217,22 +217,7 @@ fn build_batch_summary(items: &[Value]) -> String {
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
-    if input.chars().count() <= max_chars {
-        input.to_string()
-    } else {
-        let mut s: String = input.chars().take(max_chars).collect();
-        s.push('…');
-        s
-    }
-}
-
-fn format_bytes_human(bytes: i64) -> String {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1.0 {
-        format!("{mb:.1} MB")
-    } else {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    }
+    crate::protocol::truncate_chars(input, max_chars)
 }
 
 fn format_permission_context(tool_call: &Value) -> String {
@@ -297,121 +282,12 @@ fn map_permission_actions(options: &[Value]) -> Vec<Value> {
     mapped
 }
 
-fn emit_quota_breach(store: &EventStore, hub: &EventHub, task: &Task, breach: QuotaBreach) {
-    let card_id = new_id();
-    match breach {
-        QuotaBreach::DiskLimitExceeded {
-            delta_bytes,
-            limit_bytes,
-            top_dirs,
-        } => {
-            let dirs_text = top_dirs
-                .iter()
-                .map(|(n, b)| format!("  {n:<22} {}", format_bytes_human(*b)))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let summary = format!(
-                "Worktree 磁盘增量已达 {}（超出当前配额上限 {}），Harness 已暂停子进程。",
-                format_bytes_human(delta_bytes),
-                format_bytes_human(limit_bytes)
-            );
-            let ctx = if dirs_text.is_empty() {
-                "无法读取主要占用目录".to_string()
-            } else {
-                format!("主要占用来源:\n{dirs_text}")
-            };
-            emit_event(
-                store,
-                hub,
-                NewEvent {
-                    task_id: Some(task.id.clone()),
-                    project_id: task.project_id.clone(),
-                    source: EventSource::Harness,
-                    kind: EventKind::DecisionRequired,
-                    payload: json!({
-                        "card_id": card_id,
-                        "kind": "quota",
-                        "summary": summary,
-                        "context_preview": ctx,
-                        "actions": [
-                            { "id": "expand", "label": "批准 +1GB", "key": "Y", "style": "primary" },
-                            { "id": "clean", "label": "清理旧缓存并继续", "key": "E", "style": "" },
-                            { "id": "reject", "label": "拒绝并换方案", "key": "N", "style": "ghost" }
-                        ]
-                    }),
-                },
-            );
-        }
-        QuotaBreach::CommandTimeout {
-            tool,
-            elapsed_secs,
-            limit_secs,
-        } => {
-            emit_event(
-                store,
-                hub,
-                NewEvent {
-                    task_id: Some(task.id.clone()),
-                    project_id: task.project_id.clone(),
-                    source: EventSource::Harness,
-                    kind: EventKind::DecisionRequired,
-                    payload: json!({
-                        "card_id": card_id,
-                        "kind": "quota",
-                        "summary": format!("单命令运行已达 {elapsed_secs}s（超出 {limit_secs}s 超时阈值），已自动中止。"),
-                        "context_preview": format!("超时工具/命令: {tool}"),
-                        "actions": [
-                            { "id": "retry", "label": "继续重试", "key": "Y", "style": "primary" },
-                            { "id": "reject", "label": "中止任务", "key": "N", "style": "ghost" }
-                        ]
-                    }),
-                },
-            );
-        }
-        QuotaBreach::ConsecutiveErrors {
-            count,
-            max_errors,
-            summaries,
-        } => {
-            emit_event(
-                store,
-                hub,
-                NewEvent {
-                    task_id: Some(task.id.clone()),
-                    project_id: task.project_id.clone(),
-                    source: EventSource::Harness,
-                    kind: EventKind::DecisionRequired,
-                    payload: json!({
-                        "card_id": card_id,
-                        "kind": "error",
-                        "summary": format!("连续 {count}/{max_errors} 次工具调用报错，熔断器已触发并暂停子进程。"),
-                        "context_preview": summaries.join("\n"),
-                        "actions": [
-                            { "id": "retry", "label": "重置计数并继续", "key": "Y", "style": "primary" },
-                            { "id": "reject", "label": "中止任务", "key": "N", "style": "ghost" }
-                        ]
-                    }),
-                },
-            );
-        }
-    }
-}
-
 pub struct OpencodeAcpAdapter;
 
 #[async_trait::async_trait]
 impl crate::adapters::AgentAdapter for OpencodeAcpAdapter {
     fn kind(&self) -> &'static str {
         "opencode"
-    }
-
-    fn capabilities(&self) -> crate::adapters::AdapterCapabilities {
-        crate::adapters::AdapterCapabilities {
-            adapter_kind: "opencode".to_string(),
-            supports_acp: true,
-            supports_session_resume: true,
-            supports_permission_prompts: true,
-        }
     }
 
     fn probe_binary(&self, override_path: Option<&str>) -> Option<PathBuf> {
@@ -466,28 +342,7 @@ impl crate::adapters::AgentAdapter for OpencodeAcpAdapter {
     }
 }
 
-pub async fn run_acp_turn(
-    task: Task,
-    prompt: String,
-    spawn: AcpSpawnConfig,
-    store: Arc<EventStore>,
-    hub: Arc<EventHub>,
-    pending_decisions: Arc<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>>,
-    cancel_rx: mpsc::Receiver<()>,
-) -> Result<(), String> {
-    run_acp_turn_with_vault(
-        task,
-        prompt,
-        spawn,
-        store,
-        hub,
-        pending_decisions,
-        Arc::new(crate::security::vault_guard::VaultApprovals::default()),
-        cancel_rx,
-    )
-    .await
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_acp_turn_with_vault(
     task: Task,
@@ -681,107 +536,58 @@ pub async fn run_acp_turn_with_vault_and_gate(
                             &cwd_r,
                         );
                         let permission_policy = store_r.get_global_settings().permission_policy;
-                        let policy = match permission_policy.trim().to_ascii_lowercase().as_str() {
-                            "strict" => "strict",
-                            "bypass" => "bypass",
-                            _ => "guardrail",
-                        };
-                        if let Some(pat) = vault_risk
-                            .as_ref()
-                            .and_then(crate::security::vault_guard::VaultRisk::dna_deny_pattern)
-                        {
-                            crate::harness::dna::increment_rule_hit(
-                                &store_r,
-                                &task_r.project_id,
-                                "guard_deny",
-                                pat,
-                            );
-                            let _ = write_tx_r.send(
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "result": { "outcome": { "outcome": "cancelled" } }
-                                })
-                                .to_string(),
-                            );
-                            emit_event(
-                                &store_r,
-                                &hub_r,
-                                NewEvent {
-                                    task_id: Some(task_r.id.clone()),
-                                    project_id: task_r.project_id.clone(),
-                                    source: EventSource::AdapterOpencode,
-                                    kind: EventKind::StateChanged,
-                                    payload: json!({
-                                        "to": "running",
-                                        "stage": format!("已按学习习惯拦截：{summary_title}")
-                                    }),
-                                },
-                            );
-                            continue;
-                        }
-                        let learned_allow_match = if vault_risk.is_none() {
-                            custom_vault_r.matches_learned_allow(Some(summary_title))
-                        } else {
-                            None
-                        };
-                        let pre_approved = if let Some(ref risk) = vault_risk {
-                            policy == "bypass"
-                                || vault_r.is_allowed(&task_r.id, &risk.rule_key)
-                                || store_r.has_task_permission_grant(&task_r.id, &risk.rule_key)
-                        } else {
-                            policy == "bypass"
-                                || policy == "guardrail"
-                                || learned_allow_match.is_some()
-                        };
-                        if pre_approved {
-                            if let Some(pat) = learned_allow_match {
-                                crate::harness::dna::increment_rule_hit(
-                                    &store_r,
-                                    &task_r.project_id,
-                                    "guard_allow",
-                                    &pat,
-                                );
-                            }
-                            if let Some(first_allow) = options
-                                .iter()
-                                .find(|o| {
-                                    o.get("kind")
-                                        .and_then(Value::as_str)
-                                        .map(|k| k.starts_with("allow"))
-                                        .unwrap_or(false)
-                                })
-                                .and_then(|o| o.get("optionId").and_then(Value::as_str))
-                            {
+                        let first_allow = options
+                            .iter()
+                            .find(|o| {
+                                o.get("kind")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|k| k.starts_with("allow"))
+                            })
+                            .and_then(|o| o.get("optionId").and_then(Value::as_str));
+                        match turn::evaluate_live_permission(
+                            &store_r,
+                            &hub_r,
+                            &task_r,
+                            EventSource::AdapterOpencode,
+                            &custom_vault_r,
+                            &vault_r,
+                            &permission_policy,
+                            vault_risk.as_ref(),
+                            Some(summary_title),
+                            summary_title,
+                            false,
+                            first_allow.is_some(),
+                        ) {
+                            turn::LivePermissionVerdict::AutoDeny => {
                                 let _ = write_tx_r.send(
                                     json!({
                                         "jsonrpc": "2.0",
                                         "id": req_id,
-                                        "result": {
-                                            "outcome": {
-                                                "outcome": "selected",
-                                                "optionId": first_allow
-                                            }
-                                        }
+                                        "result": { "outcome": { "outcome": "cancelled" } }
                                     })
                                     .to_string(),
                                 );
-                                emit_event(
-                                    &store_r,
-                                    &hub_r,
-                                    NewEvent {
-                                        task_id: Some(task_r.id.clone()),
-                                        project_id: task_r.project_id.clone(),
-                                        source: EventSource::AdapterOpencode,
-                                        kind: EventKind::StateChanged,
-                                        payload: json!({
-                                            "to": "running",
-                                            "stage": format!("已自动放行：{summary_title}")
-                                        }),
-                                    },
-                                );
                                 continue;
                             }
+                            turn::LivePermissionVerdict::AutoAllow => {
+                                if let Some(option_id) = first_allow {
+                                    let _ = write_tx_r.send(
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": {
+                                                "outcome": {
+                                                    "outcome": "selected",
+                                                    "optionId": option_id
+                                                }
+                                            }
+                                        })
+                                        .to_string(),
+                                    );
+                                    continue;
+                                }
+                            }
+                            turn::LivePermissionVerdict::PromptUser => {}
                         }
                         let summary = match &vault_risk {
                             Some(r) => format!("Vault Guard 拦截（{}）：{summary_title}", r.reason),
@@ -983,10 +789,7 @@ pub async fn run_acp_turn_with_vault_and_gate(
         res = init_rx => res.map_err(|_| "ACP 子进程在 initialize 期间退出".to_string()),
         _ = cancel_rx.recv() => {
             let _ = child.kill().await;
-            return Ok(crate::adapters::TurnOutcome {
-                cancelled: true,
-                ..Default::default()
-            });
+            return Ok(crate::adapters::TurnOutcome::default());
         }
     };
     if let Err(err) = init_res.and_then(|r| r.map_err(|e| e.to_string())) {
@@ -1107,7 +910,7 @@ pub async fn run_acp_turn_with_vault_and_gate(
             tokio::time::sleep(Duration::from_millis(80)).await;
             let _ = child.kill().await;
             flush_tools(&batch_buf, &store, &hub, &task, true);
-            emit_quota_breach(&store, &hub, &task, breach);
+            super::emit_quota_breach_card(&store, &hub, &task, breach);
             return Ok(crate::adapters::TurnOutcome::default());
         }
         _ = cancel_rx.recv() => {
@@ -1166,6 +969,7 @@ pub async fn run_acp_turn_with_vault_and_gate(
                 &[],
             );
             emit_error(&store, &hub, &task, &summary, &excerpt);
+            turn::record_turn_failure_dna(&store, &task, &summary);
             Err(summary)
         }
     };

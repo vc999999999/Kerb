@@ -1,15 +1,12 @@
 import { errorMessage } from "../utils/errors";
 import { Clock, Play, Plus, Trash2 } from "lucide-solid";
 import { createEffect, createSignal, For, Show } from "solid-js";
-import { invoke } from "@tauri-apps/api/core";
+import { kerbApi } from "../api/kerb";
 import { t } from "../i18n";
 import { appStore, projectName, showActionError } from "../store/appStore";
-import type {
-  Autopilot,
-  AutopilotCreateInput,
-  AutopilotRunResult,
-} from "../types/extensions";
+import type { Autopilot, AutopilotCreateInput } from "../types/protocol";
 import { AgentIcon } from "./ui/AgentIcon";
+import { ModalShell } from "./ui/ModalShell";
 
 const INTERVAL_OPTIONS = [
   { value: 30, label: "30m" },
@@ -50,8 +47,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const list = await invoke<Autopilot[]>("list_autopilots");
-      setItems(list);
+      setItems(await kerbApi.listAutopilots());
     } catch (err) {
       setErrorMsg(errorMessage(err));
     } finally {
@@ -83,7 +79,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
         precheck_command: precheckCmd().trim() || null,
         interval_minutes: intervalMins(),
       };
-      await invoke<Autopilot>("create_autopilot", { input });
+      await kerbApi.createAutopilot(input);
       setName("");
       setPrompt("");
       setPrecheckCmd("");
@@ -97,7 +93,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
 
   const handleToggle = async (ap: Autopilot) => {
     try {
-      await invoke<Autopilot>("toggle_autopilot", { id: ap.id, enabled: !ap.enabled });
+      await kerbApi.toggleAutopilot(ap.id, !ap.enabled);
       await load();
     } catch (err) {
       showActionError(err);
@@ -106,7 +102,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
 
   const handleDelete = async (ap: Autopilot) => {
     try {
-      await invoke<void>("delete_autopilot", { id: ap.id });
+      await kerbApi.deleteAutopilot(ap.id);
       await load();
     } catch (err) {
       showActionError(err);
@@ -117,7 +113,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
-      const res = await invoke<AutopilotRunResult>("run_autopilot_now", { id: ap.id });
+      const res = await kerbApi.runAutopilotNow(ap.id);
       if (res.outcome === "precheck_passed") {
         setNoticeMsg(
           t(
@@ -135,23 +131,18 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
   };
 
   return (
-    <Show when={props.open}>
-      <div
-        class="modal-backdrop"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) props.onClose();
-        }}
-      >
-        <div class="modal autopilots-modal" style={{ width: "min(520px, 94vw)" }}>
-          <div class="modal-header">
-            <h2 class="modal-title" style={{ display: "inline-flex", "align-items": "center", gap: "8px" }}>
-              <Clock size={15} strokeWidth={1.9} />
-              <span>{t("Autopilots", "定时巡检")}</span>
-            </h2>
-            <button type="button" class="btn ghost sm" onClick={props.onClose}>
-              {t("Close", "关闭")} <span class="kbd">ESC</span>
-            </button>
-          </div>
+    <ModalShell
+      open={props.open}
+      onClose={props.onClose}
+      class="autopilots-modal"
+      width="min(520px, 94vw)"
+      title={
+        <span style={{ display: "inline-flex", "align-items": "center", gap: "8px" }}>
+          <Clock size={15} strokeWidth={1.9} />
+          <span>{t("Autopilots", "定时巡检")}</span>
+        </span>
+      }
+    >
 
           <div class="autopilot-list">
             <Show
@@ -302,8 +293,6 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
               {errorMsg()}
             </div>
           </Show>
-        </div>
-      </div>
-    </Show>
+    </ModalShell>
   );
 }

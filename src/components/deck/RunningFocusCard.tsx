@@ -1,25 +1,22 @@
-import { invoke } from "@tauri-apps/api/core";
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, Show } from "solid-js";
+import { kerbApi } from "../../api/kerb";
 import { t } from "../../i18n";
-import type { SteerTaskResult } from "../../types/extensions";
-import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { DotMatrix } from "../ui/DotMatrix";
+import { TaskActions } from "./TaskActions";
+import { TaskMetaBar } from "./TaskMetaBar";
 import {
   appStore,
   cancelActiveTask,
   clearQueuedFollowUp,
   openCheckpointDiff,
-  projectName,
   queueTaskFollowUp,
-  setAppStore,
   showActionError,
   steerTaskToSampling,
 } from "../../store/appStore";
 import type { Task } from "../../types/protocol";
 import { formatElapsed, formatMB } from "../../utils/format";
 
-export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
-  const [nowMs, setNowMs] = createSignal(Date.now());
+export function RunningFocusCard(props: { task: Task; now: number }) {
   const [queueDraft, setQueueDraft] = createSignal("");
   const [steering, setSteering] = createSignal(false);
   const [steeringMsg, setSteeringMsg] = createSignal(false);
@@ -32,12 +29,6 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
     void props.task.id;
     setQueueDraft("");
     setSteeredNotice(false);
-  });
-
-  createEffect(() => {
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    onCleanup(() => window.clearInterval(id));
   });
 
   const detail = () => appStore.taskDetails[props.task.id] ?? null;
@@ -99,10 +90,7 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
     if (appStore.mode === "live") {
       setSteeringMsg(true);
       try {
-        const res = await invoke<SteerTaskResult>("steer_task", {
-          taskId: props.task.id,
-          body: val,
-        });
+        const res = await kerbApi.steerTask(props.task.id, val);
         setQueueDraft("");
         if (res.delivered === "live_steer") {
           setSteeredNotice(true);
@@ -142,35 +130,26 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
   };
 
   return (
-    <article class={`focus-card running-card ${props.embedded ? "embedded" : ""}`}>
-      <div class="focus-card-top">
-        <span class="focus-tag running">
-          <span class="pill-dot running live-breath" />
-          <span>{props.task.state === "reviewing" ? t("REVIEWING", "评审中") : t("RUNNING", "运行中")}</span>
-        </span>
-        <span class="focus-meta-right">
-          <span class="meta-agent">
-            <AgentIcon kind={props.task.adapter_kind} size={12} />
-            <span>{agentDisplayName(props.task.adapter_kind)}</span>
+    <article class="focus-card running-card embedded">
+      <TaskMetaBar
+        task={props.task}
+        leading={
+          <span class="focus-tag running">
+            <span class="pill-dot running live-breath" />
+            <span>{props.task.state === "reviewing" ? t("REVIEWING", "评审中") : t("RUNNING", "运行中")}</span>
           </span>
-          <span>·</span>
-          <span>{projectName(props.task.project_id)}</span>
-          <Show when={props.task.branch_name !== "local"}>
+        }
+        trailing={
+          <>
             <span>·</span>
-            <span class="mono">{props.task.branch_name}</span>
-          </Show>
-          <span>·</span>
-          <span class="mono">{formatElapsed(props.task.updated_at || props.task.created_at, nowMs())}</span>
-          <span>·</span>
-          <span class="mono">
-            {formatMB(props.task.disk_usage_bytes)} / {formatMB(props.task.quota_disk_limit_bytes)} ({diskRatio()}%)
-          </span>
-        </span>
-      </div>
-
-      <Show when={!props.embedded}>
-        <h2 class="focus-card-title">{props.task.title}</h2>
-      </Show>
+            <span class="mono">{formatElapsed(props.task.updated_at || props.task.created_at, props.now)}</span>
+            <span>·</span>
+            <span class="mono">
+              {formatMB(props.task.disk_usage_bytes)} / {formatMB(props.task.quota_disk_limit_bytes)} ({diskRatio()}%)
+            </span>
+          </>
+        }
+      />
 
       <div class="running-stage-summary">
         <span class="running-matrix-badge" aria-hidden="true">
@@ -252,24 +231,10 @@ export function RunningFocusCard(props: { task: Task; embedded?: boolean }) {
           </button>
         </div>
         <div class="focus-actions-util">
-          <Show when={(detail()?.checkpoints ?? []).length > 0}>
-            <button
-              type="button"
-              class="btn ghost sm"
-              onClick={() => setAppStore("checkpointModalTaskId", props.task.id)}
-            >
-              <span>{t("Checkpoints", "检查点")}</span>
-              <span class="kbd">B</span>
-            </button>
-          </Show>
-          <button
-            type="button"
-            class="btn ghost sm"
-            onClick={() => setAppStore("discardConfirmTaskId", props.task.id)}
-          >
-            <span>{t("Discard", "丢弃")}</span>
-            <span class="kbd">X</span>
-          </button>
+          <TaskActions
+            taskId={props.task.id}
+            discardTitle={t("Stop & discard task (X)", "停止并丢弃任务 (X)")}
+          />
         </div>
       </div>
 

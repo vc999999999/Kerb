@@ -40,8 +40,7 @@ interface AppStoreState {
   quickDispatchOpen: boolean;
   checkpointModalTaskId: string | null;
   discardConfirmTaskId: string | null;
-  ambientPopover: null | "running" | "repo" | "demo";
-  pinnedFrontId: string | null;
+  ambientPopover: null | "repo" | "demo" | "policy";
   expandedCardId: string | null;
   planDraft: PlanDraftState | null;
   homeTemplate: string | null;
@@ -53,7 +52,9 @@ interface AppStoreState {
   queuedFollowUps: Record<string, string>;
   repoModalOpen: boolean;
   settingsModalOpen: boolean;
-  settingsInitialTab: "general" | "memory";
+  autopilotsModalOpen: boolean;
+  dnaModalProjectId: string | null;
+  dnaRevision: number;
   drawerTaskId: string | null;
   drawerFileIdx: number;
   drawerLiveFiles: DiffFileSnapshot[] | null;
@@ -81,7 +82,6 @@ export const [appStore, setAppStore] = createStore<AppStoreState>({
   checkpointModalTaskId: null,
   discardConfirmTaskId: null,
   ambientPopover: null,
-  pinnedFrontId: null,
   expandedCardId: null,
   planDraft: null,
   homeTemplate: null,
@@ -90,7 +90,9 @@ export const [appStore, setAppStore] = createStore<AppStoreState>({
   queuedFollowUps: {},
   repoModalOpen: false,
   settingsModalOpen: false,
-  settingsInitialTab: "general",
+  autopilotsModalOpen: false,
+  dnaModalProjectId: null,
+  dnaRevision: 0,
   drawerTaskId: null,
   drawerFileIdx: 0,
   drawerLiveFiles: null,

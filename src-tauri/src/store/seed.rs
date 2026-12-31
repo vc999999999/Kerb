@@ -361,4 +361,110 @@ impl EventStore {
 
         Ok(true)
     }
+
+    pub fn simulate_event(
+        &self,
+        kind: &str,
+        task_id: Option<&str>,
+    ) -> Result<(crate::protocol::HarnessEvent, Option<crate::protocol::Task>), crate::store::StoreError> {
+        if !self.is_demo() {
+            return Err(crate::store::StoreError::Mode("Live 模式禁止模拟事件"));
+        }
+        let boot = self.get_bootstrap_state()?;
+        let target_task = if let Some(tid) = task_id {
+            boot.tasks.into_iter().find(|t| t.id == tid)
+        } else {
+            boot.tasks
+                .iter()
+                .find(|t| t.state == TaskState::Blocked)
+                .or_else(|| boot.tasks.iter().find(|t| t.state == TaskState::Running))
+                .or_else(|| boot.tasks.first())
+                .cloned()
+        }
+        .ok_or_else(|| {
+            crate::store::StoreError::NotFound("no task available for simulation".to_string())
+        })?;
+
+        match kind {
+            "blocked_quota" | "blocked" => self.append_event(NewEvent {
+                task_id: Some(target_task.id.clone()),
+                project_id: target_task.project_id,
+                source: EventSource::Harness,
+                kind: EventKind::DecisionRequired,
+                payload: json!({
+                    "card_id": new_id(),
+                    "kind": "quota",
+                    "summary": format!("模拟告警：任务「{}」磁盘增量逼近上限，请拍板扩容或清理缓存。", target_task.title),
+                    "context_preview": "主要占用来源:\n  target/debug/deps/   940 MB\n  node_modules/.cache/ 112 MB",
+                    "actions": [
+                        { "id": "expand", "label": "批准 +1GB", "key": "Y", "style": "primary" },
+                        { "id": "clean", "label": "清理旧缓存并继续", "key": "E", "style": "" },
+                        { "id": "reject", "label": "拒绝并换方案", "key": "N", "style": "ghost" }
+                    ]
+                }),
+            }),
+            "error" | "failed" => self.append_event(NewEvent {
+                task_id: Some(target_task.id.clone()),
+                project_id: target_task.project_id,
+                source: EventSource::Harness,
+                kind: EventKind::Error,
+                payload: json!({
+                    "card_id": new_id(),
+                    "kind": "error",
+                    "summary": format!("模拟熔断：任务「{}」连续 3 次执行失败，已自动暂停。", target_task.title),
+                    "context_preview": "error[E0308]: mismatched types\n  --> src/webhook/queue.rs:84:12\nretry_count = 3/3 (circuit breaker tripped)",
+                    "actions": [
+                        { "id": "retry", "label": "重置计数并重试", "key": "Y", "style": "primary" },
+                        { "id": "reject", "label": "暂缓处理", "key": "N", "style": "ghost" }
+                    ]
+                }),
+            }),
+            "done" | "acceptance_ready" => self.append_event(NewEvent {
+                task_id: Some(target_task.id.clone()),
+                project_id: target_task.project_id,
+                source: EventSource::Coordinator,
+                kind: EventKind::AcceptanceReady,
+                payload: json!({
+                    "summary": "模拟完成：全部目标改动已应用并通过本地测试，等待你的静默验收（不会弹 Toast 打扰）。",
+                    "changed_files": [
+                        { "path": "src/simulated/patch.ts", "added": 24, "deleted": 6 }
+                    ],
+                    "disk_usage_bytes": target_task.disk_usage_bytes,
+                    "test_status": "passed",
+                    "test_label": "PASSED (12/12)",
+                    "diff_files": []
+                }),
+            }),
+            "checkpoint" => self.append_event(NewEvent {
+                task_id: Some(target_task.id.clone()),
+                project_id: target_task.project_id,
+                source: EventSource::Harness,
+                kind: EventKind::CheckpointCreated,
+                payload: json!({
+                    "checkpoint_id": new_id(),
+                    "label": "模拟快照锚点",
+                    "git_tree_oid": format!("tree:{}", &new_id()[24..30]),
+                    "session_anchor": "sess:opencode/sim",
+                    "changed_files_count": 2,
+                    "disk_delta_bytes": 12 * 1024 * 1024
+                }),
+            }),
+            _ => self.append_event(NewEvent {
+                task_id: Some(target_task.id.clone()),
+                project_id: target_task.project_id,
+                source: EventSource::AdapterOpencode,
+                kind: EventKind::ToolCallBatch,
+                payload: json!({
+                    "count": 4,
+                    "label": "04 TOOLS · 3.2s",
+                    "duration_ms": 3200,
+                    "summary": "read_file×2 · cargo check×2",
+                    "items": [
+                        { "tool": "read_file", "summary": "src/lib.rs", "status": "ok", "duration_ms": 8 },
+                        { "tool": "cargo check", "summary": "checked workspace", "status": "ok", "duration_ms": 3180 }
+                    ]
+                }),
+            }),
+        }
+    }
 }

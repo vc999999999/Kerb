@@ -6,13 +6,13 @@ import { harnessApi, openHarnessDnaModal } from "../api/harness";
 import { t } from "../i18n";
 import {
   appStore,
-  bootstrapApp,
   effectiveDispatchProject,
   isProjectLive,
   runningTasks,
   setActivePlan,
   setAppStore,
   toggleExpandCard,
+  upsertTask,
 } from "../store/appStore";
 import { buildDispatchMessage, SLASH_ITEMS } from "../utils/dispatch";
 import { createSquadSelection } from "./dna/createSquadSelection";
@@ -93,8 +93,8 @@ export function SquadCommandDeck() {
         setText("");
         setTpl(null);
         autoResize();
-        if (reply.tasks?.length && appStore.mode === "live") {
-          void bootstrapApp();
+        for (const task of reply.tasks ?? []) {
+          upsertTask(task);
         }
       } else {
         setText("");

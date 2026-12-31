@@ -8,10 +8,11 @@ use super::{
 };
 use crate::adapters::opencode_acp::AcpSpawnConfig;
 use crate::adapters::{
-    emit_quota_breach_card, resolve_named_binary, AdapterCapabilities, AdapterRunContext,
-    AgentAdapter, TurnOutcome,
+    emit_quota_breach_card, resolve_named_binary, AdapterRunContext, AgentAdapter, TurnOutcome,
 };
-use crate::protocol::{new_id, EventKind, EventSource, GlobalSettings, NewEvent};
+use crate::protocol::{
+    new_id, truncate_chars as truncate_cmd, EventKind, EventSource, GlobalSettings, NewEvent,
+};
 use crate::quota::{self, QuotaBreach};
 use crate::security::{sandbox, vault_guard};
 use serde_json::{json, Value};
@@ -27,15 +28,6 @@ pub struct CodexAdapter;
 impl AgentAdapter for CodexAdapter {
     fn kind(&self) -> &'static str {
         "codex"
-    }
-
-    fn capabilities(&self) -> AdapterCapabilities {
-        AdapterCapabilities {
-            adapter_kind: "codex".to_string(),
-            supports_acp: false,
-            supports_session_resume: true,
-            supports_permission_prompts: true,
-        }
     }
 
     fn probe_binary(&self, override_path: Option<&str>) -> Option<PathBuf> {
@@ -96,17 +88,6 @@ pub fn build_codex_spawn(
         args: wrapped_args,
         cwd: worktree_path,
         env,
-    }
-}
-
-fn truncate_cmd(s: &str, max_chars: usize) -> String {
-    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= max_chars {
-        one_line
-    } else {
-        let mut out: String = one_line.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
     }
 }
 
@@ -585,80 +566,41 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
             let can_accept = params["availableDecisions"]
                 .as_array()
                 .is_none_or(|a| a.iter().any(|x| x == "accept"));
-            let rule_key = risk.as_ref().map(|r| r.rule_key.as_str());
-            if let Some(pat) = risk
-                .as_ref()
-                .and_then(vault_guard::VaultRisk::dna_deny_pattern)
-            {
-                crate::harness::dna::increment_rule_hit(
-                    &store,
-                    &task.project_id,
-                    "guard_deny",
-                    pat,
-                );
-                publish(
-                    EventKind::StateChanged,
-                    json!({
-                        "to": "running",
-                        "stage": format!(
-                            "已按学习习惯拦截：{}",
-                            truncate_cmd(command.unwrap_or("受限操作"), 40)
-                        )
-                    }),
-                );
-                send(
-                    &mut stdin,
-                    json!({ "id": msg["id"], "result": { "decision": "decline" } }),
-                )
-                .await?;
-                last_activity = Instant::now();
-                continue;
-            }
-            let learned_allow_match = if risk.is_none() && !wants_escalation {
-                custom_vault.matches_learned_allow(command)
-            } else {
-                None
-            };
-            let task_granted = rule_key.is_some_and(|rk| {
-                vault_approvals.is_allowed(&task.id, rk)
-                    || store.has_task_permission_grant(&task.id, rk)
-            });
-            let auto_approve = can_accept
-                && (permission_policy == "bypass"
-                    || (permission_policy == "guardrail" && risk.is_none() && !wants_escalation)
-                    || learned_allow_match.is_some()
-                    || (task_granted && !wants_escalation));
-            if auto_approve {
-                if let Some(pat) = learned_allow_match {
-                    crate::harness::dna::increment_rule_hit(
-                        &store,
-                        &task.project_id,
-                        "guard_allow",
-                        &pat,
-                    );
+            match turn::evaluate_live_permission(
+                &store,
+                &hub,
+                &task,
+                EventSource::Other("adapter:codex".to_string()),
+                &custom_vault,
+                &vault_approvals,
+                &permission_policy,
+                risk.as_ref(),
+                command,
+                command.unwrap_or("工作区文件变更"),
+                wants_escalation,
+                can_accept,
+            ) {
+                turn::LivePermissionVerdict::AutoDeny => {
+                    send(
+                        &mut stdin,
+                        json!({ "id": msg["id"], "result": { "decision": "decline" } }),
+                    )
+                    .await?;
+                    last_activity = Instant::now();
+                    continue;
                 }
-                approved.insert(id.to_owned());
-                quota.restart_command(id, command.unwrap_or("file_change"));
-                publish(
-                    EventKind::StateChanged,
-                    json!({
-                        "to": "running",
-                        "stage": format!(
-                            "已自动放行：{}",
-                            truncate_cmd(command.unwrap_or("工作区文件变更"), 40)
-                        )
-                    }),
-                );
-                send(
-                    &mut stdin,
-                    json!({
-                        "id": msg["id"],
-                        "result": { "decision": "accept" }
-                    }),
-                )
-                .await?;
-                last_activity = Instant::now();
-                continue;
+                turn::LivePermissionVerdict::AutoAllow => {
+                    approved.insert(id.to_owned());
+                    quota.restart_command(id, command.unwrap_or("file_change"));
+                    send(
+                        &mut stdin,
+                        json!({ "id": msg["id"], "result": { "decision": "accept" } }),
+                    )
+                    .await?;
+                    last_activity = Instant::now();
+                    continue;
+                }
+                turn::LivePermissionVerdict::PromptUser => {}
             }
             let card = new_id();
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -697,11 +639,9 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
                 .lock()
                 .map_err(|_| "审批不可用")?
                 .remove(&card);
+            let rule_key = risk.as_ref().map(|r| r.rule_key.as_str());
             let Some(action) = decision? else {
-                return Ok(TurnOutcome {
-                    cancelled: true,
-                    ..Default::default()
-                });
+                return Ok(TurnOutcome::default());
             };
             let accept = action == "allow_once" || action == "allow_task";
             if action == "allow_task" {

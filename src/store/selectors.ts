@@ -5,6 +5,7 @@ import type {
   Task,
   TaskState,
 } from "../types/protocol";
+import { t } from "../i18n";
 import { formatHHMM } from "../utils/format";
 import { appStore } from "./state";
 
@@ -156,7 +157,10 @@ export function taskMilestones(taskId: string): TaskMilestone[] {
   const detail = appStore.taskDetails[taskId];
   const out: TaskMilestone[] = [];
   out.push({
-    label: task.branch_name !== "local" ? `Started on ${task.branch_name}` : "Started in workspace",
+    label:
+      task.branch_name !== "local"
+        ? t(`Started on ${task.branch_name}`, `在分支 ${task.branch_name} 启动`)
+        : t("Started in workspace", "在工作区启动"),
     time: formatHHMM(task.created_at),
     tone: "done",
   });
@@ -164,7 +168,10 @@ export function taskMilestones(taskId: string): TaskMilestone[] {
   if (detail && detail.checkpoints.length > 0) {
     const latestCp = detail.checkpoints[detail.checkpoints.length - 1];
     out.push({
-      label: `Snapshot #${detail.checkpoints.length} · ${latestCp.changed_files_count} files`,
+      label: t(
+        `Snapshot #${detail.checkpoints.length} · ${latestCp.changed_files_count} files`,
+        `快照 #${detail.checkpoints.length} · ${latestCp.changed_files_count} 个文件`,
+      ),
       time: formatHHMM(latestCp.created_at),
       tone: "done",
     });
@@ -174,7 +181,7 @@ export function taskMilestones(taskId: string): TaskMilestone[] {
     const conflicts = detail.events.filter((e) => e.kind === "conflict_detected");
     if (conflicts.length > 0) {
       out.push({
-        label: "Merge conflict detected",
+        label: t("Merge conflict detected", "检测到合并冲突"),
         time: formatHHMM(conflicts[conflicts.length - 1].timestamp),
         tone: "decision",
       });
@@ -184,18 +191,26 @@ export function taskMilestones(taskId: string): TaskMilestone[] {
   if (task.state === "blocked") {
     const lbl =
       task.blocked_kind === "quota"
-        ? "Disk quota exceeded"
+        ? t("Disk quota exceeded", "磁盘配额超限")
         : task.blocked_kind === "permission"
-          ? "Awaiting approval"
-          : "Awaiting decision";
+          ? t("Awaiting approval", "等待授权确认")
+          : t("Awaiting decision", "等待拍板");
     out.push({ label: lbl, time: formatHHMM(task.updated_at), tone: "decision" });
   } else if (task.state === "failed") {
-    out.push({ label: "Paused after error", time: formatHHMM(task.updated_at), tone: "decision" });
+    out.push({
+      label: t("Paused after error", "出错已暂停"),
+      time: formatHHMM(task.updated_at),
+      tone: "decision",
+    });
   } else if (task.state === "done") {
-    out.push({ label: "Ready to accept", time: formatHHMM(task.updated_at), tone: "ready" });
+    out.push({
+      label: t("Ready to accept", "待验收"),
+      time: formatHHMM(task.updated_at),
+      tone: "ready",
+    });
   } else if (taskGroup(task.state) === "running") {
     out.push({
-      label: task.stage || "Running in slot",
+      label: task.stage || t("Running in slot", "槽位执行中"),
       time: formatHHMM(task.updated_at),
       tone: "active",
     });

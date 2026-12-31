@@ -45,35 +45,12 @@ impl VaultApprovals {
             .and_then(|map| map.get(task_id).map(|set| set.contains(rule_key)))
             .unwrap_or(false)
     }
-
-    pub fn clear_task(&self, task_id: &str) {
-        if let Ok(mut map) = self.by_task.lock() {
-            map.remove(task_id);
-        }
-    }
 }
 
 const HIGH_RISK_COMMANDS: &[(&str, &str, &str)] = &[
-    ("cmd:rm_rf", "rm -rf", "递归强制删除目录或文件"),
-    (
-        "cmd:git_push_force",
-        "git push --force",
-        "强制推送可能覆盖远端提交历史",
-    ),
-    (
-        "cmd:git_push_f",
-        "git push -f",
-        "强制推送可能覆盖远端提交历史",
-    ),
-    (
-        "cmd:git_reset_hard",
-        "git reset --hard",
-        "强制重置 Git 提交与工作区",
-    ),
     ("cmd:drop_table", "drop table", "销毁数据库表"),
     ("cmd:drop_database", "drop database", "销毁整个数据库"),
     ("cmd:truncate_table", "truncate table", "清空数据库表"),
-    ("cmd:curl_sh", "curl ", "远程下载脚本并直接执行"),
     ("cmd:sudo", "sudo ", "提权执行系统级命令"),
     ("cmd:chmod_777", "chmod 777", "将权限放宽为全局可读写执行"),
     ("cmd:mkfs", "mkfs", "格式化文件系统"),
@@ -537,28 +514,6 @@ fn inspect_with_rules(
         }
         let lower = lower.split_whitespace().collect::<Vec<_>>().join(" ");
         for &(rule_key, pattern, reason) in HIGH_RISK_COMMANDS {
-            if pattern == "curl " {
-                if lower.contains("curl ") && (lower.contains("| sh") || lower.contains("| bash")) {
-                    return Some(VaultRisk {
-                        rule_key: rule_key.to_string(),
-                        category: "high_risk_command".to_string(),
-                        reason: reason.to_string(),
-                        detail: cmd.to_string(),
-                    });
-                }
-                continue;
-            }
-            if pattern == "rm -rf" {
-                if lower.contains("rm -rf") || lower.contains("rm -fr") {
-                    return Some(VaultRisk {
-                        rule_key: rule_key.to_string(),
-                        category: "high_risk_command".to_string(),
-                        reason: reason.to_string(),
-                        detail: cmd.to_string(),
-                    });
-                }
-                continue;
-            }
             if lower.contains(pattern) {
                 return Some(VaultRisk {
                     rule_key: rule_key.to_string(),

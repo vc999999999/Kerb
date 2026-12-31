@@ -48,7 +48,7 @@ const ICONS = {
   export: exportSvg,
 } as const;
 
-export type PhIconName = keyof typeof ICONS;
+type PhIconName = keyof typeof ICONS;
 
 export function PhIcon(props: {
   name: PhIconName;

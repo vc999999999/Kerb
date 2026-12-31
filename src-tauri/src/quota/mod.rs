@@ -36,14 +36,6 @@ impl Default for QuotaLimits {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuotaStatus {
-    pub disk_usage_bytes: i64,
-    pub disk_limit_bytes: i64,
-    pub consecutive_errors: i64,
-    pub exceeded: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaBreach {
     DiskLimitExceeded {
@@ -210,10 +202,6 @@ impl QuotaTracker {
             }
         }
         None
-    }
-
-    pub fn disk_limit_bytes(&self) -> i64 {
-        self.limits.disk_limit_bytes
     }
 }
 

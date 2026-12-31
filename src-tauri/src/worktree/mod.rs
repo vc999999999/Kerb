@@ -168,9 +168,18 @@ fn validate_branch(repo: &Path, branch: &str) -> Result<(), WorktreeError> {
     Ok(())
 }
 
-fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+pub(super) fn run_git_with_env(
+    repo_dir: &Path,
+    args: &[&str],
+    index_file: Option<&Path>,
+) -> Result<String, WorktreeError> {
     // Force LC_ALL=C (borrowed from herdr) so Git error messages are locale-independent.
-    let output = git_command(repo_dir).args(args).output()?;
+    let mut cmd = git_command(repo_dir);
+    cmd.args(args);
+    if let Some(idx) = index_file {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    let output = cmd.output()?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout)
             .trim_end()
@@ -186,6 +195,10 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
         format!("exit code {:?}", output.status.code())
     };
     Err(WorktreeError::Git(detail))
+}
+
+fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    run_git_with_env(repo_dir, args, None)
 }
 
 pub fn validate_git_repo(raw_path: &str) -> Result<RepoInfo, WorktreeError> {
@@ -502,8 +515,10 @@ pub fn create_worktree_with_setup(
             }
         };
         #[cfg(unix)]
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        if let Some(pid) = i32::try_from(child.id()).ok().filter(|&p| p > 1) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
         if result.is_err() {
             let _ = child.kill();
@@ -527,32 +542,7 @@ pub fn collect_worktree_diff(worktree_path: &Path) -> Result<WorktreeDiffSummary
 
     // Fast path (Section 7.1): isolated temporary GIT_INDEX_FILE captures both tracked
     // changes and untracked files in one pass without ever touching the real `.git/index`.
-    if let Ok(unified) = checkpoint::diff_working_tree_via_temp_index(worktree_path) {
-        if !unified.is_empty() {
-            for snap in parse_unified_diff(&unified) {
-                changed_files.push(ChangedFileStat {
-                    path: snap.path.clone(),
-                    added: snap.added,
-                    deleted: snap.deleted,
-                });
-                diff_files.push(snap);
-            }
-        }
-        let disk_usage_bytes = estimate_dir_bytes(worktree_path, 6);
-        return Ok(WorktreeDiffSummary {
-            changed_files,
-            diff_files,
-            disk_usage_bytes,
-        });
-    }
-
-    // Fallback for unborn repositories with no HEAD yet
-    // 1. Tracked file changes vs HEAD
-    let unified = run_git(
-        worktree_path,
-        &["diff", "HEAD", "--unified=3", "--no-color"],
-    )
-    .unwrap_or_default();
+    let unified = checkpoint::diff_working_tree_via_temp_index(worktree_path)?;
     if !unified.is_empty() {
         for snap in parse_unified_diff(&unified) {
             changed_files.push(ChangedFileStat {
@@ -562,100 +552,6 @@ pub fn collect_worktree_diff(worktree_path: &Path) -> Result<WorktreeDiffSummary
             });
             diff_files.push(snap);
         }
-    }
-
-    // 2. Untracked new files
-    let untracked = run_git(
-        worktree_path,
-        &["ls-files", "--others", "--exclude-standard"],
-    )
-    .unwrap_or_default();
-    for rel in untracked.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        if changed_files.iter().any(|c| c.path == rel) {
-            continue;
-        }
-        let full = worktree_path.join(rel);
-        if full.is_symlink()
-            || !full.is_file()
-            || !full
-                .canonicalize()
-                .is_ok_and(|p| p.starts_with(worktree_path))
-        {
-            continue;
-        }
-        let Ok(raw_bytes) = std::fs::read(&full) else {
-            changed_files.push(ChangedFileStat {
-                path: rel.to_string(),
-                added: 0,
-                deleted: 0,
-            });
-            continue;
-        };
-        if raw_bytes.contains(&0u8) {
-            changed_files.push(ChangedFileStat {
-                path: rel.to_string(),
-                added: 0,
-                deleted: 0,
-            });
-            diff_files.push(DiffFileSnapshot {
-                path: rel.to_string(),
-                added: 0,
-                deleted: 0,
-                lines: Vec::new(),
-                truncated: false,
-                omitted_lines: 0,
-                is_binary: true,
-            });
-            continue;
-        }
-        let Ok(content) = String::from_utf8(raw_bytes) else {
-            changed_files.push(ChangedFileStat {
-                path: rel.to_string(),
-                added: 0,
-                deleted: 0,
-            });
-            diff_files.push(DiffFileSnapshot {
-                path: rel.to_string(),
-                added: 0,
-                deleted: 0,
-                lines: Vec::new(),
-                truncated: false,
-                omitted_lines: 0,
-                is_binary: true,
-            });
-            continue;
-        };
-        let mut lines = Vec::new();
-        let mut added = 0i64;
-        let mut truncated = false;
-        let mut omitted_lines = 0usize;
-        for (idx, line) in content.lines().enumerate() {
-            added += 1;
-            if lines.len() < MAX_DIFF_LINES_PER_FILE {
-                lines.push(DiffLineItem {
-                    num: (idx + 1) as i64,
-                    kind: "add".to_string(),
-                    text: format!("+{}", line),
-                });
-            } else {
-                truncated = true;
-                omitted_lines += 1;
-            }
-        }
-        changed_files.push(ChangedFileStat {
-            path: rel.to_string(),
-            added,
-            deleted: 0,
-        });
-        diff_files.push(DiffFileSnapshot {
-            path: rel.to_string(),
-            added,
-            deleted: 0,
-            lines,
-            truncated,
-            omitted_lines,
-            is_binary: false,
-        });
     }
 
     let disk_usage_bytes = estimate_dir_bytes(worktree_path, 6);
@@ -1177,13 +1073,6 @@ pub fn clean_orphan_worktrees(worktree_root: &Path, active_paths: &[String]) -> 
         }
     }
     (removed, freed_bytes)
-}
-
-/// Prunes stale `.git/worktrees/*` administrative entries after orphan directory cleanup.
-pub fn prune_repo_worktrees(repo_root: &Path) {
-    if repo_root.is_dir() && repo_root.join(".git").exists() {
-        let _ = run_git(repo_root, &["worktree", "prune"]);
-    }
 }
 
 #[cfg(test)]

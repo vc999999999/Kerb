@@ -3,19 +3,8 @@
 //! actually hit friction (SQL full-scan guard, slow query, error recovery, or human correction)
 //! and later succeeded. Lessons promote directly into Memory or custom Vault/Data Guard rules.
 
-use crate::protocol::{EventKind, ExperienceSuggestion, HarnessEvent};
+use crate::protocol::{truncate_chars as one_line, EventKind, ExperienceSuggestion, HarnessEvent};
 use crate::store::EventStore;
-
-fn one_line(s: &str, max_chars: usize) -> String {
-    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= max_chars {
-        flat
-    } else {
-        let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
 
 /// Extracts a primary table identifier following `FROM ` in a SQL command string.
 pub fn extract_sql_table(cmd: &str) -> Option<String> {

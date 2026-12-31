@@ -1,9 +1,9 @@
+import { TaskMetaBar } from "./TaskMetaBar";
 import { TaskActions } from "./TaskActions";
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   getLatestConflictFiles,
   getUnresolvedDecision,
-  projectName,
   replyCustomToDecision,
   resolveDecision,
   retryFailedTask,
@@ -12,7 +12,6 @@ import {
 import { t } from "../../i18n";
 import type { DecisionAction, Task } from "../../types/protocol";
 import { formatMB } from "../../utils/format";
-import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
 import { PhIcon } from "../ui/PhIcon";
 
@@ -71,7 +70,7 @@ function previewLines(raw: string): string {
     .join("\n");
 }
 
-export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
+export function DecisionFocusCard(props: { task: Task }) {
   const [customReply, setCustomReply] = createSignal("");
   const [sending, setSending] = createSignal(false);
   const [busyActionId, setBusyActionId] = createSignal<string | null>(null);
@@ -163,33 +162,24 @@ export function DecisionFocusCard(props: { task: Task; embedded?: boolean }) {
   };
 
   return (
-    <article class={`focus-card decision ${isQuota() ? "quota" : ""} ${props.embedded ? "embedded" : ""}`}>
-      <div class="focus-card-top">
-        <span class={`focus-tag ${isQuota() ? "quota" : "decision"}`}>
-          <span class={`pill-dot ${isQuota() ? "quota" : "decision"}`} />
-          <span>{badgeLabel(kind(), hasConflict())}</span>
-        </span>
-        <span class="focus-meta-right">
-          <span class="meta-agent">
-            <AgentIcon kind={props.task.adapter_kind} size={12} />
-            <span>{agentDisplayName(props.task.adapter_kind)}</span>
+    <article class={`focus-card decision ${isQuota() ? "quota" : ""} embedded`}>
+      <TaskMetaBar
+        task={props.task}
+        leading={
+          <span class={`focus-tag ${isQuota() ? "quota" : "decision"}`}>
+            <span class={`pill-dot ${isQuota() ? "quota" : "decision"}`} />
+            <span>{badgeLabel(kind(), hasConflict())}</span>
           </span>
-          <span>·</span>
-          <span>{projectName(props.task.project_id)}</span>
-          <Show when={props.task.branch_name !== "local"}>
+        }
+        trailing={
+          <>
             <span>·</span>
-            <span class="mono">{props.task.branch_name}</span>
-          </Show>
-          <span>·</span>
-          <span class="mono">
-            {formatMB(props.task.disk_usage_bytes)} / {formatMB(props.task.quota_disk_limit_bytes)}
-          </span>
-        </span>
-      </div>
-
-      <Show when={!props.embedded}>
-        <h2 class="focus-card-title">{props.task.title}</h2>
-      </Show>
+            <span class="mono">
+              {formatMB(props.task.disk_usage_bytes)} / {formatMB(props.task.quota_disk_limit_bytes)}
+            </span>
+          </>
+        }
+      />
 
       <p class="focus-card-summary">
         {decision()?.summary ??

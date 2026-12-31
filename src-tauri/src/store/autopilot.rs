@@ -3,6 +3,9 @@ use super::{EventStore, StoreError};
 use crate::protocol::{new_id, now_rfc3339, Autopilot, AutopilotCreateInput};
 use rusqlite::{params, Connection, Row};
 
+const AUTOPILOT_COLS: &str = "id, project_id, name, prompt, adapter_override, precheck_command, \
+    last_precheck_status, interval_minutes, enabled, last_run_at, next_run_at, last_task_id, created_at";
+
 fn row_to_autopilot(row: &Row<'_>) -> rusqlite::Result<Autopilot> {
     Ok(Autopilot {
         id: row.get(0)?,
@@ -36,12 +39,8 @@ fn autopilot_interval(conn: &Connection, id: &str) -> Result<i64, StoreError> {
 impl EventStore {
     pub fn list_autopilots(&self) -> Result<Vec<Autopilot>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, name, prompt, adapter_override, precheck_command,
-                    last_precheck_status, interval_minutes, enabled, last_run_at,
-                    next_run_at, last_task_id, created_at
-             FROM autopilots ORDER BY created_at DESC",
-        )?;
+        let sql = format!("SELECT {AUTOPILOT_COLS} FROM autopilots ORDER BY created_at DESC");
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], row_to_autopilot)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -50,18 +49,12 @@ impl EventStore {
 
     pub fn get_autopilot(&self, id: &str) -> Result<Autopilot, StoreError> {
         let conn = self.conn();
-        conn.query_row(
-            "SELECT id, project_id, name, prompt, adapter_override, precheck_command,
-                    last_precheck_status, interval_minutes, enabled, last_run_at,
-                    next_run_at, last_task_id, created_at
-             FROM autopilots WHERE id = ?1",
-            params![id],
-            row_to_autopilot,
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound(format!("autopilot {id}")),
-            other => StoreError::Sql(other),
-        })
+        let sql = format!("SELECT {AUTOPILOT_COLS} FROM autopilots WHERE id = ?1");
+        conn.query_row(&sql, params![id], row_to_autopilot)
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound(format!("autopilot {id}")),
+                other => StoreError::Sql(other),
+            })
     }
 
     pub fn create_autopilot(&self, input: &AutopilotCreateInput) -> Result<Autopilot, StoreError> {
@@ -143,18 +136,37 @@ impl EventStore {
     pub fn list_due_autopilots(&self) -> Result<Vec<Autopilot>, StoreError> {
         let now = now_rfc3339();
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, name, prompt, adapter_override, precheck_command,
-                    last_precheck_status, interval_minutes, enabled, last_run_at,
-                    next_run_at, last_task_id, created_at
-             FROM autopilots
+        let sql = format!(
+            "SELECT {AUTOPILOT_COLS} FROM autopilots
              WHERE enabled = 1 AND next_run_at <= ?1
-             ORDER BY next_run_at ASC",
-        )?;
+             ORDER BY next_run_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![now], row_to_autopilot)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    fn advance_autopilot(
+        &self,
+        id: &str,
+        task_id: Option<&str>,
+        precheck_status: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn();
+        let interval = autopilot_interval(&conn, id)?;
+        let now = chrono::Utc::now();
+        let next = (now + chrono::Duration::minutes(interval.max(5))).to_rfc3339();
+        conn.execute(
+            "UPDATE autopilots
+             SET last_run_at = ?2, next_run_at = ?3,
+                 last_task_id = COALESCE(?4, last_task_id),
+                 last_precheck_status = ?5
+             WHERE id = ?1",
+            params![id, now.to_rfc3339(), next, task_id, precheck_status],
+        )?;
+        Ok(())
     }
 
     pub fn mark_autopilot_dispatched(
@@ -163,26 +175,10 @@ impl EventStore {
         task_id: &str,
         precheck_status: Option<&str>,
     ) -> Result<(), StoreError> {
-        let conn = self.conn();
-        let interval = autopilot_interval(&conn, id)?;
-        let now = chrono::Utc::now();
-        let next = (now + chrono::Duration::minutes(interval.max(5))).to_rfc3339();
-        conn.execute(
-            "UPDATE autopilots SET last_run_at = ?2, next_run_at = ?3, last_task_id = ?4, last_precheck_status = ?5 WHERE id = ?1",
-            params![id, now.to_rfc3339(), next, task_id, precheck_status],
-        )?;
-        Ok(())
+        self.advance_autopilot(id, Some(task_id), precheck_status)
     }
 
     pub fn mark_autopilot_precheck_passed(&self, id: &str) -> Result<(), StoreError> {
-        let conn = self.conn();
-        let interval = autopilot_interval(&conn, id)?;
-        let now = chrono::Utc::now();
-        let next = (now + chrono::Duration::minutes(interval.max(5))).to_rfc3339();
-        conn.execute(
-            "UPDATE autopilots SET last_run_at = ?2, next_run_at = ?3, last_precheck_status = 'passed_0_token' WHERE id = ?1",
-            params![id, now.to_rfc3339(), next],
-        )?;
-        Ok(())
+        self.advance_autopilot(id, None, Some("passed_0_token"))
     }
 }

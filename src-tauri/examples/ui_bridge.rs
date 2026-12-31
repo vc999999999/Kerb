@@ -1,7 +1,7 @@
 //! Line-oriented test transport. No network listener, production DB or real agent.
 use kerb_lib::{
     adapters::runtime::RuntimeManager,
-    commands::{self, AppState},
+    commands::AppState,
     event_hub::EventHub,
     store::EventStore,
 };
@@ -27,48 +27,7 @@ fn main() {
     let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
     let app = mock_builder()
         .manage(AppState::new(store, hub, runtime))
-        .invoke_handler(tauri::generate_handler![
-            commands::get_bootstrap_state,
-            commands::get_runtime_status,
-            commands::get_all_runtime_statuses,
-            commands::update_global_settings,
-            commands::get_task_detail,
-            commands::ack_task_alert,
-            commands::toggle_task_mute,
-            commands::simulate_event,
-            commands::send_coordinator_message,
-            commands::resolve_decision,
-            commands::steer_task,
-            commands::steer_task_sampling,
-            commands::list_autopilots,
-            commands::create_autopilot,
-            commands::toggle_autopilot,
-            commands::delete_autopilot,
-            commands::run_autopilot_now,
-            commands::add_project,
-            commands::quick_init_workspace,
-            commands::remove_project,
-            commands::get_task_live_diff,
-            commands::scan_orphan_worktrees,
-            commands::get_merge_safety,
-            commands::merge_task,
-            commands::retry_task,
-            commands::confirm_dispatch_plan,
-            commands::cancel_task,
-            commands::open_task_workspace,
-            commands::save_review_comment,
-            commands::submit_review_comments,
-            commands::archive_task,
-            commands::delete_task,
-            commands::list_memories,
-            commands::create_memory,
-            commands::update_memory,
-            commands::archive_memory,
-            commands::list_memory_archive,
-            commands::restore_memory,
-            commands::run_memory_sleep,
-            commands::add_project_sql_guard
-        ])
+        .invoke_handler(kerb_lib::kerb_invoke_handler!())
         .build(mock_context(noop_assets()))
         .unwrap();
     let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())

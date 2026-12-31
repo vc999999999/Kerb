@@ -2,27 +2,19 @@
 //! Maps tool_use/tool_result/result stream events onto Kerb's unified HarnessEvent bus
 //! with Shadow Checkpoints, QuotaTracker circuit breakers, and Vault Guard risk interception.
 
-use super::{
-    emit_event, process,
-    turn::{self, SessionAnchor},
+use super::turn::{
+    self, run_tool_paths, StreamLineResult, StreamRunSpec, StreamToolFinish, StreamToolStart,
+    ToolBatch,
 };
 use crate::adapters::opencode_acp::AcpSpawnConfig;
-use crate::adapters::{
-    emit_quota_breach_card, resolve_named_binary, AdapterCapabilities, AdapterRunContext,
-    AgentAdapter, TurnOutcome,
-};
+use crate::adapters::{resolve_named_binary, AdapterRunContext, AgentAdapter, TurnOutcome};
 use crate::event_hub::EventHub;
-use crate::protocol::{new_id, EventKind, EventSource, GlobalSettings, NewEvent, Task};
-use crate::quota::{self, QuotaBreach};
+use crate::protocol::{GlobalSettings, Task};
 use crate::security::{sandbox, vault_guard};
 use crate::store::EventStore;
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use serde_json::Value;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 pub struct ClaudeCodeAdapter;
@@ -31,15 +23,6 @@ pub struct ClaudeCodeAdapter;
 impl AgentAdapter for ClaudeCodeAdapter {
     fn kind(&self) -> &'static str {
         "claude_code"
-    }
-
-    fn capabilities(&self) -> AdapterCapabilities {
-        AdapterCapabilities {
-            adapter_kind: "claude_code".to_string(),
-            supports_acp: false,
-            supports_session_resume: true,
-            supports_permission_prompts: true,
-        }
     }
 
     fn probe_binary(&self, override_path: Option<&str>) -> Option<PathBuf> {
@@ -148,67 +131,6 @@ pub fn build_claude_spawn(
     }
 }
 
-fn emit_guard_card(store: &EventStore, hub: &EventHub, task: &Task, risk: &vault_guard::VaultRisk) {
-    let is_data_guard = risk.category == "data_guard";
-    let summary = format!(
-        "已尝试中止，操作可能已经执行，请先核对结果。{}",
-        risk.reason
-    );
-    let actions = if is_data_guard {
-        json!([
-            { "id": "sample_rewrite", "label": "已核对，改分区抽样", "key": "Y", "style": "primary" },
-            { "id": "abort", "label": "停止", "key": "N", "style": "ghost" }
-        ])
-    } else {
-        json!([
-            { "id": "reject", "label": "拒绝并换方案", "key": "Y", "style": "primary" },
-            { "id": "abort", "label": "停止", "key": "N", "style": "ghost" }
-        ])
-    };
-    emit_event(
-        store,
-        hub,
-        NewEvent {
-            task_id: Some(task.id.clone()),
-            project_id: task.project_id.clone(),
-            source: EventSource::Harness,
-            kind: EventKind::DecisionRequired,
-            payload: json!({
-                "card_id": new_id(),
-                "kind": "permission",
-                "vault_rule": risk.rule_key,
-                "summary": summary,
-                "context_preview": risk.detail,
-                "actions": actions
-            }),
-        },
-    );
-}
-
-pub async fn run_claude_turn(
-    task: Task,
-    spawn: AcpSpawnConfig,
-    store: Arc<EventStore>,
-    hub: Arc<EventHub>,
-    vault_approvals: Arc<vault_guard::VaultApprovals>,
-    sampling: super::runtime::Sampling,
-    cancel_rx: mpsc::Receiver<()>,
-) -> Result<(), String> {
-    run_claude_turn_with_gate(
-        task,
-        spawn,
-        store,
-        hub,
-        vault_approvals,
-        sampling,
-        cancel_rx,
-        0,
-        0,
-    )
-    .await?;
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_claude_turn_with_gate(
     task: Task,
@@ -217,372 +139,146 @@ pub async fn run_claude_turn_with_gate(
     hub: Arc<EventHub>,
     vault_approvals: Arc<vault_guard::VaultApprovals>,
     sampling: super::runtime::Sampling,
-    mut cancel_rx: mpsc::Receiver<()>,
+    cancel_rx: mpsc::Receiver<()>,
     verify_rework_remaining: u8,
     verify_rework_round: u8,
 ) -> Result<TurnOutcome, String> {
-    turn::capture_checkpoint(
-        &store,
-        &hub,
-        &task,
-        &spawn.cwd,
-        "开始修改前",
-        SessionAnchor::Current,
-    );
-
-    let mut quota = turn::quota_tracker(&task, &spawn.cwd);
-
-    let mut child = turn::spawn_cli(
-        &store,
-        &hub,
-        &task,
-        &spawn,
-        Stdio::null(),
-        "启动 Claude Code 子进程失败",
-    )?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("failed to capture claude stdout")?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or("failed to capture claude stderr")?;
-
-    let stderr_tail = process::capture_stderr(stderr);
-
-    let mut lines = BufReader::new(stdout).lines();
-    let mut saw_result = false;
-    let custom_vault = crate::security::vault_guard::GuardRules::load(&store, &task.project_id)?;
-    let mut tool_items: Vec<Value> = Vec::new();
-    let mut assistant_text = String::new();
-    let mut last_emitted_text = String::new();
-    let mut batch_index: usize = 0;
-    let mut started_cmds: HashMap<String, Instant> = HashMap::new();
-    let mut halted_by_guard = false;
-    let mut result_is_error = false;
-    let mut error_breach: Option<QuotaBreach> = None;
-    let fast_disk_poll = task.quota_disk_limit_bytes < 10 * 1024 * 1024;
-    let soft_slow_secs =
-        quota::soft_slow_limit_secs(task.task_template.as_deref(), task.quota_timeout_secs);
-    let mut monitor_tick = tokio::time::interval(std::time::Duration::from_millis(500));
-    monitor_tick.tick().await;
-    let mut tick_count: u64 = 0;
-
-    let flush_batch =
-        |items: &mut Vec<Value>| turn::ToolBatch::Claude.flush(&store, &hub, &task, items);
-
-    loop {
-        let next = tokio::select! {
-            line = lines.next_line() => line,
-            _ = monitor_tick.tick() => {
-                tick_count += 1;
-                if let Some(b) = quota.check_timeout() {
-                    error_breach = Some(b);
-                    let _ = child.kill().await;
-                    break;
-                }
-                if let Some((call_id, tool_label, elapsed_secs)) =
-                    quota.check_slow_command(soft_slow_secs)
-                {
-                    emit_event(
-                        &store,
-                        &hub,
-                        NewEvent {
-                            task_id: Some(task.id.clone()),
-                            project_id: task.project_id.clone(),
-                            source: EventSource::Harness,
-                            kind: EventKind::QuotaWarning,
-                            payload: json!({
-                                "kind": "slow_query",
-                                "sampling_token": sampling.arm(&call_id),
-                                "call_id": call_id,
-                                "tool": tool_label,
-                                "elapsed_secs": elapsed_secs,
-                                "soft_limit_secs": soft_slow_secs,
-                                "summary": format!(
-                                    "当前查询已耗时 {elapsed_secs}s 尚未返回（{tool_label}），可能正在扫全表。可继续等待，或一键改抽样重跑。"
-                                )
-                            }),
-                        },
-                    );
-                    emit_event(
-                        &store,
-                        &hub,
-                        NewEvent {
-                            task_id: Some(task.id.clone()),
-                            project_id: task.project_id.clone(),
-                            source: EventSource::Harness,
-                            kind: EventKind::StateChanged,
-                            payload: json!({
-                                "to": "running",
-                                "stage": format!("慢查询预警 ({elapsed_secs}s) · 可改抽样")
-                            }),
-                        },
-                    );
-                }
-                if fast_disk_poll || tick_count % 4 == 0 {
-                    if let Some(b) = quota.check_disk_delta(&spawn.cwd) {
-                        error_breach = Some(b);
-                        let _ = child.kill().await;
-                        break;
-                    }
-                }
-                continue;
-            }
-            _ = cancel_rx.recv() => {
-                #[cfg(unix)]
-                child.terminate(libc::SIGINT).await;
-                #[cfg(not(unix))]
-                let _ = child.kill().await;
-                flush_batch(&mut tool_items);
-                return Ok(TurnOutcome::default());
-            }
-        };
-
-        let Some(raw) = next.map_err(|e| format!("读取 CLI 输出失败: {e}"))? else {
-            break;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        if let Some(sid) = msg.get("session_id").and_then(Value::as_str) {
-            let _ = store.set_task_session_id(&task.id, sid);
-        }
-
-        match msg.get("type").and_then(Value::as_str).unwrap_or("") {
-            "assistant" => {
-                if let Some(contents) = msg
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_array)
-                {
-                    for block in contents {
-                        match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                            "text" => {
-                                if let Some(t) = block.get("text").and_then(Value::as_str) {
-                                    let trimmed_text = t.trim();
-                                    if !trimmed_text.is_empty() && trimmed_text != last_emitted_text
-                                    {
-                                        flush_batch(&mut tool_items);
-                                        batch_index += 1;
-                                        last_emitted_text = trimmed_text.to_string();
-                                        assistant_text = trimmed_text.to_string();
-                                        emit_event(
-                                            &store,
-                                            &hub,
-                                            NewEvent {
-                                                task_id: Some(task.id.clone()),
-                                                project_id: task.project_id.clone(),
-                                                source: EventSource::Other(
-                                                    "adapter:claude_code".to_string(),
-                                                ),
-                                                kind: EventKind::Message,
-                                                payload: json!({
-                                                    "role": "bot",
-                                                    "text": trimmed_text,
-                                                    "progressive": true,
-                                                    "batch_index": batch_index
-                                                }),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            "tool_use" => {
-                                let name =
-                                    block.get("name").and_then(Value::as_str).unwrap_or("tool");
-                                let input = block.get("input").cloned().unwrap_or(Value::Null);
-                                let call_id =
-                                    block.get("id").and_then(Value::as_str).unwrap_or(name);
-                                let cmd_text = input.get("command").and_then(Value::as_str);
-                                let mut paths = Vec::new();
-                                for key in ["file_path", "path", "filePath"] {
-                                    if let Some(p) = input.get(key).and_then(Value::as_str) {
-                                        paths.push(p.to_string());
-                                    }
-                                }
-
-                                // Vault / Data Guard check before allowing risky tool calls
-                                let bypass_guard = store
-                                    .get_global_settings()
-                                    .permission_policy
-                                    .eq_ignore_ascii_case("bypass");
-                                if !bypass_guard {
-                                    if let Some(risk) =
-                                        custom_vault.inspect(name, cmd_text, &paths, &spawn.cwd)
-                                    {
-                                        let approved = vault_approvals
-                                            .is_allowed(&task.id, &risk.rule_key)
-                                            || store.has_task_permission_grant(
-                                                &task.id,
-                                                &risk.rule_key,
-                                            );
-                                        if !approved {
-                                            flush_batch(&mut tool_items);
-                                            let _ = child.kill().await;
-                                            emit_guard_card(&store, &hub, &task, &risk);
-                                            halted_by_guard = true;
-                                            break;
-                                        }
-                                    }
-                                }
-
-                                started_cmds.insert(call_id.to_string(), Instant::now());
-                                quota.on_command_start(call_id, cmd_text.unwrap_or(name));
-                                tool_items.push(json!({
-                                    "tool": name,
-                                    "summary": cmd_text.or_else(|| paths.first().map(|s| s.as_str())).unwrap_or(name),
-                                    "status": "ok"
-                                }));
-                                if tool_items.len() >= 3 {
-                                    flush_batch(&mut tool_items);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if halted_by_guard {
-                    break;
-                }
-            }
-            "user" => {
-                if let Some(contents) = msg
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_array)
-                {
-                    for block in contents {
-                        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                            let is_err = block
-                                .get("is_error")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let call_id = block
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool");
-                            if let Some(token) = sampling.finish(call_id) {
-                                emit_event(
-                                    &store,
-                                    &hub,
-                                    NewEvent {
-                                        task_id: Some(task.id.clone()),
-                                        project_id: task.project_id.clone(),
-                                        source: EventSource::Harness,
-                                        kind: EventKind::StateChanged,
-                                        payload: json!({ "sampling_finished": token }),
-                                    },
-                                );
-                            }
-                            let _duration_ms = started_cmds
-                                .remove(call_id)
-                                .map(|t| t.elapsed().as_millis() as i64)
-                                .unwrap_or(0);
-                            let detail = block.get("content").and_then(Value::as_str).unwrap_or("");
-                            if let Some(b) =
-                                quota.on_tool_finish(call_id, "claude_tool", is_err, detail)
-                            {
-                                error_breach = Some(b);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if error_breach.is_some() {
-                    let _ = child.kill().await;
-                    break;
-                }
-            }
-            "result" => {
-                saw_result = true;
-                let is_err_flag = msg
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let err_subtype = msg
-                    .get("subtype")
-                    .and_then(Value::as_str)
-                    .map(|s| s.starts_with("error"))
-                    .unwrap_or(false);
-                if is_err_flag || err_subtype {
-                    result_is_error = true;
-                }
-                if let Some(res_text) = msg.get("result").and_then(Value::as_str) {
-                    if !res_text.trim().is_empty() {
-                        assistant_text = res_text.to_string();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    flush_batch(&mut tool_items);
-
-    if halted_by_guard {
-        return Ok(TurnOutcome::default());
-    }
-    if let Some(breach) = error_breach {
-        emit_quota_breach_card(&store, &hub, &task, breach);
-        return Ok(TurnOutcome::default());
-    }
-
-    let Some(status) = child.finish_after_eof(&mut cancel_rx).await? else {
-        return Ok(TurnOutcome::default());
+    let spec = StreamRunSpec {
+        name: "Claude Code",
+        batch: ToolBatch::Claude,
+        spawn_error: "启动 Claude Code 子进程失败",
+        exit_error: "Claude Code 异常退出。",
+        result_error: "Claude Code 执行返回错误。",
+        source: "adapter:claude_code",
+        sigint_on_cancel: true,
+        slow_query_warnings: true,
+        require_result_event: true,
+        return_err_on_failure: true,
     };
-    let ok = status.success() && !result_is_error;
-    if ok && !saw_result {
-        return Err("Claude Code 输出提前结束，未收到明确完成结果".into());
-    }
-    if ok {
-        turn::capture_checkpoint(
-            &store,
-            &hub,
-            &task,
-            &spawn.cwd,
-            "本轮修改完成",
-            SessionAnchor::Current,
-        );
 
-        crate::harness::verify_gate::complete_turn_or_rework(
-            &store,
-            &hub,
-            &task,
-            &spawn.cwd,
-            &assistant_text,
-            verify_rework_remaining,
-            verify_rework_round,
-        )
-        .await
-    } else {
-        let headline = if result_is_error {
-            "Claude Code 执行返回错误。"
-        } else {
-            "Claude Code 异常退出。"
-        };
-        Err(turn::report_failure(
-            &store,
-            &hub,
-            &task,
-            headline,
-            &stderr_tail,
-            &assistant_text,
-        ))
-    }
+    turn::run_stream_turn(
+        spec,
+        task,
+        spawn,
+        store,
+        hub,
+        vault_approvals,
+        sampling,
+        cancel_rx,
+        verify_rework_remaining,
+        verify_rework_round,
+        |msg, actions| {
+            if let Some(sid) = msg.get("session_id").and_then(Value::as_str) {
+                actions.persist_session_id(sid);
+            }
+            match msg.get("type").and_then(Value::as_str).unwrap_or("") {
+                "assistant" => {
+                    if let Some(contents) = msg
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    {
+                        for block in contents {
+                            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "text" => {
+                                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                        actions.emit_assistant_message(text);
+                                    }
+                                }
+                                "tool_use" => {
+                                    let name = block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool");
+                                    let input =
+                                        block.get("input").cloned().unwrap_or(Value::Null);
+                                    let call_id = block
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(name);
+                                    let command = input
+                                        .get("command")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                    let paths =
+                                        run_tool_paths(&input, &["file_path", "path", "filePath"]);
+                                    if let Some(risk) = actions.handle_tool_start(StreamToolStart {
+                                        name: name.to_string(),
+                                        call_id: call_id.to_string(),
+                                        command,
+                                        paths,
+                                        record_batch: true,
+                                    }) {
+                                        return StreamLineResult::HaltedByGuard(risk);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "user" => {
+                    if let Some(contents) = msg
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    {
+                        for block in contents {
+                            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                let is_error = block
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let call_id = block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool");
+                                let detail =
+                                    block.get("content").and_then(Value::as_str).unwrap_or("");
+                                if let Some(breach) = actions.handle_tool_finish(StreamToolFinish {
+                                    call_id: call_id.to_string(),
+                                    tool_label: "claude_tool",
+                                    is_error,
+                                    detail: detail.to_string(),
+                                }) {
+                                    return StreamLineResult::QuotaBreached(breach);
+                                }
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    actions.state.saw_result = true;
+                    let is_err_flag = msg
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let err_subtype = msg
+                        .get("subtype")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("error"));
+                    if is_err_flag || err_subtype {
+                        actions.state.result_is_error = true;
+                    }
+                    if let Some(res_text) = msg.get("result").and_then(Value::as_str) {
+                        if !res_text.trim().is_empty() {
+                            actions.state.assistant_text = res_text.to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            StreamLineResult::Continue
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::adapters::runtime::RuntimeManager;
-    use crate::protocol::TaskState;
+    use crate::protocol::{new_id, EventKind, TaskState};
     use crate::quota::DEFAULT_DISK_LIMIT_BYTES;
     use crate::worktree;
     use std::process::Command as StdCommand;

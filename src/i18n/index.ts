@@ -34,10 +34,6 @@ export function setLocale(next: Locale): void {
   }
 }
 
-export function toggleLocale(): void {
-  setLocale(locale() === "zh" ? "en" : "zh");
-}
-
 export function t(en: string, zh: string): string {
   return locale() === "zh" ? zh : en;
 }

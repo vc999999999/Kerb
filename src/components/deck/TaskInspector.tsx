@@ -43,21 +43,9 @@ function capsuleTitle(item: CapsuleItem): string {
   return item.kind === "plan" ? item.plan.original_prompt : item.task.title;
 }
 
-function InspectorCard({ item }: { item: CapsuleItem }) {
-  switch (item.kind) {
-    case "decision":
-      return <DecisionFocusCard task={item.task} embedded />;
-    case "plan":
-      return <PlanFocusCard projectId={item.projectId} plan={item.plan} embedded />;
-    case "acceptance":
-      return <AcceptanceFocusCard task={item.task} embedded />;
-    case "running":
-      return <RunningFocusCard task={item.task} embedded />;
-  }
-}
-
-// The parent keys the inspector by capsule, remounting it when the selection changes.
-export function TaskInspector({ item }: { item: CapsuleItem }) {
+// Parent keys by capsule identity (`kind:id`); read `props.item` reactively so background
+// HarnessEvents update state in-place without unmounting inputs or dropping focus.
+export function TaskInspector(props: { item: CapsuleItem; now: number }) {
   const activeIndexText = createMemo(() => {
     const list = allCapsules();
     const cur = appStore.expandedCardId;
@@ -66,8 +54,9 @@ export function TaskInspector({ item }: { item: CapsuleItem }) {
     return `${idx + 1} / ${list.length}`;
   });
 
-  const milestones = () =>
-    item.kind === "plan"
+  const milestones = createMemo(() => {
+    const item = props.item;
+    return item.kind === "plan"
       ? [
           {
             label: t(
@@ -84,19 +73,20 @@ export function TaskInspector({ item }: { item: CapsuleItem }) {
           },
         ]
       : taskMilestones(item.task.id);
+  });
 
   return (
-    <div class="inspector-active capsule-body" data-color={capsuleTone(item)}>
+    <div class="inspector-active capsule-body" data-color={capsuleTone(props.item)}>
       <div class="inspector-head">
         <div class="inspector-title-block">
           <div class="inspector-eyebrow mono">
             <span class="inspector-status-dot" aria-hidden="true" />
-            <span>{capsuleKindMeta(item)}</span>
+            <span>{capsuleKindMeta(props.item)}</span>
             <Show when={activeIndexText()}>
               <span>· {activeIndexText()}</span>
             </Show>
           </div>
-          <h2 class="inspector-title">{capsuleTitle(item)}</h2>
+          <h2 class="inspector-title">{capsuleTitle(props.item)}</h2>
         </div>
         <div class="inspector-nav">
           <button
@@ -142,7 +132,28 @@ export function TaskInspector({ item }: { item: CapsuleItem }) {
       </div>
 
       <div class="inspector-sheet">
-        <InspectorCard item={item} />
+        <Show when={props.item.kind === "decision" && props.item}>
+          {(it) => (
+            <DecisionFocusCard task={(it() as Extract<CapsuleItem, { kind: "decision" }>).task} />
+          )}
+        </Show>
+        <Show when={props.item.kind === "plan" && props.item}>
+          {(it) => {
+            const p = () => it() as Extract<CapsuleItem, { kind: "plan" }>;
+            return <PlanFocusCard projectId={p().projectId} plan={p().plan} />;
+          }}
+        </Show>
+        <Show when={props.item.kind === "acceptance" && props.item}>
+          {(it) => <AcceptanceFocusCard task={(it() as Extract<CapsuleItem, { kind: "acceptance" }>).task} />}
+        </Show>
+        <Show when={props.item.kind === "running" && props.item}>
+          {(it) => (
+            <RunningFocusCard
+              task={(it() as Extract<CapsuleItem, { kind: "running" }>).task}
+              now={props.now}
+            />
+          )}
+        </Show>
       </div>
     </div>
   );

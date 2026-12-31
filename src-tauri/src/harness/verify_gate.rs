@@ -6,9 +6,7 @@ use super::{dna, policy, store as dna_store};
 use crate::adapters::TurnOutcome;
 use crate::coordinator;
 use crate::event_hub::EventHub;
-use crate::protocol::{
-    EventKind, EventSource, HubEnvelope, NewEvent, ProbeResult, Task, VerifyGateReport,
-};
+use crate::protocol::{EventKind, EventSource, NewEvent, ProbeResult, Task, VerifyGateReport};
 use crate::store::EventStore;
 use crate::worktree;
 use serde_json::{json, Value};
@@ -41,14 +39,32 @@ pub async fn run_shell_probe(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    let output = tokio::time::timeout(
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("校验命令启动失败: {e}"))?;
+    #[cfg(unix)]
+    let pgid = child.id().and_then(|id| i32::try_from(id).ok()).filter(|&p| p > 1);
+
+    let output = match tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs.clamp(5, 300)),
-        cmd.output(),
+        child.wait_with_output(),
     )
     .await
-    .map_err(|_| format!("校验命令执行超时 ({timeout_secs}s)"))?
-    .map_err(|e| format!("校验命令启动失败: {e}"))?;
+    {
+        Ok(res) => res.map_err(|e| format!("校验命令执行失败: {e}"))?,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = pgid {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            return Err(format!("校验命令执行超时 ({timeout_secs}s)"));
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -85,19 +101,17 @@ pub fn project_verify_max_rework(store: &EventStore, project_id: &str) -> u8 {
 }
 
 fn emit_stage(store: &EventStore, hub: &EventHub, task: &Task, stage: &str) {
-    if let Ok((ev, updated)) = store.append_event(NewEvent {
-        task_id: Some(task.id.clone()),
-        project_id: task.project_id.clone(),
-        source: EventSource::Harness,
-        kind: EventKind::StateChanged,
-        payload: json!({ "to": "running", "stage": stage }),
-    }) {
-        hub.publish(HubEnvelope {
-            event: ev,
-            task: updated,
-            toast: None,
-        });
-    }
+    let _ = coordinator::append_and_broadcast(
+        store,
+        hub,
+        NewEvent {
+            task_id: Some(task.id.clone()),
+            project_id: task.project_id.clone(),
+            source: EventSource::Harness,
+            kind: EventKind::StateChanged,
+            payload: json!({ "to": "running", "stage": stage }),
+        },
+    );
 }
 
 pub async fn evaluate_before_acceptance(
@@ -229,20 +243,37 @@ pub async fn complete_turn_or_rework(
     if let Some(report) = gate.report {
         payload["verify_gate_report"] = serde_json::to_value(report).unwrap_or(Value::Null);
     }
-    if let Ok((event, updated)) = store.append_event(NewEvent {
-        task_id: Some(task.id.clone()),
-        project_id: task.project_id.clone(),
-        source: EventSource::Coordinator,
-        kind: EventKind::AcceptanceReady,
-        payload,
-    }) {
-        let toast = crate::attention::evaluate_toast(&event, updated.as_ref());
-        hub.publish(HubEnvelope {
-            event: event.clone(),
-            task: updated.clone(),
-            toast,
-        });
-        coordinator::report_task_transition(store, hub, &event, updated.as_ref());
-    }
+    let _ = coordinator::append_and_broadcast(
+        store,
+        hub,
+        NewEvent {
+            task_id: Some(task.id.clone()),
+            project_id: task.project_id.clone(),
+            source: EventSource::Coordinator,
+            kind: EventKind::AcceptanceReady,
+            payload,
+        },
+    );
     Ok(TurnOutcome::default())
+}
+
+pub async fn probe_command_for_project(
+    store: &EventStore,
+    project_id: &str,
+    command: &str,
+) -> Result<ProbeResult, String> {
+    let clean = command.trim();
+    if clean.is_empty() {
+        return Err("校验命令不能为空".into());
+    }
+    if store.is_demo() {
+        return Ok(ProbeResult {
+            passed: true,
+            exit_code: 0,
+            output_tail: format!("Demo mode: simulated `{clean}` → ok"),
+        });
+    }
+    let project = store.get_project(project_id).map_err(|e| e.to_string())?;
+    let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
+    run_shell_probe(&repo.root, clean, 120, 3000).await
 }

@@ -1,6 +1,6 @@
 import { For, mergeProps } from "solid-js";
 
-export type DotMatrixMode =
+type DotMatrixMode =
   | "idle"
   | "running"
   | "reviewing"

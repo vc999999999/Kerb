@@ -23,23 +23,16 @@ import {
 import type { Task } from "./types/protocol";
 import { errorMessage } from "./utils/errors";
 
-interface ModalControls {
-  autopilotsOpen: () => boolean;
-  closeAutopilots: () => void;
-  dnaOpen: () => boolean;
-  closeDna: () => void;
-}
-
 // Escape closes exactly one layer, starting with the most specific editor.
-function dismissTopLayer(modals: ModalControls): void {
+function dismissTopLayer(): void {
   if (appStore.draftCommentLine !== null) return setAppStore("draftCommentLine", null);
   if (appStore.discardConfirmTaskId !== null) return setAppStore("discardConfirmTaskId", null);
   if (appStore.checkpointModalTaskId !== null) return setAppStore("checkpointModalTaskId", null);
   if (appStore.drawerTaskId !== null) return closeDiffDrawer();
   if (appStore.quickDispatchOpen) return closeQuickDispatch();
   if (appStore.settingsModalOpen) return setAppStore("settingsModalOpen", false);
-  if (modals.autopilotsOpen()) return modals.closeAutopilots();
-  if (modals.dnaOpen()) return modals.closeDna();
+  if (appStore.autopilotsModalOpen) return setAppStore("autopilotsModalOpen", false);
+  if (appStore.dnaModalProjectId !== null) return setAppStore("dnaModalProjectId", null);
   if (appStore.repoModalOpen) return setAppStore("repoModalOpen", false);
   if (appStore.ambientPopover !== null) return setAppStore("ambientPopover", null);
   if (expandedCapsule()?.kind === "plan" && appStore.planDraft?.editing) return togglePlanEditing();
@@ -123,7 +116,7 @@ function handleDeck(event: KeyboardEvent, key: string, onButton: boolean): void 
   }
 }
 
-export function createShortcutHandler(modals: ModalControls) {
+export function createShortcutHandler() {
   return (event: KeyboardEvent): void => {
     const key = event.key.toLowerCase();
     const command = event.metaKey || event.ctrlKey;
@@ -131,7 +124,7 @@ export function createShortcutHandler(modals: ModalControls) {
       event.preventDefault();
       return toggleDispatch();
     }
-    if (event.key === "Escape") return dismissTopLayer(modals);
+    if (event.key === "Escape") return dismissTopLayer();
 
     const discardId = appStore.discardConfirmTaskId;
     if (discardId !== null) {
@@ -164,7 +157,8 @@ export function createShortcutHandler(modals: ModalControls) {
       appStore.quickDispatchOpen ||
       appStore.checkpointModalTaskId !== null ||
       appStore.settingsModalOpen ||
-      modals.autopilotsOpen() ||
+      appStore.autopilotsModalOpen ||
+      appStore.dnaModalProjectId !== null ||
       appStore.repoModalOpen
     )
       return;

@@ -22,10 +22,9 @@ import {
   toggleTheme,
 } from "../store/appStore";
 
-export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
+export function AmbientPill() {
   let headerRef: HTMLElement | undefined;
   let pulseTimer: number | undefined;
-  const [policyOpen, setPolicyOpen] = createSignal(false);
   const [policySaving, setPolicySaving] = createSignal(false);
   const [policyPulse, setPolicyPulse] = createSignal(false);
 
@@ -34,20 +33,20 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
   });
 
   createEffect(() => {
-    if (!appStore.ambientPopover && !policyOpen()) return;
+    if (!appStore.ambientPopover) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (target && headerRef && !headerRef.contains(target)) {
         setAppStore("ambientPopover", null);
-        setPolicyOpen(false);
       }
     };
     window.addEventListener("mousedown", onDown);
     onCleanup(() => window.removeEventListener("mousedown", onDown));
   });
 
-  const togglePopover = (name: "repo" | "demo") => {
-    setPolicyOpen(false);
+  const policyOpen = () => appStore.ambientPopover === "policy";
+
+  const togglePopover = (name: "repo" | "demo" | "policy") => {
     setAppStore("ambientPopover", (cur) => (cur === name ? null : name));
   };
 
@@ -55,7 +54,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
     (appStore.globalSettings?.permission_policy ?? "guardrail") as "guardrail" | "strict" | "bypass";
 
   const selectPolicy = async (next: "guardrail" | "strict" | "bypass") => {
-    setPolicyOpen(false);
+    setAppStore("ambientPopover", null);
     if (next === currentPolicy() || policySaving()) return;
     setPolicySaving(true);
     try {
@@ -128,7 +127,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
 
   return (
     <div class="ambient-bar-wrap">
-      <header class="ambient-header ambient-pill" ref={headerRef} aria-label="Kerb toolbar">
+      <header class="ambient-header" ref={headerRef} aria-label="Kerb toolbar">
         {/* Left: Brand + Single Workspace Scope Dropdown */}
         <div class="ambient-header-left">
           <span
@@ -289,7 +288,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
                   disabled={policySaving()}
                   onClick={() => {
                     setAppStore("ambientPopover", null);
-                    setPolicyOpen((v) => !v);
+                    togglePopover("policy");
                   }}
                   title={t("Agent permission policy", "Agent 权限策略")}
                 >
@@ -355,7 +354,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
               <button
                 type="button"
                 class="ambient-icon-btn ambient-clock-btn"
-                onClick={() => props.onOpenAutopilots?.()}
+                onClick={() => setAppStore("autopilotsModalOpen", true)}
                 title={t("Autopilots (scheduled checks)", "定时巡检")}
                 aria-label={t("Autopilots", "定时巡检")}
               >
@@ -364,7 +363,7 @@ export function AmbientPill(props: { onOpenAutopilots?: () => void }) {
               <button
                 type="button"
                 class="ambient-icon-btn ambient-settings-btn"
-                onClick={() => openSettings("general")}
+                onClick={() => openSettings()}
                 title={t("Settings", "设置")}
                 aria-label={t("Settings", "设置")}
               >

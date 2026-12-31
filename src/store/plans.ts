@@ -28,7 +28,6 @@ export function setActivePlan(projectId: string, plan: PlanPreviewPayload): void
       selectedIds: plan.items.map((it) => it.id),
       editing: false,
     },
-    pinnedFrontId: `plan:${plan.plan_id}`,
   });
 }
 
@@ -36,7 +35,6 @@ function clearPlan(planId?: string): void {
   setAppStore(
     produce((draft) => {
       const cardId = `plan:${planId}`;
-      if (planId !== undefined && draft.pinnedFrontId === cardId) draft.pinnedFrontId = null;
       if (planId !== undefined && draft.expandedCardId === cardId) draft.expandedCardId = null;
       draft.activePlanSession = null;
       draft.planDraft = null;

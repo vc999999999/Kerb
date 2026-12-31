@@ -1,6 +1,6 @@
 import { Match, mergeProps, Switch } from "solid-js";
 
-export function normalizeAgentKey(raw?: string | null): string {
+function normalizeAgentKey(raw?: string | null): string {
   const k = (raw ?? "").trim().toLowerCase();
   if (k === "claude" || k === "claude_code" || k === "claude-code") return "claude_code";
   if (k === "codex") return "codex";

@@ -1,3 +1,5 @@
+export type AdapterKind = "opencode" | "claude_code" | "codex" | "cursor" | "pi";
+
 export type TaskState =
   | "queued"
   | "running"
@@ -11,7 +13,7 @@ export type TaskState =
 
 export type BlockedKind = "permission" | "question" | "quota" | "error";
 
-export type EventKind =
+type EventKind =
   | "state_changed"
   | "tool_call_batch"
   | "message"
@@ -109,42 +111,7 @@ export interface DecisionRequiredPayload {
   actions: DecisionAction[];
 }
 
-export interface DecisionResolvedPayload {
-  card_id: string;
-  kind: BlockedKind;
-  action_id: string;
-  action_label: string;
-}
-
-export interface ToolCallItem {
-  tool: string;
-  summary: string;
-  status: string;
-  duration_ms?: number;
-}
-
-export interface ToolCallBatchPayload {
-  count: number;
-  label: string;
-  duration_ms: number;
-  summary?: string;
-  items: ToolCallItem[];
-  raw_ref?: string;
-  raw_bytes?: number;
-  spilled_to_blob?: boolean;
-}
-
-export interface CheckpointCreatedPayload {
-  checkpoint_id: string;
-  sequence_num?: number;
-  label: string;
-  git_tree_oid: string;
-  session_anchor?: string;
-  changed_files_count: number;
-  disk_delta_bytes: number;
-}
-
-export interface ChangedFileStat {
+interface ChangedFileStat {
   path: string;
   added: number;
   deleted: number;
@@ -166,7 +133,9 @@ export interface DiffFileSnapshot {
   is_binary?: boolean;
 }
 
-export interface ExperienceSuggestion {
+type MemoryCategory = "schema" | "metric" | "preference" | "temporary";
+
+interface ExperienceSuggestion {
   lesson_id: string;
   trigger_kind: string;
   trigger_label: string;
@@ -177,7 +146,7 @@ export interface ExperienceSuggestion {
   suggested_guard_pattern?: string | null;
 }
 
-export interface LeadReviewNotice {
+interface LeadReviewNotice {
   verdict: string;
   rework_note?: string | null;
 }
@@ -193,18 +162,6 @@ export interface AcceptanceReadyPayload {
   lead_review?: LeadReviewNotice | null;
 }
 
-export interface ReviewCommentEntry {
-  id: string;
-  path: string;
-  line: number;
-  side: string;
-  body: string;
-}
-
-export interface ReviewCommentsSentPayload {
-  comments: ReviewCommentEntry[];
-}
-
 export type ExternalOpenTarget = "cursor" | "vscode" | "zed" | "terminal" | "finder";
 
 export interface GlobalSettings {
@@ -213,9 +170,11 @@ export interface GlobalSettings {
   default_disk_limit_mb: number;
   default_timeout_secs: number;
   default_max_errors: number;
-  default_adapter: "opencode" | "claude_code" | "codex";
+  default_adapter: AdapterKind;
   claude_bin: string;
   codex_bin: string;
+  cursor_bin: string;
+  pi_bin: string;
   share_package_caches: boolean;
   cargo_target_strategy?: "shared" | "isolated";
   macos_sandbox_enabled: boolean;
@@ -230,6 +189,7 @@ export interface PlanTaskItem {
   title: string;
   prompt: string;
   template?: string | null;
+  adapter_kind?: string | null;
   scope_hint: string;
   disk_limit_mb: number;
   timeout_secs: number;
@@ -242,17 +202,6 @@ export interface PlanPreviewPayload {
   status: string;
   items: PlanTaskItem[];
   conflict_notes?: string[];
-}
-
-export interface OrphanWorktreeInfo {
-  path: string;
-  size_bytes: number;
-}
-
-export interface CompactionReport {
-  compacted_events: number;
-  saved_bytes: number;
-  retention_days: number;
 }
 
 export interface BootstrapState {
@@ -292,6 +241,12 @@ export interface RuntimeStatus {
   claude_path: string | null;
   codex_available: boolean;
   codex_path: string | null;
+  cursor_available: boolean;
+  cursor_path: string | null;
+  pi_available: boolean;
+  pi_path: string | null;
+  gemini_available: boolean;
+  gemini_path: string | null;
   repo_valid: boolean;
   repo_root: string | null;
   repo_error: string | null;
@@ -315,7 +270,7 @@ export interface QuickInitResult {
   runtime_status: RuntimeStatus;
 }
 
-export interface SafetyCheckReport {
+interface SafetyCheckReport {
   managed_by_kerb: boolean;
   clean_working_tree: boolean;
   merged_or_pushed: boolean;
@@ -336,45 +291,6 @@ export interface HubEnvelope {
   toast: ToastAlert | null;
 }
 
-export type MemoryCategory = "schema" | "metric" | "preference" | "temporary";
-
-export interface MemoryItem {
-  id: string;
-  project_id: string | null;
-  category: MemoryCategory;
-  durability: "permanent" | "temporary";
-  content: string;
-  tags: string[];
-  source: string;
-  importance: number;
-  access_count: number;
-  source_task_id: string | null;
-  origin_time: string;
-  expires_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface MemoryArchiveItem {
-  id: string;
-  original_id: string;
-  project_id: string | null;
-  category: MemoryCategory;
-  durability: "permanent" | "temporary";
-  content: string;
-  tags: string[];
-  source: string;
-  importance: number;
-  access_count: number;
-  source_task_id: string | null;
-  origin_time: string;
-  original_created_at: string;
-  original_updated_at: string;
-  archived_at: string;
-  archived_reason: string;
-  merged_into: string | null;
-}
-
 export interface MemoryCreateInput {
   project_id?: string | null;
   category?: MemoryCategory;
@@ -388,17 +304,107 @@ export interface MemoryCreateInput {
   expires_at?: string | null;
 }
 
-export interface MemoryUpdateInput {
-  content: string;
-  category?: MemoryCategory;
-  durability?: "permanent" | "temporary";
-  tags?: string[];
-  importance?: number;
+export interface SteerTaskResult {
+  delivered: "live_steer" | "queued";
 }
 
-export interface MemorySleepReport {
-  archived_expired: number;
-  archived_duplicates: number;
-  purged_archive: number;
-  remaining_active: number;
+export interface Autopilot {
+  id: string;
+  project_id: string;
+  name: string;
+  prompt: string;
+  adapter_override?: string | null;
+  precheck_command?: string | null;
+  last_precheck_status?: string | null;
+  interval_minutes: number;
+  enabled: boolean;
+  last_run_at?: string | null;
+  next_run_at: string;
+  last_task_id?: string | null;
+  created_at: string;
+}
+
+export interface AutopilotCreateInput {
+  project_id: string;
+  name: string;
+  prompt: string;
+  adapter_override?: string | null;
+  precheck_command?: string | null;
+  interval_minutes: number;
+}
+
+export interface AutopilotRunResult {
+  outcome: "precheck_passed" | "task_dispatched";
+  task?: unknown | null;
+  precheck_output?: string | null;
+}
+
+export type HarnessRuleKind =
+  | "guard_allow"
+  | "guard_deny"
+  | "verify_gate"
+  | "pitfall"
+  | "route_pref";
+
+export interface HarnessRule {
+  id: string;
+  project_id: string;
+  kind: HarnessRuleKind;
+  pattern: string;
+  value: string;
+  enabled: boolean;
+  hit_count: number;
+  last_hit_at?: string | null;
+  source: "manual" | "evolved" | string;
+  created_at: string;
+}
+
+export interface HarnessRuleCreateInput {
+  project_id: string;
+  kind: HarnessRuleKind;
+  pattern: string;
+  value?: string;
+  source?: string;
+}
+
+export interface HarnessProposal {
+  id: string;
+  project_id: string;
+  kind: HarnessRuleKind;
+  pattern: string;
+  value: string;
+  title: string;
+  rationale: string;
+  evidence_count: number;
+  status: "pending" | "adopted" | "dismissed" | string;
+  probe_status: "none" | "passed" | "failed" | string;
+  probe_output: string;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface AgentRouteStat {
+  project_id: string;
+  scope_tag: string;
+  adapter_kind: string;
+  merged_count: number;
+  first_pass_count: number;
+  rework_count: number;
+  failed_count: number;
+  updated_at: string;
+}
+
+export interface HarnessDnaSnapshot {
+  project_id: string;
+  rules: HarnessRule[];
+  proposals: HarnessProposal[];
+  route_stats: AgentRouteStat[];
+  control_sock_path?: string | null;
+  control_sock_active: boolean;
+}
+
+export interface ProbeResult {
+  passed: boolean;
+  exit_code: number;
+  output_tail: string;
 }

@@ -1,8 +1,7 @@
-import type { AdapterKind, ExtendedRuntimeStatus } from "../types/extensions";
 import { produce } from "solid-js/store";
 import { kerbApi } from "../api/kerb";
 import { appStore, setAppStore } from "./state";
-import type { GlobalSettings, Project } from "../types/protocol";
+import type { AdapterKind, GlobalSettings, Project } from "../types/protocol";
 
 export function projectById(projectId: string | null | undefined): Project | undefined {
   if (!projectId) return undefined;
@@ -40,7 +39,7 @@ export function effectiveProjectAdapter(projectId: string): AdapterKind {
 
 export function isProjectLive(projectId: string): boolean {
   if (appStore.mode !== "live") return false;
-  const st = appStore.runtimeStatuses[projectId] as ExtendedRuntimeStatus | undefined;
+  const st = appStore.runtimeStatuses[projectId];
   if (!st?.repo_valid) return false;
   const adapter = effectiveProjectAdapter(projectId);
   if (adapter === "claude_code") return Boolean(st.claude_available);
@@ -179,6 +178,6 @@ export async function deleteProjectById(projectId: string): Promise<void> {
   );
 }
 
-export function openSettings(tab: "general" | "memory" = "general"): void {
-  setAppStore({ settingsInitialTab: tab, settingsModalOpen: true });
+export function openSettings(): void {
+  setAppStore("settingsModalOpen", true);
 }

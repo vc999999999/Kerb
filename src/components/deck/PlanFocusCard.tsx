@@ -10,13 +10,12 @@ import {
   showActionError,
   togglePlanEditing,
 } from "../../store/appStore";
-import type { ExtendedPlanTaskItem } from "../../types/extensions";
 import type { PlanPreviewPayload } from "../../types/protocol";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
 import { PhIcon } from "../ui/PhIcon";
 
-export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPayload; embedded?: boolean }) {
+export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPayload }) {
   const [busy, setBusy] = createSignal(false);
   const [launchState, setLaunchState] = createSignal<LaunchState>("idle");
   let resetTimer: number | undefined;
@@ -81,7 +80,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
   };
 
   return (
-    <article class={`focus-card plan ${props.embedded ? "embedded" : ""}`}>
+    <article class="focus-card plan embedded">
       <div class="focus-card-top">
         <span class="focus-tag plan">
           <span class="pill-dot plan" />
@@ -93,10 +92,6 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
           <span class="mono">{chosenCount()} / {items().length} {t("tasks", "个任务")}</span>
         </span>
       </div>
-
-      <Show when={!props.embedded}>
-        <h2 class="focus-card-title">{props.plan.original_prompt}</h2>
-      </Show>
 
       <Show when={(props.plan.conflict_notes ?? []).length > 0}>
         <div class="focus-plan-warn">
@@ -143,7 +138,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
                   </Show>
                 </div>
                 <div class="focus-plan-item-meta">
-                  <Show when={(item as ExtendedPlanTaskItem).adapter_kind}>
+                  <Show when={item.adapter_kind}>
                     {(ak) => (
                       <>
                         <span class="plan-agent-chip">

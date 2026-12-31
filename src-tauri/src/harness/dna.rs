@@ -306,6 +306,23 @@ pub fn format_pitfalls_for_prompt(store: &EventStore, project_id: &str, limit: u
 }
 
 /// Resolves adapter: explicit override -> learned `route_pref` (scope, then `general`) -> project/global default.
+fn lookup_route_pref(store: &EventStore, project_id: &str, scope: &str) -> Option<(String, String)> {
+    let candidates: [&str; 2] = if scope == "general" {
+        ["general", "general"]
+    } else {
+        [scope, "general"]
+    };
+    for candidate in candidates {
+        if let Some(adapter_raw) = query_route_pref(store, project_id, candidate) {
+            return Some((adapter_raw, candidate.to_string()));
+        }
+        if candidate == "general" {
+            break;
+        }
+    }
+    None
+}
+
 pub fn resolve_routed_adapter(
     store: &EventStore,
     project: &Project,
@@ -320,21 +337,11 @@ pub fn resolve_routed_adapter(
         return normalize_adapter_kind(ov);
     }
     let scope = classify_scope(prompt, &[]);
-    let candidates: [&str; 2] = if scope == "general" {
-        ["general", "general"]
-    } else {
-        [scope.as_str(), "general"]
-    };
-    for candidate in candidates {
-        if let Some(adapter_raw) = query_route_pref(store, &project.id, candidate) {
-            let kind = normalize_adapter_kind(&adapter_raw);
-            if store.is_demo() || coordinator::is_adapter_binary_available(kind, settings) {
-                increment_rule_hit(store, &project.id, "route_pref", candidate);
-                return kind;
-            }
-        }
-        if candidate == "general" {
-            break;
+    if let Some((adapter_raw, matched_scope)) = lookup_route_pref(store, &project.id, &scope) {
+        let kind = normalize_adapter_kind(&adapter_raw);
+        if store.is_demo() || coordinator::is_adapter_binary_available(kind, settings) {
+            increment_rule_hit(store, &project.id, "route_pref", &matched_scope);
+            return kind;
         }
     }
     coordinator::resolve_effective_adapter(project, settings)
@@ -381,21 +388,11 @@ pub fn choose_adapter_from_pool(
         vec![scope_hint.to_string()]
     };
     let scope = classify_scope(prompt, &hint_slice);
-    let candidates: [&str; 2] = if scope == "general" {
-        ["general", "general"]
-    } else {
-        [scope.as_str(), "general"]
-    };
-    for candidate in candidates {
-        if let Some(pref_raw) = query_route_pref(store, &project.id, candidate) {
-            let pref = normalize_adapter_kind(&pref_raw);
-            if valid.contains(&pref) {
-                increment_rule_hit(store, &project.id, "route_pref", candidate);
-                return pref;
-            }
-        }
-        if candidate == "general" {
-            break;
+    if let Some((pref_raw, matched_scope)) = lookup_route_pref(store, &project.id, &scope) {
+        let pref = normalize_adapter_kind(&pref_raw);
+        if valid.contains(&pref) {
+            increment_rule_hit(store, &project.id, "route_pref", &matched_scope);
+            return pref;
         }
     }
 

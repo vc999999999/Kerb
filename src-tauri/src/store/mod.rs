@@ -2,16 +2,29 @@ mod autopilot;
 pub mod blobs;
 pub mod memory;
 pub mod migrations;
+mod projection;
 mod seed;
+
+use projection::apply_projection;
+
+const PROJECT_COLS: &str =
+    "id, name, repo_path, default_branch, coordinator_instructions, adapter_override, created_at";
+const TASK_COLS: &str = "id, project_id, title, state, blocked_kind, stage, \
+    worktree_path, branch_name, adapter_kind, task_template, session_id, last_error_summary, \
+    quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors, \
+    disk_usage_bytes, unread_alert, muted, created_at, updated_at";
+const EVENT_COLS: &str = "seq, event_id, task_id, project_id, source, kind, payload_json, created_at";
+const CHECKPOINT_COLS: &str =
+    "id, task_id, label, git_tree_oid, session_anchor, changed_files_count, disk_delta_bytes, created_at";
 
 use crate::protocol::{
     new_id, now_rfc3339, AppMode, BlockedKind, BootstrapState, Checkpoint, CompactionReport,
     EventKind, EventSource, GlobalSettings, HarnessEvent, NewEvent, PermissionGrant, Project,
     ReviewComment, ReviewCommentEntry, Task, TaskDetail, TaskState,
 };
-use crate::quota::{
-    DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_DISK_LIMIT_BYTES, DEFAULT_MAX_CONSECUTIVE_ERRORS,
-};
+use crate::quota::{DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_CONSECUTIVE_ERRORS};
+#[cfg(test)]
+use crate::quota::DEFAULT_DISK_LIMIT_BYTES;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -36,6 +49,7 @@ pub enum StoreError {
     LockPoisoned,
 }
 
+#[cfg(test)]
 type DispatchedTask = (Task, Vec<(HarnessEvent, Option<Task>)>);
 
 pub struct EventStore {
@@ -185,34 +199,6 @@ impl EventStore {
         quota_disk_limit_bytes: i64,
         disk_usage_bytes: i64,
     ) -> Result<Task, StoreError> {
-        self.insert_task_row_with_limits(
-            project_id,
-            title,
-            state,
-            stage,
-            worktree_path,
-            branch_name,
-            quota_disk_limit_bytes,
-            DEFAULT_COMMAND_TIMEOUT_SECS,
-            DEFAULT_MAX_CONSECUTIVE_ERRORS,
-            disk_usage_bytes,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_task_row_with_limits(
-        &self,
-        project_id: &str,
-        title: &str,
-        state: TaskState,
-        stage: &str,
-        worktree_path: &str,
-        branch_name: &str,
-        quota_disk_limit_bytes: i64,
-        quota_timeout_secs: i64,
-        quota_max_errors: i64,
-        disk_usage_bytes: i64,
-    ) -> Result<Task, StoreError> {
         self.insert_task_row_full(
             project_id,
             title,
@@ -223,8 +209,8 @@ impl EventStore {
             "opencode",
             None,
             quota_disk_limit_bytes,
-            quota_timeout_secs,
-            quota_max_errors,
+            DEFAULT_COMMAND_TIMEOUT_SECS,
+            DEFAULT_MAX_CONSECUTIVE_ERRORS,
             disk_usage_bytes,
         )
     }
@@ -515,31 +501,66 @@ impl EventStore {
         })
     }
 
+    fn remove_blob_files(&self, event_ids: &[String]) {
+        if self.blobs_dir.as_os_str().is_empty() {
+            return;
+        }
+        for event_id in event_ids {
+            let path = self.blobs_dir.join(format!("{event_id}.log"));
+            if path.is_file() && !path.is_symlink() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    pub fn list_active_worktree_paths(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT worktree_path FROM tasks WHERE state NOT IN ('merged', 'archived', 'deleted')",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_project_sql_guard(&self, project_id: &str, table_name: &str) -> Result<(), String> {
+        let table = table_name.trim().to_ascii_lowercase();
+        if table.is_empty()
+            || !table
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return Err("表名无效".into());
+        }
+        self.conn()
+            .execute(
+                "INSERT OR IGNORE INTO project_sql_guards(project_id, table_name) VALUES(?1, ?2)",
+                [project_id, table.as_str()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn get_bootstrap_state(&self) -> Result<BootstrapState, StoreError> {
         let conn = self.conn();
-        let mut proj_stmt = conn.prepare(
-            "SELECT id, name, repo_path, default_branch, coordinator_instructions, adapter_override, created_at
-             FROM projects ORDER BY created_at ASC",
-        )?;
+        let mut proj_stmt = conn.prepare(&format!(
+            "SELECT {PROJECT_COLS} FROM projects ORDER BY created_at ASC"
+        ))?;
         let projects = proj_stmt
             .query_map([], row_to_project)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut task_stmt = conn.prepare(
-            "SELECT id, project_id, title, state, blocked_kind, stage,
-                    worktree_path, branch_name, adapter_kind, task_template, session_id, last_error_summary,
-                    quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors,
-                    disk_usage_bytes, unread_alert, muted, created_at, updated_at
-             FROM tasks WHERE state != 'deleted' ORDER BY updated_at DESC, created_at ASC",
-        )?;
+        let mut task_stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM tasks WHERE state != 'deleted' ORDER BY updated_at DESC, created_at ASC"
+        ))?;
         let tasks = task_stmt
             .query_map([], row_to_task)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut ev_stmt = conn.prepare(
-            "SELECT seq, event_id, task_id, project_id, source, kind, payload_json, created_at
-             FROM events WHERE task_id IS NULL ORDER BY seq ASC",
-        )?;
+        let mut ev_stmt = conn.prepare(&format!(
+            "SELECT {EVENT_COLS} FROM events WHERE task_id IS NULL ORDER BY seq ASC"
+        ))?;
         let coordinator_events = ev_stmt
             .query_map([], row_to_event)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -557,10 +578,9 @@ impl EventStore {
 
     pub fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, repo_path, default_branch, coordinator_instructions, adapter_override, created_at
-             FROM projects ORDER BY created_at ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PROJECT_COLS} FROM projects ORDER BY created_at ASC"
+        ))?;
         let projects = stmt
             .query_map([], row_to_project)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -575,6 +595,13 @@ impl EventStore {
                 "至少需要保留一个项目，无法移除最后一个项目".to_string(),
             ));
         }
+        let blob_event_ids: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT event_id FROM events WHERE project_id = ?1")?;
+            let rows = stmt
+                .query_map(params![project_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM permission_grants WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?1)",
@@ -586,6 +613,42 @@ impl EventStore {
         )?;
         tx.execute(
             "DELETE FROM checkpoints WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?1)",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM friction_events WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM harness_rules WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM harness_proposals WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM agent_route_stats WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memories_fts WHERE rowid IN (SELECT search_id FROM memories WHERE project_id = ?1)",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memories WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_archive WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM autopilots WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM project_sql_guards WHERE project_id = ?1",
             params![project_id],
         )?;
         tx.execute(
@@ -601,6 +664,8 @@ impl EventStore {
             return Err(StoreError::NotFound(format!("project {project_id}")));
         }
         tx.commit()?;
+        drop(conn);
+        self.remove_blob_files(&blob_event_ids);
         Ok(())
     }
 
@@ -716,8 +781,8 @@ impl EventStore {
 
     pub fn recent_lesson_events(&self, task_id: &str) -> Result<Vec<HarnessEvent>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq, event_id, task_id, project_id, source, kind, payload_json, created_at
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {EVENT_COLS}
              FROM events
              WHERE task_id = ?1
                AND seq > COALESCE(
@@ -728,8 +793,8 @@ impl EventStore {
                    kind IN ('decision_required', 'decision_resolved', 'quota_warning', 'error', 'review_comments_sent')
                    OR (kind = 'message' AND source = 'user')
                )
-             ORDER BY seq ASC",
-        )?;
+             ORDER BY seq ASC"
+        ))?;
         let rows = stmt.query_map([task_id], row_to_event)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -738,18 +803,16 @@ impl EventStore {
         let conn = self.conn();
         let task = Self::get_task_with_conn(&conn, task_id)?;
 
-        let mut ev_stmt = conn.prepare(
-            "SELECT seq, event_id, task_id, project_id, source, kind, payload_json, created_at
-             FROM events WHERE task_id = ?1 ORDER BY seq ASC",
-        )?;
+        let mut ev_stmt = conn.prepare(&format!(
+            "SELECT {EVENT_COLS} FROM events WHERE task_id = ?1 ORDER BY seq ASC"
+        ))?;
         let events = ev_stmt
             .query_map(params![task_id], row_to_event)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut cp_stmt = conn.prepare(
-            "SELECT id, task_id, label, git_tree_oid, session_anchor, changed_files_count, disk_delta_bytes, created_at
-             FROM checkpoints WHERE task_id = ?1 ORDER BY created_at ASC",
-        )?;
+        let mut cp_stmt = conn.prepare(&format!(
+            "SELECT {CHECKPOINT_COLS} FROM checkpoints WHERE task_id = ?1 ORDER BY created_at ASC"
+        ))?;
         let checkpoints = cp_stmt
             .query_map(params![task_id], row_to_checkpoint)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -773,8 +836,7 @@ impl EventStore {
     pub fn get_project(&self, project_id: &str) -> Result<Project, StoreError> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id, name, repo_path, default_branch, coordinator_instructions, adapter_override, created_at
-             FROM projects WHERE id = ?1",
+            &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
             params![project_id],
             row_to_project,
         )
@@ -823,8 +885,7 @@ impl EventStore {
     pub fn get_checkpoint(&self, checkpoint_id: &str) -> Result<Checkpoint, StoreError> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id, task_id, label, git_tree_oid, session_anchor, changed_files_count, disk_delta_bytes, created_at
-             FROM checkpoints WHERE id = ?1",
+            &format!("SELECT {CHECKPOINT_COLS} FROM checkpoints WHERE id = ?1"),
             params![checkpoint_id],
             row_to_checkpoint,
         )
@@ -834,10 +895,9 @@ impl EventStore {
 
     pub fn list_checkpoints(&self, task_id: &str) -> Result<Vec<Checkpoint>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, task_id, label, git_tree_oid, session_anchor, changed_files_count, disk_delta_bytes, created_at
-             FROM checkpoints WHERE task_id = ?1 ORDER BY created_at ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CHECKPOINT_COLS} FROM checkpoints WHERE task_id = ?1 ORDER BY created_at ASC"
+        ))?;
         let rows = stmt
             .query_map(params![task_id], row_to_checkpoint)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -867,6 +927,7 @@ impl EventStore {
         Self::get_task_with_conn(&conn, task_id)
     }
 
+    #[cfg(test)]
     pub fn create_task_with_dispatch(
         &self,
         project_id: &str,
@@ -1169,6 +1230,16 @@ impl EventStore {
         if expired_ids.is_empty() {
             return Ok(0);
         }
+        let mut blob_event_ids = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT event_id FROM events WHERE task_id = ?1")?;
+            for tid in &expired_ids {
+                let rows = stmt.query_map(params![tid], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    blob_event_ids.push(r?);
+                }
+            }
+        }
         let tx = conn.transaction()?;
         for tid in &expired_ids {
             tx.execute(
@@ -1180,344 +1251,28 @@ impl EventStore {
                 params![tid],
             )?;
             tx.execute("DELETE FROM checkpoints WHERE task_id = ?1", params![tid])?;
+            tx.execute(
+                "DELETE FROM friction_events WHERE task_id = ?1",
+                params![tid],
+            )?;
             tx.execute("DELETE FROM events WHERE task_id = ?1", params![tid])?;
             tx.execute("DELETE FROM tasks WHERE id = ?1", params![tid])?;
         }
         tx.commit()?;
+        drop(conn);
+        self.remove_blob_files(&blob_event_ids);
         Ok(expired_ids.len())
-    }
-
-    pub fn simulate_event(
-        &self,
-        kind: &str,
-        task_id: Option<&str>,
-    ) -> Result<(HarnessEvent, Option<Task>), StoreError> {
-        if !self.is_demo() {
-            return Err(StoreError::Mode("Live 模式禁止模拟事件"));
-        }
-        let boot = self.get_bootstrap_state()?;
-        let target_task = if let Some(tid) = task_id {
-            boot.tasks.into_iter().find(|t| t.id == tid)
-        } else {
-            boot.tasks
-                .iter()
-                .find(|t| t.state == TaskState::Blocked)
-                .or_else(|| boot.tasks.iter().find(|t| t.state == TaskState::Running))
-                .or_else(|| boot.tasks.first())
-                .cloned()
-        }
-        .ok_or_else(|| StoreError::NotFound("no task available for simulation".to_string()))?;
-
-        match kind {
-            "blocked_quota" | "blocked" => self.append_event(NewEvent {
-                task_id: Some(target_task.id.clone()),
-                project_id: target_task.project_id,
-                source: EventSource::Harness,
-                kind: EventKind::DecisionRequired,
-                payload: json!({
-                    "card_id": new_id(),
-                    "kind": "quota",
-                    "summary": format!("模拟告警：任务「{}」磁盘增量逼近上限，请拍板扩容或清理缓存。", target_task.title),
-                    "context_preview": "主要占用来源:\n  target/debug/deps/   940 MB\n  node_modules/.cache/ 112 MB",
-                    "actions": [
-                        { "id": "expand", "label": "批准 +1GB", "key": "Y", "style": "primary" },
-                        { "id": "clean", "label": "清理旧缓存并继续", "key": "E", "style": "" },
-                        { "id": "reject", "label": "拒绝并换方案", "key": "N", "style": "ghost" }
-                    ]
-                }),
-            }),
-            "error" | "failed" => self.append_event(NewEvent {
-                task_id: Some(target_task.id.clone()),
-                project_id: target_task.project_id,
-                source: EventSource::Harness,
-                kind: EventKind::Error,
-                payload: json!({
-                    "card_id": new_id(),
-                    "kind": "error",
-                    "summary": format!("模拟熔断：任务「{}」连续 3 次执行失败，已自动暂停。", target_task.title),
-                    "context_preview": "error[E0308]: mismatched types\n  --> src/webhook/queue.rs:84:12\nretry_count = 3/3 (circuit breaker tripped)",
-                    "actions": [
-                        { "id": "retry", "label": "重置计数并重试", "key": "Y", "style": "primary" },
-                        { "id": "reject", "label": "暂缓处理", "key": "N", "style": "ghost" }
-                    ]
-                }),
-            }),
-            "done" | "acceptance_ready" => self.append_event(NewEvent {
-                task_id: Some(target_task.id.clone()),
-                project_id: target_task.project_id,
-                source: EventSource::Coordinator,
-                kind: EventKind::AcceptanceReady,
-                payload: json!({
-                    "summary": "模拟完成：全部目标改动已应用并通过本地测试，等待你的静默验收（不会弹 Toast 打扰）。",
-                    "changed_files": [
-                        { "path": "src/simulated/patch.ts", "added": 24, "deleted": 6 }
-                    ],
-                    "disk_usage_bytes": target_task.disk_usage_bytes,
-                    "test_status": "passed",
-                    "test_label": "PASSED (12/12)",
-                    "diff_files": []
-                }),
-            }),
-            "checkpoint" => self.append_event(NewEvent {
-                task_id: Some(target_task.id.clone()),
-                project_id: target_task.project_id,
-                source: EventSource::Harness,
-                kind: EventKind::CheckpointCreated,
-                payload: json!({
-                    "checkpoint_id": new_id(),
-                    "label": "模拟快照锚点",
-                    "git_tree_oid": format!("tree:{}", &new_id()[24..30]),
-                    "session_anchor": "sess:opencode/sim",
-                    "changed_files_count": 2,
-                    "disk_delta_bytes": 12 * 1024 * 1024
-                }),
-            }),
-            _ => self.append_event(NewEvent {
-                task_id: Some(target_task.id.clone()),
-                project_id: target_task.project_id,
-                source: EventSource::AdapterOpencode,
-                kind: EventKind::ToolCallBatch,
-                payload: json!({
-                    "count": 4,
-                    "label": "04 TOOLS · 3.2s",
-                    "duration_ms": 3200,
-                    "summary": "read_file×2 · cargo check×2",
-                    "items": [
-                        { "tool": "read_file", "summary": "src/lib.rs", "status": "ok", "duration_ms": 8 },
-                        { "tool": "cargo check", "summary": "checked workspace", "status": "ok", "duration_ms": 3180 }
-                    ]
-                }),
-            }),
-        }
     }
 
     fn get_task_with_conn(conn: &Connection, task_id: &str) -> Result<Task, StoreError> {
         conn.query_row(
-            "SELECT id, project_id, title, state, blocked_kind, stage,
-                    worktree_path, branch_name, adapter_kind, task_template, session_id, last_error_summary,
-                    quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors,
-                    disk_usage_bytes, unread_alert, muted, created_at, updated_at
-             FROM tasks WHERE id = ?1",
+            &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
             params![task_id],
             row_to_task,
         )
         .optional()?
         .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))
     }
-}
-
-fn apply_projection(
-    tx: &rusqlite::Transaction<'_>,
-    task_id: &str,
-    kind: EventKind,
-    payload: &Value,
-    ts: &str,
-    is_demo: bool,
-) -> Result<(), StoreError> {
-    match kind {
-        EventKind::StateChanged => {
-            if let Some(to) = payload.get("to").and_then(|v| v.as_str()) {
-                let stage = payload.get("stage").and_then(|v| v.as_str()).unwrap_or(to);
-                let disk = payload.get("disk_usage_bytes").and_then(|v| v.as_i64());
-                let clear_blocked = to != "blocked" && to != "failed";
-                if let Some(disk_bytes) = disk {
-                    tx.execute(
-                        "UPDATE tasks SET state = ?2, stage = ?3, disk_usage_bytes = ?4,
-                         blocked_kind = CASE WHEN ?5 THEN NULL ELSE blocked_kind END,
-                         unread_alert = CASE WHEN ?5 THEN 0 ELSE unread_alert END,
-                         updated_at = ?6 WHERE id = ?1",
-                        params![task_id, to, stage, disk_bytes, clear_blocked, ts],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE tasks SET state = ?2, stage = ?3,
-                         blocked_kind = CASE WHEN ?4 THEN NULL ELSE blocked_kind END,
-                         unread_alert = CASE WHEN ?4 THEN 0 ELSE unread_alert END,
-                         updated_at = ?5 WHERE id = ?1",
-                        params![task_id, to, stage, clear_blocked, ts],
-                    )?;
-                }
-            }
-        }
-        EventKind::CrashRecovered => {
-            let reason = payload
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("应用重启中断 · 待恢复");
-            tx.execute(
-                "UPDATE tasks SET state = 'failed', stage = ?2, last_error_summary = ?2, updated_at = ?3 WHERE id = ?1",
-                params![task_id, reason, ts],
-            )?;
-        }
-        EventKind::DecisionRequired => {
-            let bkind = payload
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("question");
-            let stage = match bkind {
-                "quota" => "等待扩容拍板",
-                "permission" => "等待执行确认",
-                "error" => "等待报错处理",
-                _ => "等待拍板",
-            };
-            let err_summary = if bkind == "error" {
-                payload.get("summary").and_then(|v| v.as_str())
-            } else {
-                None
-            };
-            tx.execute(
-                "UPDATE tasks SET state = 'blocked', blocked_kind = ?2, stage = ?3,
-                 unread_alert = 1, last_error_summary = COALESCE(?4, last_error_summary),
-                 updated_at = ?5 WHERE id = ?1",
-                params![task_id, bkind, stage, err_summary, ts],
-            )?;
-        }
-        EventKind::DecisionResolved => {
-            let action_id = payload
-                .get("action_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if action_id == "keep_manual" {
-                tx.execute(
-                    "UPDATE tasks SET state = 'done', blocked_kind = NULL,
-                     stage = '待手动处理冲突 · Worktree 已保留',
-                     unread_alert = 0, updated_at = ?2 WHERE id = ?1",
-                    params![task_id, ts],
-                )?;
-                return Ok(());
-            }
-            if action_id == "dismiss" {
-                tx.execute(
-                    "UPDATE tasks SET unread_alert = 0, updated_at = ?2 WHERE id = ?1",
-                    params![task_id, ts],
-                )?;
-                return Ok(());
-            }
-            let stop_task = payload
-                .get("stop_task")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if stop_task || action_id == "abort" {
-                tx.execute(
-                    "UPDATE tasks SET state = 'failed', blocked_kind = NULL,
-                     stage = '已拒绝并中止', unread_alert = 0, updated_at = ?2 WHERE id = ?1",
-                    params![task_id, ts],
-                )?;
-                return Ok(());
-            }
-            let quota_delta = payload
-                .get("quota_delta_bytes")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(if action_id == "expand" {
-                    DEFAULT_DISK_LIMIT_BYTES
-                } else {
-                    0
-                });
-            let new_disk: Option<i64> = payload
-                .get("disk_usage_bytes")
-                .and_then(|v| v.as_i64())
-                .or(if is_demo && action_id == "clean" {
-                    Some(240 * 1024 * 1024)
-                } else {
-                    None
-                });
-            if let Some(disk_bytes) = new_disk {
-                tx.execute(
-                    "UPDATE tasks SET state = 'running', blocked_kind = NULL, stage = '已恢复执行...',
-                     unread_alert = 0, quota_disk_limit_bytes = quota_disk_limit_bytes + ?2,
-                     disk_usage_bytes = ?3, updated_at = ?4 WHERE id = ?1",
-                    params![task_id, quota_delta, disk_bytes, ts],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE tasks SET state = 'running', blocked_kind = NULL, stage = '已恢复执行...',
-                     unread_alert = 0, quota_disk_limit_bytes = quota_disk_limit_bytes + ?2,
-                     updated_at = ?3 WHERE id = ?1",
-                    params![task_id, quota_delta, ts],
-                )?;
-            }
-        }
-        EventKind::Error => {
-            let err_summary = payload
-                .get("summary")
-                .or_else(|| payload.get("message"))
-                .and_then(|v| v.as_str());
-            tx.execute(
-                "UPDATE tasks SET state = 'failed', blocked_kind = 'error', stage = '执行报错熔断',
-                 unread_alert = 1, last_error_summary = COALESCE(?2, last_error_summary),
-                 updated_at = ?3 WHERE id = ?1",
-                params![task_id, err_summary, ts],
-            )?;
-        }
-        EventKind::AcceptanceReady => {
-            let disk = payload.get("disk_usage_bytes").and_then(|v| v.as_i64());
-            if let Some(disk_bytes) = disk {
-                tx.execute(
-                    "UPDATE tasks SET state = 'done', blocked_kind = NULL, stage = '待验收',
-                     unread_alert = 0, disk_usage_bytes = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![task_id, disk_bytes, ts],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE tasks SET state = 'done', blocked_kind = NULL, stage = '待验收',
-                     unread_alert = 0, updated_at = ?2 WHERE id = ?1",
-                    params![task_id, ts],
-                )?;
-            }
-        }
-        EventKind::CheckpointCreated => {
-            let cp_id = payload
-                .get("checkpoint_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(new_id);
-            let label = payload
-                .get("label")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Checkpoint");
-            let oid = payload
-                .get("git_tree_oid")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tree:000000");
-            let anchor = payload.get("session_anchor").and_then(|v| v.as_str());
-            let files_count = payload
-                .get("changed_files_count")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let disk_delta = payload
-                .get("disk_delta_bytes")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            tx.execute(
-                "INSERT OR IGNORE INTO checkpoints
-                 (id, task_id, label, git_tree_oid, session_anchor, changed_files_count, disk_delta_bytes, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![cp_id, task_id, label, oid, anchor, files_count, disk_delta, ts],
-            )?;
-            tx.execute(
-                "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
-                params![task_id, ts],
-            )?;
-        }
-        EventKind::ReviewCommentsSent => {
-            tx.execute(
-                "UPDATE review_comments SET status = 'sent' WHERE task_id = ?1 AND status = 'draft'",
-                params![task_id],
-            )?;
-            tx.execute(
-                "UPDATE tasks SET state = 'reviewing', blocked_kind = NULL, stage = '根据批注修改中...',
-                 unread_alert = 0, updated_at = ?2 WHERE id = ?1",
-                params![task_id, ts],
-            )?;
-        }
-        _ => {
-            tx.execute(
-                "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
-                params![task_id, ts],
-            )?;
-        }
-    }
-    Ok(())
 }
 
 pub fn slugify_short(title: &str) -> String {

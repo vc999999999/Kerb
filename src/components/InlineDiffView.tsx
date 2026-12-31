@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
+import { t } from "../i18n";
 import {
   addReviewComment,
   appStore,
@@ -108,11 +109,11 @@ export function InlineDiffView(props: {
       <div class="diff-toolbar">
         <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
           <span style={{ "font-size": "12px", "font-weight": "600" }}>
-            {props.title ?? "Changed Files"}
+            {props.title ?? t("Changed Files", "变更文件")}
           </span>
           <Show when={!props.readOnly && props.files.length > 0}>
             <span style={{ "font-size": "11px", color: "var(--text-muted)" }}>
-              Hover line number and click + to comment
+              {t("Hover line number and click + to comment", "悬停行号并点击 + 添加批注")}
             </span>
           </Show>
         </div>
@@ -122,7 +123,7 @@ export function InlineDiffView(props: {
             disabled={props.refreshing}
             onClick={() => props.onRefreshLive?.()}
           >
-            {props.refreshing ? "Refreshing…" : "Refresh"}
+            {props.refreshing ? t("Refreshing…", "刷新中…") : t("Refresh", "刷新")}
           </button>
         </Show>
       </div>
@@ -159,8 +160,8 @@ export function InlineDiffView(props: {
           fallback={
             <div style={{ padding: "20px", "font-size": "12.5px", color: "var(--text-muted)" }}>
               {props.readOnly
-                ? "No differences for this snapshot."
-                : "No file changes yet."}
+                ? t("No differences for this snapshot.", "该快照无差异。")
+                : t("No file changes yet.", "暂无文件改动。")}
             </div>
           }
         >
@@ -169,7 +170,10 @@ export function InlineDiffView(props: {
               when={!file().is_binary}
               fallback={
                 <div style={{ padding: "20px", "font-size": "12.5px", color: "var(--sig-quota)" }}>
-                  二进制文件（{file().path}），已跳过行级 Diff 渲染。
+                  {t(
+                    `Binary file (${file().path}); inline diff skipped.`,
+                    `二进制文件（${file().path}），已跳过行级 Diff 渲染。`,
+                  )}
                 </div>
               }
             >
@@ -220,7 +224,7 @@ export function InlineDiffView(props: {
                               class="btn ghost sm"
                               onClick={() => void removeReviewComment(props.taskId, c.id)}
                             >
-                              Delete
+                              {t("Delete", "删除")}
                             </button>
                           </div>
                         )}
@@ -247,14 +251,14 @@ export function InlineDiffView(props: {
                               void handleSave(file().path, line.num);
                             }
                           }}
-                          placeholder="Add review comment (⌘+Enter to save)…"
+                          placeholder={t("Add review comment (⌘+Enter to save)…", "添加评审批注（⌘+Enter 保存）…")}
                         />
                         <div style={{ display: "flex", gap: "6px" }}>
                           <button
                             class="btn primary sm"
                             onClick={() => void handleSave(file().path, line.num)}
                           >
-                            Save
+                            {t("Save", "保存")}
                           </button>
                           <button
                             class="btn ghost sm"
@@ -264,7 +268,7 @@ export function InlineDiffView(props: {
                               setAppStore("draftCommentLine", null);
                             }}
                           >
-                            Cancel
+                            {t("Cancel", "取消")}
                           </button>
                         </div>
                       </div>
@@ -281,7 +285,10 @@ export function InlineDiffView(props: {
                     "border-top": "1px solid var(--border-subtle)",
                   }}
                 >
-                  已省略 {file().omitted_lines || "超出阈值"} 行（单文件超过 2,000 行自动截断）。
+                  {t(
+                    `Omitted ${file().omitted_lines || "extra"} lines (auto-truncated above 2,000 lines per file).`,
+                    `已省略 ${file().omitted_lines || "超出阈值"} 行（单文件超过 2,000 行自动截断）。`,
+                  )}
                 </div>
               </Show>
             </Show>

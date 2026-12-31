@@ -11,34 +11,22 @@ pub mod runtime;
 mod turn;
 
 use crate::adapters::opencode_acp::AcpSpawnConfig;
-use crate::attention::evaluate_toast;
 use crate::coordinator;
 use crate::event_hub::EventHub;
 use crate::protocol::{
-    new_id, EventKind, EventSource, GlobalSettings, HubEnvelope, NewEvent, Task,
+    format_bytes_short, new_id, EventKind, EventSource, GlobalSettings, NewEvent, Task,
 };
 use crate::quota::QuotaBreach;
 use crate::security::vault_guard::VaultApprovals;
 use crate::store::EventStore;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdapterCapabilities {
-    pub adapter_kind: String,
-    pub supports_acp: bool,
-    pub supports_session_resume: bool,
-    pub supports_permission_prompts: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct TurnOutcome {
-    pub halted_by_guard: bool,
-    pub cancelled: bool,
     pub rework_prompt: Option<String>,
 }
 
@@ -59,10 +47,8 @@ pub struct AdapterRunContext {
 
 #[async_trait::async_trait]
 pub trait AgentAdapter: Send + Sync {
-    /// Adapter identifier: `"opencode"` | `"claude_code"` | `"codex"`
+    /// Adapter identifier: `"opencode"` | `"claude_code"` | `"codex"` | `"cursor"` | `"pi"`
     fn kind(&self) -> &'static str;
-
-    fn capabilities(&self) -> AdapterCapabilities;
 
     /// Probes host binary (with optional user override) for LIVE/DEMO detection.
     fn probe_binary(&self, override_path: Option<&str>) -> Option<PathBuf>;
@@ -82,17 +68,6 @@ pub trait AgentAdapter: Send + Sync {
     async fn run_turn(&self, ctx: AdapterRunContext) -> Result<TurnOutcome, String>;
 }
 
-fn format_bytes_human_short(bytes: i64) -> String {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("{:.2} GB", mb / 1024.0)
-    } else if mb >= 1.0 {
-        format!("{:.0} MB", mb)
-    } else {
-        format!("{:.0} KB", (bytes as f64 / 1024.0).max(0.0))
-    }
-}
-
 /// Emits a unified `DecisionRequired` card when any `QuotaBreach` (disk, timeout, or consecutive errors) trips.
 pub fn emit_quota_breach_card(
     store: &EventStore,
@@ -109,7 +84,7 @@ pub fn emit_quota_breach_card(
         } => {
             let dirs_text = top_dirs
                 .iter()
-                .map(|(n, b)| format!("  {n:<22} {}", format_bytes_human_short(*b)))
+                .map(|(n, b)| format!("  {n:<22} {}", format_bytes_short(*b)))
                 .collect::<Vec<_>>()
                 .join("\n");
             let ctx = if dirs_text.is_empty() {
@@ -122,8 +97,8 @@ pub fn emit_quota_breach_card(
                 "kind": "quota",
                 "summary": format!(
                     "Worktree 磁盘增量已达 {}（超出当前配额上限 {}），Harness 已暂停子进程。",
-                    format_bytes_human_short(delta_bytes),
-                    format_bytes_human_short(limit_bytes)
+                    format_bytes_short(delta_bytes),
+                    format_bytes_short(limit_bytes)
                 ),
                 "context_preview": ctx,
                 "actions": [
@@ -177,15 +152,7 @@ pub fn emit_quota_breach_card(
 }
 
 fn emit_event(store: &EventStore, hub: &EventHub, new_ev: NewEvent) {
-    if let Ok((event, task)) = store.append_event(new_ev) {
-        let toast = evaluate_toast(&event, task.as_ref());
-        hub.publish(HubEnvelope {
-            event: event.clone(),
-            task: task.clone(),
-            toast,
-        });
-        coordinator::report_task_transition(store, hub, &event, task.as_ref());
-    }
+    let _ = coordinator::append_and_broadcast(store, hub, new_ev);
 }
 
 pub fn normalize_adapter_kind(raw: &str) -> &'static str {
@@ -195,6 +162,17 @@ pub fn normalize_adapter_kind(raw: &str) -> &'static str {
         "cursor" | "cursor-agent" | "cursor_agent" => "cursor",
         "pi" => "pi",
         _ => "opencode",
+    }
+}
+
+pub fn probe_adapter_binary(kind: &str, settings: &GlobalSettings) -> Option<PathBuf> {
+    let override_bin = settings.adapter_bin(kind);
+    match normalize_adapter_kind(kind) {
+        "claude_code" => claude_code::resolve_claude_binary(override_bin),
+        "codex" => codex::resolve_codex_binary(override_bin),
+        "cursor" => cursor::resolve_cursor_binary(override_bin),
+        "pi" => pi_cli::resolve_pi_binary(override_bin),
+        _ => opencode_acp::resolve_opencode_binary_with_override(override_bin),
     }
 }
 

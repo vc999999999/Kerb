@@ -1,8 +1,24 @@
 import { Play, Trash2 } from "lucide-solid";
 import { Show } from "solid-js";
-import { dnaKindLabel } from "../../api/harness";
 import { t } from "../../i18n";
-import type { HarnessRule } from "../../types/extensions";
+import type { HarnessRule, HarnessRuleKind } from "../../types/protocol";
+
+export function dnaKindLabel(kind: HarnessRuleKind): string {
+  switch (kind) {
+    case "guard_allow":
+      return t("ALLOW", "放行");
+    case "guard_deny":
+      return t("DENY", "拦截");
+    case "verify_gate":
+      return t("GATE", "门禁");
+    case "pitfall":
+      return t("PITFALL", "避坑");
+    case "route_pref":
+      return t("ROUTE", "路由");
+    default:
+      return kind;
+  }
+}
 
 export function DnaRuleRow(props: {
   rule: HarnessRule;

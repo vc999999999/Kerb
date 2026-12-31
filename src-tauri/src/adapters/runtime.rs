@@ -82,20 +82,7 @@ fn report_failure(store: &EventStore, hub: &EventHub, task: &Task, reason: &str)
     });
     match result {
         Ok((event, updated)) => {
-            let scope = crate::harness::dna::classify_scope(&task.title, &[]);
-            let fp = crate::harness::dna::normalize_command_fingerprint(reason)
-                .unwrap_or_else(|| reason.chars().take(60).collect());
-            crate::harness::dna::record_friction(
-                store,
-                &task.project_id,
-                Some(&task.id),
-                "error_hit",
-                &task.adapter_kind,
-                &scope,
-                &fp,
-                reason,
-            );
-            crate::harness::dna::record_task_outcome(store, task, "failed", &[]);
+            super::turn::record_turn_failure_dna(store, task, reason);
             let toast = crate::attention::evaluate_toast(&event, updated.as_ref());
             hub.publish(HubEnvelope {
                 event: event.clone(),
@@ -172,6 +159,22 @@ impl RuntimeManager {
             .unwrap_or(true)
     }
 
+    pub async fn wait_until_stopped(
+        &self,
+        task_id: &str,
+        timeout: std::time::Duration,
+        err_msg: &str,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.is_task_running(task_id) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(err_msg.to_string());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        Ok(())
+    }
+
     pub fn allow_vault_rule_for_task(&self, task_id: &str, rule_key: &str) {
         self.vault_approvals.allow_for_task(task_id, rule_key);
     }
@@ -237,15 +240,8 @@ impl RuntimeManager {
             {
                 return Err("已启用的 macOS 沙盒不可用".into());
             }
-            let raw = match adapter.kind() {
-                "claude_code" => &settings.claude_bin,
-                "codex" => &settings.codex_bin,
-                "cursor" => &settings.cursor_bin,
-                "pi" => &settings.pi_bin,
-                _ => &settings.opencode_bin,
-            };
             let bin = adapter
-                .probe_binary(Some(raw))
+                .probe_binary(settings.adapter_bin(adapter.kind()))
                 .ok_or_else(|| format!("未找到可执行的 {} CLI", adapter.kind()))?;
             let spawn = adapter.build_spawn(
                 bin,
@@ -331,14 +327,9 @@ impl RuntimeManager {
                                 cur_sampling = new_sampling;
                                 cur_prompt = next_prompt;
                                 let settings = store.get_global_settings();
-                                let raw = match adapter.kind() {
-                                    "claude_code" => &settings.claude_bin,
-                                    "codex" => &settings.codex_bin,
-                                    "cursor" => &settings.cursor_bin,
-                                    "pi" => &settings.pi_bin,
-                                    _ => &settings.opencode_bin,
-                                };
-                                if let Some(bin) = adapter.probe_binary(Some(raw)) {
+                                if let Some(bin) =
+                                    adapter.probe_binary(settings.adapter_bin(adapter.kind()))
+                                {
                                     cur_spawn = adapter.build_spawn(
                                         bin,
                                         initial_cwd.clone(),
@@ -458,7 +449,7 @@ impl RuntimeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::{AdapterCapabilities, TurnOutcome};
+    use crate::adapters::TurnOutcome;
     use crate::protocol::GlobalSettings;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -469,15 +460,6 @@ mod tests {
     impl AgentAdapter for PanickingAdapter {
         fn kind(&self) -> &'static str {
             "codex"
-        }
-
-        fn capabilities(&self) -> AdapterCapabilities {
-            AdapterCapabilities {
-                adapter_kind: "codex".to_string(),
-                supports_acp: false,
-                supports_session_resume: false,
-                supports_permission_prompts: false,
-            }
         }
 
         fn probe_binary(&self, _override_path: Option<&str>) -> Option<PathBuf> {
@@ -633,15 +615,6 @@ mod tests {
     impl AgentAdapter for VerifyReworkAdapter {
         fn kind(&self) -> &'static str {
             "codex"
-        }
-
-        fn capabilities(&self) -> AdapterCapabilities {
-            AdapterCapabilities {
-                adapter_kind: "codex".to_string(),
-                supports_acp: false,
-                supports_session_resume: false,
-                supports_permission_prompts: false,
-            }
         }
 
         fn probe_binary(&self, _override_path: Option<&str>) -> Option<PathBuf> {

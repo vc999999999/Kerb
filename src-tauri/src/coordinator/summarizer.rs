@@ -2,18 +2,10 @@
 //! Enforces <= 3 sentences and <= 120 characters with instant deterministic fallback
 //! and an 8-second async budget wrapper.
 
+use crate::protocol::format_bytes_short;
 use crate::worktree::WorktreeDiffSummary;
 
 const MAX_ACCEPTANCE_SUMMARY_CHARS: usize = 120;
-
-fn format_bytes_short(bytes: i64) -> String {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1.0 {
-        format!("{mb:.1} MB")
-    } else {
-        format!("{:.0} KB", (bytes as f64 / 1024.0).max(0.0))
-    }
-}
 
 fn first_sentences(raw: &str, max_sentences: usize, max_chars: usize) -> String {
     let cleaned = raw
@@ -90,23 +82,6 @@ pub fn summarize_acceptance(
         trimmed
     } else {
         joined
-    }
-}
-
-/// Async wrapper enforcing Section 8.2's 8-second budget with guaranteed deterministic fallback.
-pub async fn summarize_acceptance_async(
-    diff: &WorktreeDiffSummary,
-    assistant_text: &str,
-    test_status: &str,
-) -> String {
-    let fallback = summarize_acceptance(diff, assistant_text, test_status);
-    match tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        fallback.clone()
-    })
-    .await
-    {
-        Ok(res) => res,
-        Err(_) => fallback,
     }
 }
 

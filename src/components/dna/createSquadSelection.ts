@@ -3,10 +3,10 @@ import {
   classifyPromptScope,
   harnessApi,
   loadSquadPool,
-  onHarnessDnaChanged,
   saveSquadPool,
 } from "../../api/harness";
-import type { AdapterKind, HarnessRule } from "../../types/extensions";
+import { appStore } from "../../store/appStore";
+import type { AdapterKind, HarnessRule } from "../../types/protocol";
 import { availableAdaptersForProject } from "./SquadAgentPicker";
 
 export function createSquadSelection(
@@ -36,29 +36,23 @@ export function createSquadSelection(
 
   createEffect(() => {
     const id = projectId();
+    void appStore.dnaRevision;
     setRouteRules([]);
     if (!enabled() || !id) return;
 
     let active = true;
-    let revision = 0;
-    const refresh = () => {
-      const current = ++revision;
-      void harnessApi
-        .getDna(id)
-        .then(({ rules }) => {
-          if (active && current === revision) {
-            setRouteRules(rules.filter((rule) => rule.kind === "route_pref" && rule.enabled));
-          }
-        })
-        .catch(() => {
-          if (active && current === revision) setRouteRules([]);
-        });
-    };
-    refresh();
-    const unsubscribe = onHarnessDnaChanged(refresh);
+    void harnessApi
+      .getDna(id)
+      .then(({ rules }) => {
+        if (active) {
+          setRouteRules(rules.filter((rule) => rule.kind === "route_pref" && rule.enabled));
+        }
+      })
+      .catch(() => {
+        if (active) setRouteRules([]);
+      });
     onCleanup(() => {
       active = false;
-      unsubscribe();
     });
   });
 

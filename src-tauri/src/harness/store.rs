@@ -314,33 +314,18 @@ pub fn list_pending_proposals(
 ) -> Result<Vec<HarnessProposal>, String> {
     let filtered = project_id.filter(|s| !s.trim().is_empty() && *s != "all");
     let conn = store.conn();
-    if let Some(pid) = filtered {
-        let sql = format!(
-            "SELECT {PROPOSAL_COLS} FROM harness_proposals
-             WHERE project_id = ?1 AND status = 'pending'
-             ORDER BY evidence_count DESC, created_at DESC"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![pid], proposal_from_row)
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        Ok(rows)
-    } else {
-        let sql = format!(
-            "SELECT {PROPOSAL_COLS} FROM harness_proposals
-             WHERE status = 'pending'
-             ORDER BY evidence_count DESC, created_at DESC"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], proposal_from_row)
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        Ok(rows)
-    }
+    let sql = format!(
+        "SELECT {PROPOSAL_COLS} FROM harness_proposals
+         WHERE (?1 IS NULL OR project_id = ?1) AND status = 'pending'
+         ORDER BY evidence_count DESC, created_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![filtered], proposal_from_row)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
 }
 
 pub fn get_proposal(store: &EventStore, proposal_id: &str) -> Result<HarnessProposal, String> {

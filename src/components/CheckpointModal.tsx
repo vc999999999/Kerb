@@ -9,6 +9,7 @@ import {
 } from "../store/appStore";
 import { formatHHMM } from "../utils/format";
 import { HoldConfirmButton } from "./ui/HoldConfirmButton";
+import { ModalShell } from "./ui/ModalShell";
 
 export function CheckpointModal() {
   const [busyId, setBusyId] = createSignal<string | null>(null);
@@ -54,19 +55,12 @@ export function CheckpointModal() {
   return (
     <Show when={task()}>
       {(t) => (
-        <div
-          class="modal-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) close();
-          }}
+        <ModalShell
+          open
+          onClose={close}
+          width="min(520px, 92vw)"
+          title={`${tr("Checkpoints", "检查点")} · ${t().title}`}
         >
-          <div class="modal" style={{ width: "min(520px, 92vw)" }}>
-            <div class="modal-header">
-              <h2 class="modal-title">{tr("Checkpoints", "检查点")} · {t().title}</h2>
-              <button type="button" class="btn ghost sm" onClick={close}>
-                {tr("Close", "关闭")} <span class="kbd">ESC</span>
-              </button>
-            </div>
 
             <Show
               when={checkpoints().length > 0}
@@ -115,8 +109,7 @@ export function CheckpointModal() {
                 </For>
               </div>
             </Show>
-          </div>
-        </div>
+        </ModalShell>
       )}
     </Show>
   );

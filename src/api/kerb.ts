@@ -1,21 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  Autopilot,
+  AutopilotCreateInput,
+  AutopilotRunResult,
   BlockedKind,
   BootstrapState,
-  CompactionReport,
-  CoordinatorReply,
   DiffFileSnapshot,
   ExternalOpenTarget,
   GlobalSettings,
   HubEnvelope,
-  MemoryArchiveItem,
   MemoryCreateInput,
-  MemoryItem,
-  MemorySleepReport,
-  MemoryUpdateInput,
   MergeSafetyStatus,
-  OrphanWorktreeInfo,
   PlanTaskItem,
   Project,
   QuickInitResult,
@@ -23,231 +19,102 @@ import type {
   RuntimeStatus,
   SetGlobalSettingsResult,
   SetProjectRepoResult,
+  SteerTaskResult,
   Task,
   TaskDetail,
 } from "../types/protocol";
 
-export const HARNESS_EVENT_CHANNEL = "kerb://harness-event";
-export const FOCUS_TASK_CHANNEL = "kerb://focus-task";
+const HARNESS_EVENT_CHANNEL = "kerb://harness-event";
 
 export const kerbApi = {
-  getBootstrapState(): Promise<BootstrapState> {
-    return invoke<BootstrapState>("get_bootstrap_state");
-  },
-  getRuntimeStatus(projectId?: string): Promise<RuntimeStatus> {
-    return invoke<RuntimeStatus>("get_runtime_status", {
-      projectId: projectId ?? null,
-    });
-  },
-  getAllRuntimeStatuses(): Promise<Record<string, RuntimeStatus>> {
-    return invoke<Record<string, RuntimeStatus>>("get_all_runtime_statuses");
-  },
-  getGlobalSettings(): Promise<GlobalSettings> {
-    return invoke<GlobalSettings>("get_global_settings");
-  },
-  updateGlobalSettings(settings: GlobalSettings): Promise<SetGlobalSettingsResult> {
-    return invoke<SetGlobalSettingsResult>("update_global_settings", { settings });
-  },
-  updateCoordinatorInstructions(
-    projectId: string,
-    instructions: string,
-  ): Promise<Project> {
-    return invoke<Project>("update_coordinator_instructions", {
-      projectId,
-      instructions,
-    });
-  },
-  updateProjectAdapter(
-    projectId: string,
-    adapterOverride: string | null,
-  ): Promise<Project> {
-    return invoke<Project>("update_project_adapter", {
-      projectId,
-      adapterOverride,
-    });
-  },
-  pickDirectory(): Promise<string | null> {
-    return invoke<string | null>("pick_directory");
-  },
-  scanOrphanWorktrees(): Promise<OrphanWorktreeInfo[]> {
-    return invoke<OrphanWorktreeInfo[]>("scan_orphan_worktrees");
-  },
-  cleanOrphanWorktrees(): Promise<[number, number]> {
-    return invoke<[number, number]>("clean_orphan_worktrees");
-  },
-  getTaskLiveDiff(taskId: string): Promise<DiffFileSnapshot[]> {
-    return invoke<DiffFileSnapshot[]>("get_task_live_diff", { taskId });
-  },
-  confirmDispatchPlan(
-    projectId: string,
-    items: PlanTaskItem[],
-    planId?: string,
-  ): Promise<Task[]> {
-    return invoke<Task[]>("confirm_dispatch_plan", {
-      projectId,
-      items,
-      planId: planId ?? null,
-    });
-  },
-  cancelDispatchPlan(projectId: string, planId: string): Promise<void> {
-    return invoke<void>("cancel_dispatch_plan", { projectId, planId });
-  },
-  compactColdEvents(retentionDays = 30): Promise<CompactionReport> {
-    return invoke<CompactionReport>("compact_cold_events", { retentionDays });
-  },
-  readEventBlob(rawRef: string): Promise<string> {
-    return invoke<string>("read_event_blob", { rawRef });
-  },
-  sendCoordinatorMessage(projectId: string, message: string): Promise<CoordinatorReply> {
-    return invoke<CoordinatorReply>("send_coordinator_message", { projectId, message });
-  },
-  setProjectRepo(projectId: string, repoPath: string): Promise<SetProjectRepoResult> {
-    return invoke<SetProjectRepoResult>("set_project_repo", { projectId, repoPath });
-  },
-  addProject(
-    repoPath: string,
-    coordinatorInstructions?: string,
-  ): Promise<SetProjectRepoResult> {
-    return invoke<SetProjectRepoResult>("add_project", {
+  getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
+  getRuntimeStatus: (projectId?: string) =>
+    invoke<RuntimeStatus>("get_runtime_status", { projectId: projectId ?? null }),
+  getAllRuntimeStatuses: () => invoke<Record<string, RuntimeStatus>>("get_all_runtime_statuses"),
+  getGlobalSettings: () => invoke<GlobalSettings>("get_global_settings"),
+  updateGlobalSettings: (settings: GlobalSettings) =>
+    invoke<SetGlobalSettingsResult>("update_global_settings", { settings }),
+  updateCoordinatorInstructions: (projectId: string, instructions: string) =>
+    invoke<Project>("update_coordinator_instructions", { projectId, instructions }),
+  updateProjectAdapter: (projectId: string, adapterOverride: string | null) =>
+    invoke<Project>("update_project_adapter", { projectId, adapterOverride }),
+  pickDirectory: () => invoke<string | null>("pick_directory"),
+  cleanOrphanWorktrees: () => invoke<[number, number]>("clean_orphan_worktrees"),
+  getTaskLiveDiff: (taskId: string) => invoke<DiffFileSnapshot[]>("get_task_live_diff", { taskId }),
+  confirmDispatchPlan: (projectId: string, items: PlanTaskItem[], planId?: string) =>
+    invoke<Task[]>("confirm_dispatch_plan", { projectId, items, planId: planId ?? null }),
+  cancelDispatchPlan: (projectId: string, planId: string) =>
+    invoke<void>("cancel_dispatch_plan", { projectId, planId }),
+  setProjectRepo: (projectId: string, repoPath: string) =>
+    invoke<SetProjectRepoResult>("set_project_repo", { projectId, repoPath }),
+  addProject: (repoPath: string, coordinatorInstructions?: string) =>
+    invoke<SetProjectRepoResult>("add_project", {
       repoPath,
       coordinatorInstructions: coordinatorInstructions ?? null,
-    });
-  },
-  quickInitWorkspace(): Promise<QuickInitResult> {
-    return invoke<QuickInitResult>("quick_init_workspace");
-  },
-  removeProject(projectId: string): Promise<void> {
-    return invoke<void>("remove_project", { projectId });
-  },
-  cancelTask(taskId: string): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("cancel_task", { taskId });
-  },
-  steerTaskSampling(taskId: string, samplingToken: string): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("steer_task_sampling", { taskId, samplingToken });
-  },
-  retryTask(taskId: string): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("retry_task", { taskId });
-  },
-  archiveTask(taskId: string, force = false): Promise<HubEnvelope[]> {
-    return invoke<HubEnvelope[]>("archive_task", { taskId, force });
-  },
-  deleteTask(taskId: string, force = true): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("delete_task", { taskId, force });
-  },
-  diffCheckpoint(taskId: string, checkpointId: string): Promise<DiffFileSnapshot[]> {
-    return invoke<DiffFileSnapshot[]>("diff_checkpoint", { taskId, checkpointId });
-  },
-  restoreCheckpoint(taskId: string, checkpointId: string): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("restore_checkpoint", { taskId, checkpointId });
-  },
-  getMergeSafety(taskId: string): Promise<MergeSafetyStatus> {
-    return invoke<MergeSafetyStatus>("get_merge_safety", { taskId });
-  },
-  getTaskDetail(taskId: string): Promise<TaskDetail> {
-    return invoke<TaskDetail>("get_task_detail", { taskId });
-  },
-  ackTaskAlert(taskId: string): Promise<Task> {
-    return invoke<Task>("ack_task_alert", { taskId });
-  },
-  toggleTaskMute(taskId: string): Promise<Task> {
-    return invoke<Task>("toggle_task_mute", { taskId });
-  },
-  createTask(projectId: string, title: string, prompt: string): Promise<Task> {
-    return invoke<Task>("create_task", { projectId, title, prompt });
-  },
-  sendTaskMessage(taskId: string, body: string): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("send_task_message", { taskId, body });
-  },
-  resolveDecision(
+    }),
+  quickInitWorkspace: () => invoke<QuickInitResult>("quick_init_workspace"),
+  removeProject: (projectId: string) => invoke<void>("remove_project", { projectId }),
+  cancelTask: (taskId: string) => invoke<HubEnvelope>("cancel_task", { taskId }),
+  steerTask: (taskId: string, body: string) =>
+    invoke<SteerTaskResult>("steer_task", { taskId, body }),
+  steerTaskSampling: (taskId: string, samplingToken: string) =>
+    invoke<HubEnvelope>("steer_task_sampling", { taskId, samplingToken }),
+  retryTask: (taskId: string) => invoke<HubEnvelope>("retry_task", { taskId }),
+  deleteTask: (taskId: string, force = true) =>
+    invoke<HubEnvelope>("delete_task", { taskId, force }),
+  diffCheckpoint: (taskId: string, checkpointId: string) =>
+    invoke<DiffFileSnapshot[]>("diff_checkpoint", { taskId, checkpointId }),
+  restoreCheckpoint: (taskId: string, checkpointId: string) =>
+    invoke<HubEnvelope>("restore_checkpoint", { taskId, checkpointId }),
+  getMergeSafety: (taskId: string) => invoke<MergeSafetyStatus>("get_merge_safety", { taskId }),
+  getTaskDetail: (taskId: string) => invoke<TaskDetail>("get_task_detail", { taskId }),
+  ackTaskAlert: (taskId: string) => invoke<Task>("ack_task_alert", { taskId }),
+  sendTaskMessage: (taskId: string, body: string) =>
+    invoke<HubEnvelope>("send_task_message", { taskId, body }),
+  resolveDecision: (
     taskId: string,
     cardId: string,
     kind: BlockedKind,
     actionId: string,
     actionLabel: string,
-  ): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("resolve_decision", {
+  ) =>
+    invoke<HubEnvelope>("resolve_decision", {
       taskId,
       cardId,
       kind,
       actionId,
       actionLabel,
-    });
-  },
-  saveReviewComment(
+    }),
+  saveReviewComment: (
     taskId: string,
     filePath: string,
     lineNumber: number,
     side: string,
     body: string,
-  ): Promise<ReviewComment> {
-    return invoke<ReviewComment>("save_review_comment", {
+  ) =>
+    invoke<ReviewComment>("save_review_comment", {
       taskId,
       filePath,
       lineNumber,
       side,
       body,
-    });
-  },
-  deleteReviewComment(commentId: string): Promise<void> {
-    return invoke<void>("delete_review_comment", { commentId });
-  },
-  submitReviewComments(taskId: string): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("submit_review_comments", { taskId });
-  },
-  mergeTask(taskId: string): Promise<HubEnvelope[]> {
-    return invoke<HubEnvelope[]>("merge_task", { taskId });
-  },
-  openTaskWorkspace(taskId: string, target: ExternalOpenTarget): Promise<void> {
-    return invoke<void>("open_task_workspace", { taskId, target });
-  },
-  simulateEvent(kind: string, taskId?: string): Promise<HubEnvelope> {
-    return invoke<HubEnvelope>("simulate_event", {
-      kind,
-      taskId: taskId ?? null,
-    });
-  },
-  listMemories(
-    projectId?: string | null,
-    category?: string | null,
-    query?: string | null,
-    offset = 0,
-  ): Promise<MemoryItem[]> {
-    return invoke<MemoryItem[]>("list_memories", {
-      projectId: projectId ?? null,
-      category: category ?? null,
-      query: query ?? null,
-      offset,
-    });
-  },
-  createMemory(input: MemoryCreateInput): Promise<MemoryItem> {
-    return invoke<MemoryItem>("create_memory", { input });
-  },
-  updateMemory(id: string, input: MemoryUpdateInput): Promise<MemoryItem> {
-    return invoke<MemoryItem>("update_memory", { id, input });
-  },
-  archiveMemory(id: string): Promise<void> {
-    return invoke<void>("archive_memory", { id });
-  },
-  listMemoryArchive(projectId: string | null, offset = 0): Promise<MemoryArchiveItem[]> {
-    return invoke<MemoryArchiveItem[]>("list_memory_archive", { projectId, offset });
-  },
-  restoreMemory(archiveId: string): Promise<MemoryItem> {
-    return invoke<MemoryItem>("restore_memory", { archiveId });
-  },
-  runMemorySleep(): Promise<MemorySleepReport> {
-    return invoke<MemorySleepReport>("run_memory_sleep");
-  },
-  addProjectSqlGuard(projectId: string, tableName: string): Promise<void> {
-    return invoke("add_project_sql_guard", { projectId, tableName });
-  },
-  onHarnessEvent(handler: (env: HubEnvelope) => void): Promise<UnlistenFn> {
-    return listen<HubEnvelope>(HARNESS_EVENT_CHANNEL, (event) => {
-      handler(event.payload);
-    });
-  },
-  onFocusTask(handler: (taskId: string) => void): Promise<UnlistenFn> {
-    return listen<string>(FOCUS_TASK_CHANNEL, (event) => {
-      handler(event.payload);
-    });
-  },
+    }),
+  deleteReviewComment: (commentId: string) =>
+    invoke<void>("delete_review_comment", { commentId }),
+  submitReviewComments: (taskId: string) =>
+    invoke<HubEnvelope>("submit_review_comments", { taskId }),
+  mergeTask: (taskId: string) => invoke<HubEnvelope[]>("merge_task", { taskId }),
+  openTaskWorkspace: (taskId: string, target: ExternalOpenTarget) =>
+    invoke<void>("open_task_workspace", { taskId, target }),
+  simulateEvent: (kind: string, taskId?: string) =>
+    invoke<HubEnvelope>("simulate_event", { kind, taskId: taskId ?? null }),
+  createMemory: (input: MemoryCreateInput) => invoke("create_memory", { input }),
+  listAutopilots: () => invoke<Autopilot[]>("list_autopilots"),
+  createAutopilot: (input: AutopilotCreateInput) => invoke<Autopilot>("create_autopilot", { input }),
+  toggleAutopilot: (id: string, enabled: boolean) =>
+    invoke<Autopilot>("toggle_autopilot", { id, enabled }),
+  deleteAutopilot: (id: string) => invoke<void>("delete_autopilot", { id }),
+  runAutopilotNow: (id: string) => invoke<AutopilotRunResult>("run_autopilot_now", { id }),
+  onHarnessEvent: (handler: (env: HubEnvelope) => void): Promise<UnlistenFn> =>
+    listen<HubEnvelope>(HARNESS_EVENT_CHANNEL, (event) => handler(event.payload)),
 };

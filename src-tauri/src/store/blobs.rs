@@ -116,11 +116,6 @@ pub fn maybe_spill_payload_with_meta(
     (out, Some(meta))
 }
 
-/// Backward-compatible wrapper around `maybe_spill_payload_with_meta`.
-pub fn maybe_spill_payload(event_id: &str, payload: &Value, blobs_dir: &Path) -> Value {
-    maybe_spill_payload_with_meta(event_id, payload, blobs_dir).0
-}
-
 /// Safely reads an externalized blob log confined to `blobs_dir`.
 pub fn read_blob_confined(raw_ref: &str, blobs_dir: &Path) -> Result<String, String> {
     let trimmed = raw_ref.trim();

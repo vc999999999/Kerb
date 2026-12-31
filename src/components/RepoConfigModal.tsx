@@ -3,6 +3,7 @@ import { createEffect, createSignal, For, Show } from "solid-js";
 import { kerbApi } from "../api/kerb";
 import { openHarnessDnaModal } from "../api/harness";
 import { t } from "../i18n";
+import { ModalShell } from "./ui/ModalShell";
 import {
   addNewProject,
   appStore,
@@ -104,24 +105,12 @@ export function RepoConfigModal() {
   };
 
   return (
-    <Show when={appStore.repoModalOpen}>
-      <div
-        class="modal-backdrop"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) setAppStore("repoModalOpen", false);
-        }}
-      >
-        <div class="modal" style={{ width: "min(600px, 94vw)" }}>
-          <div class="modal-header">
-            <h2 class="modal-title">{t("Workspaces", "工作区")}</h2>
-            <button
-              type="button"
-              class="btn ghost sm"
-              onClick={() => setAppStore("repoModalOpen", false)}
-            >
-              {t("Close", "关闭")} <span class="kbd">ESC</span>
-            </button>
-          </div>
+    <ModalShell
+      open={appStore.repoModalOpen}
+      onClose={() => setAppStore("repoModalOpen", false)}
+      width="min(600px, 94vw)"
+      title={t("Workspaces", "工作区")}
+    >
 
           <div style={{ "font-size": "12.5px", color: "var(--text-muted)" }}>
             {t(
@@ -308,8 +297,6 @@ export function RepoConfigModal() {
               {t("Done", "完成")}
             </button>
           </div>
-        </div>
-      </div>
-    </Show>
+    </ModalShell>
   );
 }

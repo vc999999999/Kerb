@@ -136,7 +136,6 @@ function syncTaskCard(task: Task, previous: Task["state"] | undefined): void {
   if (group === "gone") {
     setAppStore(
       produce((draft) => {
-        if (draft.pinnedFrontId === cardId) draft.pinnedFrontId = null;
         if (draft.expandedCardId === cardId) draft.expandedCardId = null;
         if (draft.checkpointModalTaskId === id) draft.checkpointModalTaskId = null;
         if (draft.discardConfirmTaskId === id) draft.discardConfirmTaskId = null;

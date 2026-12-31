@@ -13,8 +13,8 @@ import {
   setAppStore,
 } from "../store/appStore";
 import { t } from "../i18n";
-import { harnessApi, onHarnessDnaChanged, openHarnessDnaModal } from "../api/harness";
-import type { HarnessProposal } from "../types/extensions";
+import { harnessApi, openHarnessDnaModal } from "../api/harness";
+import type { HarnessProposal } from "../types/protocol";
 import { errorMessage } from "../utils/errors";
 import { TaskInspector } from "./deck/TaskInspector";
 import { TaskTray } from "./deck/TaskTray";
@@ -88,13 +88,10 @@ function createProposals(decisionCount: () => number, readyCount: () => number) 
 
   createEffect(() => {
     void appStore.activeProjectId;
+    void appStore.dnaRevision;
     void decisionCount();
     void readyCount();
     void loadDnaProposals();
-  });
-
-  createEffect(() => {
-    onCleanup(onHarnessDnaChanged(() => void loadDnaProposals()));
   });
 
   const handleProposalAction = async (id: string, adopt: boolean) => {
@@ -197,6 +194,11 @@ export function FocusDeck() {
     onCleanup(() => window.clearInterval(id));
   });
 
+  const activeKey = createMemo(() => {
+    const c = expandedCapsule();
+    return c ? `${c.kind}:${c.id}` : null;
+  });
+
   return (
     <main class={`fleet-stage ${totalCount() === 0 ? "empty" : ""}`}>
       <Show
@@ -218,8 +220,10 @@ export function FocusDeck() {
             <WorktreeSlots tasks={runnings()} />
           </section>
           <aside class="fleet-inspector" aria-label="Command deck and task inspector">
-            <Show when={expandedCapsule()} keyed fallback={<SquadCommandDeck />}>
-              {(item) => <TaskInspector item={item} />}
+            <Show when={activeKey()} keyed fallback={<SquadCommandDeck />}>
+              <Show when={expandedCapsule()}>
+                {(item) => <TaskInspector item={item()} now={nowMs()} />}
+              </Show>
             </Show>
           </aside>
         </div>

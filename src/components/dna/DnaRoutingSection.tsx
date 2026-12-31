@@ -1,7 +1,7 @@
 import { Trash2 } from "lucide-solid";
 import { createSignal, For, Show } from "solid-js";
 import { t } from "../../i18n";
-import type { AdapterKind, AgentRouteStat, HarnessRule } from "../../types/extensions";
+import type { AdapterKind, AgentRouteStat, HarnessRule } from "../../types/protocol";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 
 const SCOPE_OPTIONS = ["rust", "frontend", "tests", "docs", "general"] as const;

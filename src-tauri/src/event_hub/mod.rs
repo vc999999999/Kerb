@@ -5,7 +5,6 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast;
 
 pub const HARNESS_EVENT_CHANNEL: &str = "kerb://harness-event";
-pub const FOCUS_TASK_CHANNEL: &str = "kerb://focus-task";
 
 pub struct EventHub {
     tx: broadcast::Sender<HubEnvelope>,
@@ -29,19 +28,6 @@ impl EventHub {
 
     pub fn subscribe(&self) -> broadcast::Receiver<HubEnvelope> {
         self.tx.subscribe()
-    }
-
-    pub fn emit_focus_task(&self, task_id: &str) {
-        if let Ok(guard) = self.app.lock() {
-            if let Some((app, _)) = guard.as_ref() {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                let _ = app.emit(FOCUS_TASK_CHANNEL, task_id);
-            }
-        }
     }
 
     pub fn publish(&self, envelope: HubEnvelope) {

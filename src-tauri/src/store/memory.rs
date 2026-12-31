@@ -332,6 +332,35 @@ fn score_memory(
 }
 
 const FIELDS: &str = "id,project_id,category,durability,content,tags,source,importance,access_count,source_task_id,origin_time,expires_at,created_at,updated_at";
+const ARCHIVE_FIELDS: &str = "id,original_id,project_id,category,durability,content,tags,source,importance,access_count,source_task_id,origin_time,original_created_at,original_updated_at,archived_at,archived_reason,merged_into";
+
+fn insert_memory_tx(tx: &Transaction<'_>, item: &MemoryItem) -> Result<(), StoreError> {
+    let tags_json = serde_json::to_string(&item.tags)?;
+    let sql = format!(
+        "INSERT INTO memories ({FIELDS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"
+    );
+    tx.execute(
+        &sql,
+        params![
+            item.id,
+            item.project_id,
+            item.category,
+            item.durability,
+            item.content,
+            tags_json,
+            item.source,
+            item.importance,
+            item.access_count,
+            item.source_task_id,
+            item.origin_time,
+            item.expires_at,
+            item.created_at,
+            item.updated_at
+        ],
+    )?;
+    fts_upsert(tx, item)?;
+    Ok(())
+}
 
 fn search_expression(tokens: &[String], pairs: &HashSet<String>) -> String {
     let mut terms: Vec<_> = tokens
@@ -574,31 +603,7 @@ impl EventStore {
             created_at: now.clone(),
             updated_at: now,
         };
-        let tags_json = serde_json::to_string(&item.tags)?;
-        tx.execute(
-            "INSERT INTO memories (
-                id, project_id, category, durability, content, tags, source,
-                importance, access_count, source_task_id, origin_time, expires_at,
-                created_at, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![
-                item.id,
-                item.project_id,
-                item.category,
-                item.durability,
-                item.content,
-                tags_json,
-                item.source,
-                item.importance,
-                item.access_count,
-                item.source_task_id,
-                item.origin_time,
-                item.expires_at,
-                item.created_at,
-                item.updated_at
-            ],
-        )?;
-        fts_upsert(&tx, &item)?;
+        insert_memory_tx(&tx, &item)?;
         tx.commit()?;
         Ok(item)
     }
@@ -616,10 +621,7 @@ impl EventStore {
         let tx = conn.transaction()?;
         let mut item: MemoryItem = tx
             .query_row(
-                "SELECT id, project_id, category, durability, content, tags, source,
-                        importance, access_count, source_task_id, origin_time, expires_at,
-                        created_at, updated_at
-                 FROM memories WHERE id = ?1",
+                &format!("SELECT {FIELDS} FROM memories WHERE id = ?1"),
                 [id],
                 row_to_memory,
             )
@@ -700,14 +702,11 @@ impl EventStore {
         offset: usize,
     ) -> Result<Vec<MemoryArchiveItem>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, original_id, project_id, category, durability, content, tags,
-                    source, importance, access_count, source_task_id, origin_time,
-                    original_created_at, original_updated_at, archived_at, archived_reason,
-                    merged_into
-             FROM memory_archive WHERE project_id IS NULL OR project_id = ?1
-             ORDER BY archived_at DESC, id LIMIT 50 OFFSET ?2",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ARCHIVE_FIELDS} FROM memory_archive
+             WHERE project_id IS NULL OR project_id = ?1
+             ORDER BY archived_at DESC, id LIMIT 50 OFFSET ?2"
+        ))?;
         let rows = stmt.query_map(params![project_id, offset as i64], row_to_archive)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -717,11 +716,7 @@ impl EventStore {
         let tx = conn.transaction()?;
         let arch: MemoryArchiveItem = tx
             .query_row(
-                "SELECT id, original_id, project_id, category, durability, content, tags,
-                        source, importance, access_count, source_task_id, origin_time,
-                        original_created_at, original_updated_at, archived_at, archived_reason,
-                        merged_into
-                 FROM memory_archive WHERE id = ?1",
+                &format!("SELECT {ARCHIVE_FIELDS} FROM memory_archive WHERE id = ?1"),
                 [archive_id],
                 row_to_archive,
             )
@@ -752,31 +747,7 @@ impl EventStore {
             created_at: arch.original_created_at,
             updated_at: now,
         };
-        let tags_json = serde_json::to_string(&item.tags)?;
-        tx.execute(
-            "INSERT INTO memories (
-                id, project_id, category, durability, content, tags, source,
-                importance, access_count, source_task_id, origin_time, expires_at,
-                created_at, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![
-                item.id,
-                item.project_id,
-                item.category,
-                item.durability,
-                item.content,
-                tags_json,
-                item.source,
-                item.importance,
-                item.access_count,
-                item.source_task_id,
-                item.origin_time,
-                item.expires_at,
-                item.created_at,
-                item.updated_at
-            ],
-        )?;
-        fts_upsert(&tx, &item)?;
+        insert_memory_tx(&tx, &item)?;
         tx.execute("DELETE FROM memory_archive WHERE id = ?1", [archive_id])?;
         tx.commit()?;
         Ok(item)
@@ -832,12 +803,7 @@ impl EventStore {
         let tx = conn.transaction()?;
 
         let all_items: Vec<MemoryItem> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, project_id, category, durability, content, tags, source,
-                        importance, access_count, source_task_id, origin_time, expires_at,
-                        created_at, updated_at
-                 FROM memories",
-            )?;
+            let mut stmt = tx.prepare(&format!("SELECT {FIELDS} FROM memories"))?;
             let v: Vec<MemoryItem> = stmt.query_map([], row_to_memory)?.flatten().collect();
             v
         };

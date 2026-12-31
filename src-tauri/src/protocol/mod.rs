@@ -53,10 +53,6 @@ impl TaskState {
         }
     }
 
-    pub fn is_attention(self) -> bool {
-        matches!(self, TaskState::Blocked | TaskState::Failed)
-    }
-
     pub fn is_active_background(self) -> bool {
         matches!(
             self,
@@ -292,70 +288,6 @@ pub struct ReviewComment {
 // --- Typed Card Payloads ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionAction {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub key: Option<String>,
-    #[serde(default)]
-    pub style: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionRequiredPayload {
-    pub card_id: String,
-    pub kind: BlockedKind,
-    pub summary: String,
-    #[serde(default)]
-    pub context_preview: String,
-    pub actions: Vec<DecisionAction>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionResolvedPayload {
-    pub card_id: String,
-    pub kind: BlockedKind,
-    pub action_id: String,
-    pub action_label: String,
-    #[serde(default)]
-    pub disk_delta_bytes: Option<i64>,
-    #[serde(default)]
-    pub quota_delta_bytes: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCallItem {
-    pub tool: String,
-    pub summary: String,
-    pub status: String,
-    #[serde(default)]
-    pub duration_ms: Option<i64>,
-    #[serde(default)]
-    pub raw_ref: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCallBatchPayload {
-    pub count: i64,
-    pub label: String,
-    pub duration_ms: i64,
-    pub items: Vec<ToolCallItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckpointCreatedPayload {
-    pub checkpoint_id: String,
-    #[serde(default)]
-    pub sequence_num: Option<i64>,
-    pub label: String,
-    pub git_tree_oid: String,
-    #[serde(default)]
-    pub session_anchor: Option<String>,
-    pub changed_files_count: i64,
-    pub disk_delta_bytes: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangedFileStat {
     pub path: String,
     pub added: i64,
@@ -385,29 +317,12 @@ pub struct DiffFileSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AcceptanceReadyPayload {
-    pub summary: String,
-    pub changed_files: Vec<ChangedFileStat>,
-    pub disk_usage_bytes: i64,
-    pub test_status: String,
-    #[serde(default)]
-    pub test_label: Option<String>,
-    #[serde(default)]
-    pub diff_files: Vec<DiffFileSnapshot>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewCommentEntry {
     pub id: String,
     pub path: String,
     pub line: i64,
     pub side: String,
     pub body: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReviewCommentsSentPayload {
-    pub comments: Vec<ReviewCommentEntry>,
 }
 
 // --- Frontend / EventHub DTOs ---
@@ -473,6 +388,43 @@ pub struct GlobalSettings {
     /// "guardrail" (auto-approve safe worktree ops, block VaultGuard risks) | "strict" (prompt all) | "bypass" (auto-approve all)
     #[serde(default = "default_permission_policy")]
     pub permission_policy: String,
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub fn format_bytes_short(bytes: i64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else if mb >= 1.0 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{:.0} KB", (bytes as f64 / 1024.0).max(0.0))
+    }
+}
+
+impl GlobalSettings {
+    pub fn adapter_bin(&self, kind: &str) -> Option<&str> {
+        let raw = match kind.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude_code" | "claude-code" => &self.claude_bin,
+            "codex" => &self.codex_bin,
+            "cursor" | "cursor-agent" | "cursor_agent" => &self.cursor_bin,
+            "pi" | "pi_cli" | "pi-cli" => &self.pi_bin,
+            "opencode" | "opencode_acp" | "opencode-acp" => &self.opencode_bin,
+            _ => return None,
+        };
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
 }
 
 impl Default for GlobalSettings {
@@ -692,20 +644,6 @@ pub struct AutopilotCreateInput {
     #[serde(default)]
     pub precheck_command: Option<String>,
     pub interval_minutes: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FrictionEvent {
-    pub id: String,
-    pub project_id: String,
-    #[serde(default)]
-    pub task_id: Option<String>,
-    pub kind: String,
-    pub adapter_kind: String,
-    pub scope_tag: String,
-    pub fingerprint: String,
-    pub detail: String,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -27,8 +27,6 @@ pub struct MagpieConfig {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
-    #[serde(rename = "contextWindow", default)]
-    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,7 +287,7 @@ async fn post_chat_completion(
     .flatten()
 }
 
-fn extract_json_object(raw: &str) -> Option<Value> {
+pub(super) fn extract_json_object(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         if v.is_object() {
@@ -720,7 +718,6 @@ mod tests {
             api_key: "magpie-kerb".into(),
             model: "test-brain".into(),
             effort: Some("low".into()),
-            context_window: Some(64000),
         };
         let reply_raw = post_chat_completion(&cfg, "s1", "sys", "口径", 5)
             .await

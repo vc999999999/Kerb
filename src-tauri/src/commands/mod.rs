@@ -1,6 +1,5 @@
 use crate::adapters::runtime::RuntimeManager;
-use crate::adapters::{self, claude_code, codex, cursor, opencode_acp, pi_cli};
-use crate::attention::evaluate_toast;
+use crate::adapters::{self, opencode_acp};
 use crate::coordinator;
 use crate::event_hub::EventHub;
 use crate::protocol::{
@@ -122,69 +121,77 @@ fn workspace(store: &EventStore, task: &Task) -> Result<std::path::PathBuf, Stri
     worktree::task_workspace(&project, task)
 }
 
+struct HostProbe {
+    opencode: Option<std::path::PathBuf>,
+    claude: Option<std::path::PathBuf>,
+    codex: Option<std::path::PathBuf>,
+    cursor: Option<std::path::PathBuf>,
+    pi: Option<std::path::PathBuf>,
+    gemini: Option<std::path::PathBuf>,
+    brain_connected: bool,
+    brain_model: Option<String>,
+}
+
+impl HostProbe {
+    fn detect(store: &EventStore) -> Self {
+        let settings = store.get_global_settings();
+        let brain_cfg = coordinator::brain::MagpieConfig::load();
+        Self {
+            opencode: adapters::probe_adapter_binary("opencode", &settings),
+            claude: adapters::probe_adapter_binary("claude_code", &settings),
+            codex: adapters::probe_adapter_binary("codex", &settings),
+            cursor: adapters::probe_adapter_binary("cursor", &settings),
+            pi: adapters::probe_adapter_binary("pi", &settings),
+            gemini: adapters::resolve_gemini_binary(),
+            brain_connected: brain_cfg.is_some(),
+            brain_model: brain_cfg.map(|c| c.model),
+        }
+    }
+
+    fn status_for_repo(&self, repo_path: &str) -> RuntimeStatus {
+        let (repo_valid, repo_root, repo_error) = match worktree::validate_workspace(repo_path) {
+            Ok(info) => (true, Some(info.root.to_string_lossy().to_string()), None),
+            Err(err) => (false, None, Some(err.to_string())),
+        };
+        RuntimeStatus {
+            opencode_available: self.opencode.is_some(),
+            opencode_path: self
+                .opencode
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            claude_available: self.claude.is_some(),
+            claude_path: self
+                .claude
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            codex_available: self.codex.is_some(),
+            codex_path: self.codex.as_ref().map(|p| p.to_string_lossy().to_string()),
+            cursor_available: self.cursor.is_some(),
+            cursor_path: self
+                .cursor
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            pi_available: self.pi.is_some(),
+            pi_path: self.pi.as_ref().map(|p| p.to_string_lossy().to_string()),
+            gemini_available: self.gemini.is_some(),
+            gemini_path: self
+                .gemini
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            repo_valid,
+            repo_root,
+            repo_error,
+            brain_connected: self.brain_connected,
+            brain_model: self.brain_model.clone(),
+        }
+    }
+}
+
 fn build_runtime_status(store: &EventStore, repo_path: &str) -> RuntimeStatus {
     if store.is_demo() {
         return RuntimeStatus::default();
     }
-    let settings = store.get_global_settings();
-    let oc_ov =
-        (!settings.opencode_bin.trim().is_empty()).then_some(settings.opencode_bin.as_str());
-    let cl_ov = (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
-    let cx_ov = (!settings.codex_bin.trim().is_empty()).then_some(settings.codex_bin.as_str());
-    let cur_ov = (!settings.cursor_bin.trim().is_empty()).then_some(settings.cursor_bin.as_str());
-    let pi_ov = (!settings.pi_bin.trim().is_empty()).then_some(settings.pi_bin.as_str());
-
-    let oc = opencode_acp::resolve_opencode_binary_with_override(oc_ov);
-    let cl = claude_code::resolve_claude_binary(cl_ov);
-    let cx = codex::resolve_codex_binary(cx_ov);
-    let cur = cursor::resolve_cursor_binary(cur_ov);
-    let pi = pi_cli::resolve_pi_binary(pi_ov);
-    let gem = adapters::resolve_gemini_binary();
-
-    let brain_cfg = coordinator::brain::MagpieConfig::load();
-    let brain_connected = brain_cfg.is_some();
-    let brain_model = brain_cfg.map(|c| c.model);
-
-    match worktree::validate_workspace(repo_path) {
-        Ok(info) => RuntimeStatus {
-            opencode_available: oc.is_some(),
-            opencode_path: oc.map(|p| p.to_string_lossy().to_string()),
-            claude_available: cl.is_some(),
-            claude_path: cl.map(|p| p.to_string_lossy().to_string()),
-            codex_available: cx.is_some(),
-            codex_path: cx.map(|p| p.to_string_lossy().to_string()),
-            cursor_available: cur.is_some(),
-            cursor_path: cur.map(|p| p.to_string_lossy().to_string()),
-            pi_available: pi.is_some(),
-            pi_path: pi.map(|p| p.to_string_lossy().to_string()),
-            gemini_available: gem.is_some(),
-            gemini_path: gem.map(|p| p.to_string_lossy().to_string()),
-            repo_valid: true,
-            repo_root: Some(info.root.to_string_lossy().to_string()),
-            repo_error: None,
-            brain_connected,
-            brain_model,
-        },
-        Err(err) => RuntimeStatus {
-            opencode_available: oc.is_some(),
-            opencode_path: oc.map(|p| p.to_string_lossy().to_string()),
-            claude_available: cl.is_some(),
-            claude_path: cl.map(|p| p.to_string_lossy().to_string()),
-            codex_available: cx.is_some(),
-            codex_path: cx.map(|p| p.to_string_lossy().to_string()),
-            cursor_available: cur.is_some(),
-            cursor_path: cur.map(|p| p.to_string_lossy().to_string()),
-            pi_available: pi.is_some(),
-            pi_path: pi.map(|p| p.to_string_lossy().to_string()),
-            gemini_available: gem.is_some(),
-            gemini_path: gem.map(|p| p.to_string_lossy().to_string()),
-            repo_valid: false,
-            repo_root: None,
-            repo_error: Some(err.to_string()),
-            brain_connected,
-            brain_model,
-        },
-    }
+    HostProbe::detect(store).status_for_repo(repo_path)
 }
 
 fn emit_pair(
@@ -193,15 +200,26 @@ fn emit_pair(
     event: HarnessEvent,
     task: Option<Task>,
 ) -> HubEnvelope {
-    let toast = evaluate_toast(&event, task.as_ref());
-    let envelope = HubEnvelope {
-        event: event.clone(),
-        task: task.clone(),
-        toast,
-    };
-    hub.publish(envelope.clone());
-    coordinator::report_task_transition(store, hub, &event, task.as_ref());
-    envelope
+    coordinator::broadcast_stored(store, hub, event, task)
+}
+
+fn remove_linked_worktree_if_needed(
+    store: &EventStore,
+    project: &Project,
+    task: &Task,
+    force: bool,
+) -> Result<(), String> {
+    // Only delete linked worktrees (`.git` is a file); never remove a direct main repo checkout!
+    if !store.is_demo()
+        && task.worktree_path != project.repo_path
+        && worktree::is_linked_worktree(&task.worktree_path)
+    {
+        let wt_path = workspace(store, task)?;
+        let repo_root = worktree::expand_tilde(&project.repo_path);
+        worktree::remove_worktree(&repo_root, &wt_path, force)
+            .map_err(|e| format!("清理 Worktree 失败: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -236,9 +254,15 @@ pub fn get_all_runtime_statuses(
 ) -> Result<HashMap<String, RuntimeStatus>, String> {
     let projects = state.store.list_projects().map_err(|e| e.to_string())?;
     let mut map = HashMap::with_capacity(projects.len());
+    if state.store.is_demo() {
+        for p in projects {
+            map.insert(p.id, RuntimeStatus::default());
+        }
+        return Ok(map);
+    }
+    let probe = HostProbe::detect(&state.store);
     for p in projects {
-        let status = build_runtime_status(&state.store, &p.repo_path);
-        map.insert(p.id, status);
+        map.insert(p.id, probe.status_for_repo(&p.repo_path));
     }
     Ok(map)
 }
@@ -301,16 +325,10 @@ pub fn scan_orphan_worktrees(
     state: State<'_, AppState>,
 ) -> Result<Vec<OrphanWorktreeInfo>, String> {
     state.store.require_live()?;
-    let boot = state
+    let active_paths = state
         .store
-        .get_bootstrap_state()
+        .list_active_worktree_paths()
         .map_err(|e| e.to_string())?;
-    let active_paths: Vec<String> = boot
-        .tasks
-        .into_iter()
-        .filter(|t| !t.state.is_hidden_archive())
-        .map(|t| t.worktree_path)
-        .collect();
     Ok(worktree::scan_orphan_worktrees(
         &worktree::default_worktree_root(),
         &active_paths,
@@ -320,16 +338,10 @@ pub fn scan_orphan_worktrees(
 #[tauri::command]
 pub fn clean_orphan_worktrees(state: State<'_, AppState>) -> Result<(usize, i64), String> {
     state.store.require_live()?;
-    let boot = state
+    let active_paths = state
         .store
-        .get_bootstrap_state()
+        .list_active_worktree_paths()
         .map_err(|e| e.to_string())?;
-    let active_paths: Vec<String> = boot
-        .tasks
-        .into_iter()
-        .filter(|t| !t.state.is_hidden_archive())
-        .map(|t| t.worktree_path)
-        .collect();
     Ok(worktree::clean_orphan_worktrees(
         &worktree::default_worktree_root(),
         &active_paths,
@@ -658,49 +670,16 @@ pub async fn send_task_message(
     task_id: String,
     body: String,
 ) -> Result<HubEnvelope, String> {
-    let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
     require_idle(&state, &task_id)?;
-    if task.state.is_hidden_archive() {
-        return Err("任务已归档".into());
-    }
-    let (ev, updated) = state
-        .store
-        .append_event(NewEvent {
-            task_id: Some(task_id.clone()),
-            project_id: task.project_id.clone(),
-            source: EventSource::User,
-            kind: EventKind::Message,
-            payload: json!({ "role": "user", "text": body }),
-        })
-        .map_err(|e| e.to_string())?;
-
-    let env = emit_pair(&state.store, &state.hub, ev, updated);
-    if !state.store.is_demo() {
-        let recalled = state
-            .store
-            .recall_memories_for_prompt(&task.project_id, &body, 3);
-        let memory_block = crate::store::memory::format_memories_for_prompt(&recalled);
-        let spawn_prompt = if memory_block.is_empty() {
-            body
-        } else {
-            format!("{memory_block}\n\n{body}")
-        };
-        let (ev, fresh) = state
-            .store
-            .append_event(NewEvent {
-                task_id: Some(task_id),
-                project_id: task.project_id,
-                source: EventSource::Harness,
-                kind: EventKind::StateChanged,
-                payload: json!({ "to":"running","stage":"继续执行补充指令..." }),
-            })
-            .map_err(|e| e.to_string())?;
-        emit_pair(&state.store, &state.hub, ev, fresh.clone());
-        state
-            .runtime
-            .spawn_task_turn(fresh.ok_or("任务不存在")?, spawn_prompt, None)?;
-    }
-    Ok(env)
+    coordinator::resume_task_with_message(
+        &state.store,
+        &state.hub,
+        &state.runtime,
+        &task_id,
+        EventSource::User,
+        &body,
+        "继续执行补充指令...",
+    )
 }
 
 #[tauri::command]
@@ -797,23 +776,7 @@ pub fn add_project_sql_guard(
     table_name: String,
 ) -> Result<(), String> {
     state.store.require_live()?;
-    let table = table_name.trim().to_ascii_lowercase();
-    if table.is_empty()
-        || !table
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    {
-        return Err("表名无效".into());
-    }
-    state
-        .store
-        .conn()
-        .execute(
-            "INSERT OR IGNORE INTO project_sql_guards(project_id, table_name) VALUES(?1, ?2)",
-            [project_id, table],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    state.store.add_project_sql_guard(&project_id, &table_name)
 }
 
 #[tauri::command]
@@ -981,13 +944,14 @@ pub async fn steer_task_sampling(
     }
     {
         state.runtime.cancel_slow_query(&task_id, &sampling_token)?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while state.runtime.is_task_running(&task_id) {
-            if tokio::time::Instant::now() >= deadline {
-                return Err("原查询仍在退出中，请稍后再试".into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        }
+        state
+            .runtime
+            .wait_until_stopped(
+                &task_id,
+                std::time::Duration::from_secs(3),
+                "原查询仍在退出中，请稍后再试",
+            )
+            .await?;
     }
 
     let steering_prompt = SAMPLE_PROMPT.to_string();
@@ -1096,16 +1060,7 @@ pub fn archive_task(
         .map_err(|e| e.to_string())?;
     require_idle(&state, &task_id)?;
 
-    // Only delete linked worktrees (`.git` is a file); never remove a direct main repo checkout!
-    if !state.store.is_demo()
-        && task.worktree_path != project.repo_path
-        && worktree::is_linked_worktree(&task.worktree_path)
-    {
-        let wt_path = workspace(&state.store, &task)?;
-        let repo_root = worktree::expand_tilde(&project.repo_path);
-        worktree::remove_worktree(&repo_root, &wt_path, force.unwrap_or(false))
-            .map_err(|e| format!("清理 Worktree 失败: {e}"))?;
-    }
+    remove_linked_worktree_if_needed(&state.store, &project, &task, force.unwrap_or(false))?;
 
     let emitted = state
         .store
@@ -1131,25 +1086,17 @@ pub async fn delete_task(
 
     if !state.store.is_demo() && state.runtime.is_task_running(&task_id) {
         state.runtime.cancel_task(&task_id);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while state.runtime.is_task_running(&task_id) {
-            if tokio::time::Instant::now() >= deadline {
-                return Err("任务仍在退出中，请稍后再试".into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        }
+        state
+            .runtime
+            .wait_until_stopped(
+                &task_id,
+                std::time::Duration::from_secs(3),
+                "任务仍在退出中，请稍后再试",
+            )
+            .await?;
     }
 
-    // Only delete linked worktrees (`.git` is a file); never remove a direct main repo checkout!
-    if !state.store.is_demo()
-        && task.worktree_path != project.repo_path
-        && worktree::is_linked_worktree(&task.worktree_path)
-    {
-        let wt_path = workspace(&state.store, &task)?;
-        let repo_root = worktree::expand_tilde(&project.repo_path);
-        worktree::remove_worktree(&repo_root, &wt_path, force.unwrap_or(true))
-            .map_err(|e| format!("清理 Worktree 失败: {e}"))?;
-    }
+    remove_linked_worktree_if_needed(&state.store, &project, &task, force.unwrap_or(true))?;
 
     let (ev, updated) = state
         .store
@@ -1569,21 +1516,12 @@ pub async fn probe_harness_proposal(
     proposal_id: String,
 ) -> Result<HarnessProposal, String> {
     let prop = crate::harness::dna::get_proposal(&state.store, &proposal_id)?;
-    if state.store.is_demo() {
-        return crate::harness::dna::update_proposal_probe(
-            &state.store,
-            &proposal_id,
-            true,
-            "Demo mode: probe simulated as passed",
-        );
-    }
-    let project = state
-        .store
-        .get_project(&prop.project_id)
-        .map_err(|e| e.to_string())?;
-    let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
-    let res =
-        crate::harness::verify_gate::run_shell_probe(&repo.root, &prop.pattern, 120, 3000).await?;
+    let res = crate::harness::verify_gate::probe_command_for_project(
+        &state.store,
+        &prop.project_id,
+        &prop.pattern,
+    )
+    .await?;
     crate::harness::dna::update_proposal_probe(
         &state.store,
         &proposal_id,
@@ -1598,23 +1536,8 @@ pub async fn probe_verify_gate_command(
     project_id: String,
     command: String,
 ) -> Result<ProbeResult, String> {
-    let clean = command.trim();
-    if clean.is_empty() {
-        return Err("校验命令不能为空".into());
-    }
-    if state.store.is_demo() {
-        return Ok(ProbeResult {
-            passed: true,
-            exit_code: 0,
-            output_tail: format!("Demo mode: simulated `{clean}` → ok"),
-        });
-    }
-    let project = state
-        .store
-        .get_project(&project_id)
-        .map_err(|e| e.to_string())?;
-    let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
-    crate::harness::verify_gate::run_shell_probe(&repo.root, clean, 120, 3000).await
+    crate::harness::verify_gate::probe_command_for_project(&state.store, &project_id, &command)
+        .await
 }
 
 #[tauri::command]

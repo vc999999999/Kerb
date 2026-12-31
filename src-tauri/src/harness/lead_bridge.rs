@@ -50,7 +50,7 @@ mod imp {
     use crate::coordinator;
     use crate::harness::dna;
     use crate::protocol::{
-        new_id, EventKind, EventSource, HarnessProposalCreateInput, HubEnvelope, NewEvent,
+        new_id, EventKind, EventSource, HarnessProposalCreateInput,
         PlanTaskItem, Task, TaskState,
     };
     use crate::worktree;
@@ -317,35 +317,15 @@ mod imp {
             let live = runtime.steer_running_task(&tid, body.trim().to_string())?;
             return Ok(json!({ "delivered": if live { "live_steer" } else { "queued" } }));
         }
-        let recalled = store.recall_memories_for_prompt(&task.project_id, &body, 3);
-        let mem_block = crate::store::memory::format_memories_for_prompt(&recalled);
-        let spawn_prompt = if mem_block.is_empty() {
-            body.clone()
-        } else {
-            format!("{mem_block}\n\n{body}")
-        };
-        let _ = store.append_event(NewEvent {
-            task_id: Some(tid.clone()),
-            project_id: task.project_id.clone(),
-            source: EventSource::Coordinator,
-            kind: EventKind::Message,
-            payload: json!({ "role": "user", "text": body }),
-        });
-        let (ev, fresh) = store
-            .append_event(NewEvent {
-                task_id: Some(tid),
-                project_id: task.project_id.clone(),
-                source: EventSource::Harness,
-                kind: EventKind::StateChanged,
-                payload: json!({ "to": "running", "stage": "继续执行总指挥指令..." }),
-            })
-            .map_err(|_| "无法更新任务状态")?;
-        hub.publish(HubEnvelope {
-            event: ev,
-            task: fresh.clone(),
-            toast: None,
-        });
-        runtime.spawn_task_turn(fresh.unwrap_or(task), spawn_prompt, None)?;
+        crate::coordinator::resume_task_with_message(
+            store,
+            hub,
+            runtime,
+            &tid,
+            EventSource::Coordinator,
+            &body,
+            "继续执行总指挥指令...",
+        )?;
         Ok(json!({ "delivered": "resumed_turn" }))
     }
 

@@ -1,8 +1,8 @@
 import { createMemo, For, Show } from "solid-js";
 import { isAdapterEnabled } from "../../api/harness";
 import { t } from "../../i18n";
-import { appStore } from "../../store/appStore";
-import type { AdapterKind, ExtendedRuntimeStatus } from "../../types/extensions";
+import { appStore, effectiveProjectAdapter } from "../../store/appStore";
+import type { AdapterKind } from "../../types/protocol";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 
 export function availableAdaptersForProject(
@@ -13,11 +13,9 @@ export function availableAdaptersForProject(
     const filtered = demoAll.filter(isAdapterEnabled);
     return filtered.length > 0 ? filtered : demoAll;
   }
-  const rt = (
-    projectId
-      ? appStore.runtimeStatuses[projectId]
-      : Object.values(appStore.runtimeStatuses)[0]
-  ) as ExtendedRuntimeStatus | null | undefined;
+  const rt = projectId
+    ? appStore.runtimeStatuses[projectId]
+    : Object.values(appStore.runtimeStatuses)[0];
   const detected: AdapterKind[] = [];
   if (rt?.codex_available) detected.push("codex");
   if (rt?.opencode_available) detected.push("opencode");
@@ -29,11 +27,7 @@ export function availableAdaptersForProject(
     return filtered.length > 0 ? filtered : detected;
   }
 
-  const proj = projectId ? appStore.projects.find((p) => p.id === projectId) : undefined;
-  const fallback = (proj?.adapter_override?.trim() ||
-    appStore.globalSettings?.default_adapter ||
-    "opencode") as AdapterKind;
-  return [fallback];
+  return [projectId ? effectiveProjectAdapter(projectId) : appStore.globalSettings?.default_adapter ?? "opencode"];
 }
 
 export function SquadAgentPicker(props: {

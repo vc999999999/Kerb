@@ -11,7 +11,7 @@ pub mod templates;
 
 use crate::adapters::opencode_acp::{self, AcpSpawnConfig};
 use crate::adapters::runtime::RuntimeManager;
-use crate::adapters::{claude_code, codex, cursor, normalize_adapter_kind, pi_cli};
+use crate::adapters::normalize_adapter_kind;
 use crate::event_hub::EventHub;
 use crate::protocol::{
     new_id, EventKind, EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent,
@@ -266,18 +266,7 @@ pub async fn try_llm_plan_preview(
     if !matches!(adapter_kind, "claude_code" | "codex") {
         return None;
     }
-    let bin = match adapter_kind {
-        "claude_code" => {
-            let ov =
-                (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
-            claude_code::resolve_claude_binary(ov)?
-        }
-        "codex" => {
-            let ov = (!settings.codex_bin.trim().is_empty()).then_some(settings.codex_bin.as_str());
-            codex::resolve_codex_binary(ov)?
-        }
-        _ => return None,
-    };
+    let bin = crate::adapters::probe_adapter_binary(adapter_kind, settings)?;
 
     let scopes = scan_repo_scopes(&repo_root);
     let commits = recent_commit_titles(&repo_root, 10);
@@ -358,9 +347,7 @@ pub async fn try_llm_plan_preview(
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    let parsed: serde_json::Value = serde_json::from_str(text.get(start..=end)?).ok()?;
+    let parsed = brain::extract_json_object(&text)?;
     let arr = parsed
         .get("tasks")
         .or_else(|| parsed.get("result").and_then(|r| r.get("tasks")))
@@ -447,32 +434,82 @@ pub fn resolve_effective_adapter(project: &Project, settings: &GlobalSettings) -
     normalize_adapter_kind(&settings.default_adapter)
 }
 
-pub fn is_adapter_binary_available(adapter_kind: &str, settings: &GlobalSettings) -> bool {
-    match adapter_kind {
-        "claude_code" => {
-            let ov =
-                (!settings.claude_bin.trim().is_empty()).then_some(settings.claude_bin.as_str());
-            claude_code::resolve_claude_binary(ov).is_some()
-        }
-        "codex" => {
-            let ov = (!settings.codex_bin.trim().is_empty()).then_some(settings.codex_bin.as_str());
-            codex::resolve_codex_binary(ov).is_some()
-        }
-        "cursor" => {
-            let ov =
-                (!settings.cursor_bin.trim().is_empty()).then_some(settings.cursor_bin.as_str());
-            cursor::resolve_cursor_binary(ov).is_some()
-        }
-        "pi" => {
-            let ov = (!settings.pi_bin.trim().is_empty()).then_some(settings.pi_bin.as_str());
-            pi_cli::resolve_pi_binary(ov).is_some()
-        }
-        _ => {
-            let ov = (!settings.opencode_bin.trim().is_empty())
-                .then_some(settings.opencode_bin.as_str());
-            opencode_acp::resolve_opencode_binary_with_override(ov).is_some()
-        }
+pub fn broadcast_stored(
+    store: &EventStore,
+    hub: &EventHub,
+    event: HarnessEvent,
+    task: Option<Task>,
+) -> HubEnvelope {
+    let toast = crate::attention::evaluate_toast(&event, task.as_ref());
+    let envelope = HubEnvelope {
+        event: event.clone(),
+        task: task.clone(),
+        toast,
+    };
+    hub.publish(envelope.clone());
+    report_task_transition(store, hub, &event, task.as_ref());
+    envelope
+}
+
+pub fn append_and_broadcast(
+    store: &EventStore,
+    hub: &EventHub,
+    new_ev: NewEvent,
+) -> Result<HubEnvelope, String> {
+    let (event, task) = store.append_event(new_ev).map_err(|e| e.to_string())?;
+    Ok(broadcast_stored(store, hub, event, task))
+}
+
+pub fn resume_task_with_message(
+    store: &EventStore,
+    hub: &EventHub,
+    runtime: &RuntimeManager,
+    task_id: &str,
+    source: EventSource,
+    body: &str,
+    stage: &str,
+) -> Result<HubEnvelope, String> {
+    let task = store.get_task(task_id).map_err(|e| e.to_string())?;
+    if task.state.is_hidden_archive() {
+        return Err("任务已归档".into());
     }
+    let env = append_and_broadcast(
+        store,
+        hub,
+        NewEvent {
+            task_id: Some(task_id.to_string()),
+            project_id: task.project_id.clone(),
+            source,
+            kind: EventKind::Message,
+            payload: json!({ "role": "user", "text": body }),
+        },
+    )?;
+    if !store.is_demo() {
+        let recalled = store.recall_memories_for_prompt(&task.project_id, body, 3);
+        let mem_block = crate::store::memory::format_memories_for_prompt(&recalled);
+        let spawn_prompt = if mem_block.is_empty() {
+            body.to_string()
+        } else {
+            format!("{mem_block}\n\n{body}")
+        };
+        let state_env = append_and_broadcast(
+            store,
+            hub,
+            NewEvent {
+                task_id: Some(task_id.to_string()),
+                project_id: task.project_id,
+                source: EventSource::Harness,
+                kind: EventKind::StateChanged,
+                payload: json!({ "to": "running", "stage": stage }),
+            },
+        )?;
+        runtime.spawn_task_turn(state_env.task.ok_or("任务不存在")?, spawn_prompt, None)?;
+    }
+    Ok(env)
+}
+
+pub fn is_adapter_binary_available(adapter_kind: &str, settings: &GlobalSettings) -> bool {
+    crate::adapters::probe_adapter_binary(adapter_kind, settings).is_some()
 }
 
 /// Classifies coordinator chat input into either a non-blocking status query
@@ -960,16 +997,6 @@ fn build_squad_dispatch_items(
         .collect()
 }
 
-pub async fn handle_coordinator_chat_async(
-    store: &EventStore,
-    hub: &EventHub,
-    runtime: &RuntimeManager,
-    project_id: &str,
-    message: &str,
-) -> Result<CoordinatorReply, String> {
-    handle_coordinator_chat_with_squad(store, hub, runtime, project_id, message, None).await
-}
-
 pub async fn handle_coordinator_chat_with_squad(
     store: &EventStore,
     hub: &EventHub,
@@ -1073,45 +1100,15 @@ pub async fn handle_coordinator_chat_with_squad(
                             && !runtime.is_task_running(&task_id)
                         {
                             publish_user_message(store, hub, project_id, trimmed);
-                            if let Ok((ev, updated)) = store.append_event(NewEvent {
-                                task_id: Some(task_id.clone()),
-                                project_id: project_id.to_string(),
-                                source: EventSource::User,
-                                kind: EventKind::Message,
-                                payload: json!({ "role": "user", "text": body }),
-                            }) {
-                                let toast = crate::attention::evaluate_toast(&ev, updated.as_ref());
-                                hub.publish(HubEnvelope {
-                                    event: ev,
-                                    task: updated,
-                                    toast,
-                                });
-                            }
-                            let recalled = store.recall_memories_for_prompt(project_id, &body, 3);
-                            let mem_block =
-                                crate::store::memory::format_memories_for_prompt(&recalled);
-                            let spawn_prompt = if mem_block.is_empty() {
-                                body
-                            } else {
-                                format!("{mem_block}\n\n{body}")
-                            };
-                            if let Ok((st_ev, fresh)) = store.append_event(NewEvent {
-                                task_id: Some(task_id.clone()),
-                                project_id: project_id.to_string(),
-                                source: EventSource::Harness,
-                                kind: EventKind::StateChanged,
-                                payload: json!({ "to": "running", "stage": "继续执行主脑转交指令..." }),
-                            }) {
-                                let toast = crate::attention::evaluate_toast(&st_ev, fresh.as_ref());
-                                hub.publish(HubEnvelope {
-                                    event: st_ev,
-                                    task: fresh.clone(),
-                                    toast,
-                                });
-                                if let Some(t) = fresh {
-                                    runtime.spawn_task_turn(t, spawn_prompt, None)?;
-                                }
-                            }
+                            resume_task_with_message(
+                                store,
+                                hub,
+                                runtime,
+                                &task_id,
+                                EventSource::User,
+                                &body,
+                                "继续执行主脑转交指令...",
+                            )?;
                             publish_coord_msg(
                                 store,
                                 hub,
@@ -1137,31 +1134,51 @@ pub async fn handle_coordinator_chat_with_squad(
         }
     }
 
-    if let CoordinatorAction::PlanRequest(raw_prompt) = action {
-        publish_user_message(store, hub, project_id, raw_prompt.trim());
-        let repo_root = worktree::expand_tilde(&project.repo_path);
-        let plan = match try_llm_plan_preview(&project, store, &raw_prompt, &settings, &squad_pool)
-            .await
-        {
-            Some(p) => p,
-            None => build_plan_preview(
-                Some(store),
-                Some(project_id),
-                &repo_root,
+    match action {
+        CoordinatorAction::StatusQuery => {
+            publish_user_message(store, hub, project_id, trimmed);
+            let summary = build_status_summary(store, project_id);
+            publish_coord_msg(
+                store,
+                hub,
+                project_id,
+                EventSource::Coordinator,
+                json!({ "role": "bot", "text": summary }),
+            );
+            Ok(CoordinatorReply::Status { text: summary })
+        }
+        CoordinatorAction::PlanRequest(raw_prompt) => {
+            publish_user_message(store, hub, project_id, raw_prompt.trim());
+            let repo_root = worktree::expand_tilde(&project.repo_path);
+            let plan = match try_llm_plan_preview(
+                &project,
+                store,
                 &raw_prompt,
                 &settings,
                 &squad_pool,
-            ),
-        };
-        publish_plan_proposed(store, hub, project_id, &plan);
-        return Ok(CoordinatorReply::Plan { plan });
-    }
-
-    if let CoordinatorAction::DispatchTasks(parts) = action {
-        if !squad_pool.is_empty() {
+            )
+            .await
+            {
+                Some(p) => p,
+                None => build_plan_preview(
+                    Some(store),
+                    Some(project_id),
+                    &repo_root,
+                    &raw_prompt,
+                    &settings,
+                    &squad_pool,
+                ),
+            };
+            publish_plan_proposed(store, hub, project_id, &plan);
+            Ok(CoordinatorReply::Plan { plan })
+        }
+        CoordinatorAction::DispatchTasks(parts) => {
             publish_user_message(store, hub, project_id, trimmed);
-            let plan_items =
-                build_squad_dispatch_items(store, &project, &settings, parts, &squad_pool);
+            let plan_items = if !squad_pool.is_empty() {
+                build_squad_dispatch_items(store, &project, &settings, parts, &squad_pool)
+            } else {
+                raw_prompts_to_plan_items(parts, &settings)
+            };
             let tasks = dispatch_plan_items_inner::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
                 store,
                 hub,
@@ -1173,20 +1190,31 @@ pub async fn handle_coordinator_chat_with_squad(
                 None,
                 &squad_pool,
             )?;
-            return Ok(CoordinatorReply::Tasks { tasks });
+            Ok(CoordinatorReply::Tasks { tasks })
         }
     }
+}
 
-    let tasks = handle_coordinator_chat::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
-        store, hub, runtime, project_id, message, None,
-    )?;
-    Ok(if tasks.is_empty() {
-        CoordinatorReply::Status {
-            text: build_status_summary(store, project_id),
-        }
-    } else {
-        CoordinatorReply::Tasks { tasks }
-    })
+fn raw_prompts_to_plan_items(parts: Vec<String>, settings: &GlobalSettings) -> Vec<PlanTaskItem> {
+    parts
+        .into_iter()
+        .map(|raw| {
+            let (tpl, body) = templates::parse_template_prefix(&raw);
+            let (disk_mb, timeout_secs, max_errors) =
+                templates::effective_limits(tpl.as_ref(), settings);
+            PlanTaskItem {
+                id: new_id(),
+                title: body.chars().take(28).collect(),
+                prompt: body,
+                template: tpl.map(|t| t.id),
+                adapter_kind: None,
+                scope_hint: String::new(),
+                disk_limit_mb: disk_mb,
+                timeout_secs,
+                max_errors,
+            }
+        })
+        .collect()
 }
 
 pub fn handle_coordinator_chat<F>(
@@ -1232,25 +1260,7 @@ where
         }
         CoordinatorAction::DispatchTasks(items) => {
             publish_user_message(store, hub, project_id, message.trim());
-            let plan_items: Vec<PlanTaskItem> = items
-                .into_iter()
-                .map(|raw| {
-                    let (tpl, body) = templates::parse_template_prefix(&raw);
-                    let (disk_mb, timeout_secs, max_errors) =
-                        templates::effective_limits(tpl.as_ref(), &settings);
-                    PlanTaskItem {
-                        id: new_id(),
-                        title: body.chars().take(28).collect(),
-                        prompt: body,
-                        template: tpl.map(|t| t.id),
-                        adapter_kind: None,
-                        scope_hint: String::new(),
-                        disk_limit_mb: disk_mb,
-                        timeout_secs,
-                        max_errors,
-                    }
-                })
-                .collect();
+            let plan_items = raw_prompts_to_plan_items(items, &settings);
             dispatch_plan_items(store, hub, runtime, project_id, &plan_items, spawn_factory)
         }
     }
@@ -1306,6 +1316,35 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_item_adapter(
+    store: &EventStore,
+    project: &Project,
+    settings: &GlobalSettings,
+    item: Option<&PlanTaskItem>,
+    adapter_override: Option<&str>,
+    squad_pool: &[String],
+    idx: usize,
+) -> &'static str {
+    if let Some(ov) = adapter_override.filter(|s| !s.trim().is_empty()) {
+        return normalize_adapter_kind(ov);
+    }
+    if let Some(ak) = item
+        .and_then(|i| i.adapter_kind.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return normalize_adapter_kind(ak);
+    }
+    let prompt = item.map(|i| i.prompt.as_str()).unwrap_or("");
+    let scope_hint = item.map(|i| i.scope_hint.as_str()).unwrap_or("");
+    if !squad_pool.is_empty() {
+        crate::harness::dna::choose_adapter_from_pool(
+            store, project, settings, prompt, scope_hint, squad_pool, idx,
+        )
+    } else {
+        crate::harness::dna::resolve_routed_adapter(store, project, settings, prompt, None)
+    }
+}
+
 fn dispatch_plan_items_inner<F>(
     store: &EventStore,
     hub: &EventHub,
@@ -1322,33 +1361,15 @@ where
 {
     let project = store.get_project(project_id).map_err(|e| e.to_string())?;
     let settings = store.get_global_settings();
-    let default_adapter_kind = if let Some(ov) = adapter_override.filter(|s| !s.trim().is_empty()) {
-        normalize_adapter_kind(ov)
-    } else if let Some(first_item_adapter) = items
-        .first()
-        .and_then(|i| i.adapter_kind.as_deref())
-        .filter(|s| !s.trim().is_empty())
-    {
-        normalize_adapter_kind(first_item_adapter)
-    } else if !squad_pool.is_empty() {
-        crate::harness::dna::choose_adapter_from_pool(
-            store,
-            &project,
-            &settings,
-            items.first().map(|i| i.prompt.as_str()).unwrap_or(""),
-            items.first().map(|i| i.scope_hint.as_str()).unwrap_or(""),
-            squad_pool,
-            0,
-        )
-    } else {
-        crate::harness::dna::resolve_routed_adapter(
-            store,
-            &project,
-            &settings,
-            items.first().map(|i| i.prompt.as_str()).unwrap_or(""),
-            adapter_override,
-        )
-    };
+    let default_adapter_kind = resolve_item_adapter(
+        store,
+        &project,
+        &settings,
+        items.first(),
+        adapter_override,
+        squad_pool,
+        0,
+    );
     if items.is_empty()
         || items
             .iter()
@@ -1371,6 +1392,9 @@ where
                 "未找到可执行的 {default_adapter_kind} CLI，请检查全局设置"
             ));
         }
+        if items.len() > 1 && !worktree::is_git_workspace(&repo.root) {
+            return Err("当前目录不是 Git 仓库，不支持并行派发多个任务；请先 git init 或改为逐条派发。".into());
+        }
         Some(repo)
     };
     let is_live = repo_info.is_some();
@@ -1380,42 +1404,27 @@ where
 
     let mut created = Vec::new();
     let allow_direct_mode = settings.default_workspace_mode == "direct" && items.len() == 1;
-    let mut adapter_kind = default_adapter_kind;
+    let mut used_adapters: Vec<&'static str> = Vec::new();
     for (idx, item) in items.iter().enumerate() {
-        let item_adapter = if let Some(ov) = adapter_override.filter(|s| !s.trim().is_empty()) {
-            normalize_adapter_kind(ov)
-        } else if let Some(ak) = item
-            .adapter_kind
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            normalize_adapter_kind(ak)
-        } else if !squad_pool.is_empty() {
-            crate::harness::dna::choose_adapter_from_pool(
-                store,
-                &project,
-                &settings,
-                &item.prompt,
-                &item.scope_hint,
-                squad_pool,
-                idx,
-            )
-        } else {
-            crate::harness::dna::resolve_routed_adapter(
-                store,
-                &project,
-                &settings,
-                &item.prompt,
-                None,
-            )
-        };
-        if spawn_factory.is_some()
+        let item_adapter = resolve_item_adapter(
+            store,
+            &project,
+            &settings,
+            Some(item),
+            adapter_override,
+            squad_pool,
+            idx,
+        );
+        let adapter_kind = if spawn_factory.is_some()
             || store.is_demo()
             || is_adapter_binary_available(item_adapter, &settings)
         {
-            adapter_kind = item_adapter;
+            item_adapter
         } else {
-            adapter_kind = default_adapter_kind;
+            default_adapter_kind
+        };
+        if !used_adapters.contains(&adapter_kind) {
+            used_adapters.push(adapter_kind);
         }
         let title: String = item.title.trim().chars().take(28).collect();
         let branch = format!("kerb/{}", slugify_short(&title));
@@ -1557,31 +1566,32 @@ where
         })
         .collect();
 
+    let adapter_summary = used_adapters.join(" / ");
     let reply_text = if let Some(custom) = custom_reply.filter(|s| !s.trim().is_empty()) {
         custom.trim().to_string()
     } else if is_live {
         if !is_git_repo {
             format!(
                 "已准备本地工作区（{} · {}）并在后台执行。按任务约定汇报进度。",
-                created[0].title, adapter_kind
+                created[0].title, adapter_summary
             )
         } else if created.len() == 1 {
             format!(
                 "已为「{}」准备工作区（{} · {}）并在后台静音执行。按任务约定汇报进度。",
-                created[0].title, created[0].branch_name, adapter_kind
+                created[0].title, created[0].branch_name, adapter_summary
             )
         } else {
             format!(
                 "已拆解并异步并行派发 {} 个独立 Worktree 任务（{}），互不阻塞。平时静默，仅在 Blocked / Failed / Done 时汇报。",
                 created.len(),
-                adapter_kind
+                adapter_summary
             )
         }
     } else {
         format!(
             "已创建 {} 个演示任务。模拟 {} 执行，不访问本地仓库。",
             created.len(),
-            adapter_kind
+            adapter_summary
         )
     };
 

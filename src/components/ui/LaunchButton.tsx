@@ -1,8 +1,29 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 
 export type LaunchState = "idle" | "loading" | "done";
-export type LaunchVariant = "launch" | "merge" | "approve" | "adopt";
-export type LaunchSize = "md" | "sm" | "xs";
+type LaunchVariant = "launch" | "merge" | "approve" | "adopt";
+type LaunchSize = "md" | "sm" | "xs";
+
+export function createLaunchAction(resetMs = 650) {
+  const [state, setState] = createSignal<LaunchState>("idle");
+  let timer: number | undefined;
+  const clear = () => {
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  onCleanup(clear);
+  const flashDone = (after?: () => void) => {
+    setState("done");
+    clear();
+    timer = window.setTimeout(() => {
+      setState("idle");
+      after?.();
+    }, resetMs);
+  };
+  return { state, setState, flashDone, clearTimer: clear };
+}
 
 interface Cell {
   r: number;

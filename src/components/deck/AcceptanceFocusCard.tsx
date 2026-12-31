@@ -1,3 +1,4 @@
+import { TaskMetaBar } from "./TaskMetaBar";
 import { TaskActions } from "./TaskActions";
 import { errorMessage } from "../../utils/errors";
 import { MoreHorizontal } from "lucide-solid";
@@ -10,13 +11,11 @@ import {
   mergeAcceptanceTask,
   openDiffDrawer,
   projectById,
-  projectName,
   sendMessageToTask,
   showActionError,
 } from "../../store/appStore";
 import type { DiffLineItem, MergeSafetyStatus, Task } from "../../types/protocol";
 import { formatMB } from "../../utils/format";
-import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
 import { PhIcon } from "../ui/PhIcon";
 
@@ -36,7 +35,7 @@ function pickPreviewLines(lines: DiffLineItem[], max = 7): DiffLineItem[] {
   return lines.slice(start, start + max);
 }
 
-export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
+export function AcceptanceFocusCard(props: { task: Task }) {
   const [mergeSafety, setMergeSafety] = createSignal<MergeSafetyStatus | null>(null);
   const [merging, setMerging] = createSignal(false);
   const [mergeState, setMergeState] = createSignal<LaunchState>("idle");
@@ -182,34 +181,25 @@ export function AcceptanceFocusCard(props: { task: Task; embedded?: boolean }) {
   };
 
   return (
-    <article class={`focus-card acceptance ${props.embedded ? "embedded" : ""}`}>
-      <div class="focus-card-top">
-        <div class="focus-top-badges">
-          <span class="focus-tag ready">
-            <span class="pill-dot ready" />
-            <span>{t("READY", "待验收")}</span>
-          </span>
-          <span class={`focus-test-badge ${badge().cls}`}>{badge().text}</span>
-        </div>
-        <span class="focus-meta-right">
-          <span class="meta-agent">
-            <AgentIcon kind={props.task.adapter_kind} size={12} />
-            <span>{agentDisplayName(props.task.adapter_kind)}</span>
-          </span>
-          <span>·</span>
-          <span>{projectName(props.task.project_id)}</span>
-          <Show when={!isLocalDir()}>
+    <article class="focus-card acceptance embedded">
+      <TaskMetaBar
+        task={props.task}
+        leading={
+          <div class="focus-top-badges">
+            <span class="focus-tag ready">
+              <span class="pill-dot ready" />
+              <span>{t("READY", "待验收")}</span>
+            </span>
+            <span class={`focus-test-badge ${badge().cls}`}>{badge().text}</span>
+          </div>
+        }
+        trailing={
+          <>
             <span>·</span>
-            <span class="mono">{props.task.branch_name}</span>
-          </Show>
-          <span>·</span>
-          <span class="mono">+{formatMB(acc()?.disk_usage_bytes ?? props.task.disk_usage_bytes)}</span>
-        </span>
-      </div>
-
-      <Show when={!props.embedded}>
-        <h2 class="focus-card-title">{props.task.title}</h2>
-      </Show>
+            <span class="mono">+{formatMB(acc()?.disk_usage_bytes ?? props.task.disk_usage_bytes)}</span>
+          </>
+        }
+      />
 
       <p class="focus-card-summary">
         {acc()?.summary ?? t("Task completed and ready for review.", "任务已完成，等待验收。")}

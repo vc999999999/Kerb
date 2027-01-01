@@ -49,6 +49,7 @@ interface AppStoreState {
   mergeSecretArmedDetail: string | null;
   ambientPopover: null | "repo" | "demo" | "policy";
   expandedCardId: string | null;
+  whoOpen: boolean;
   planDraft: PlanDraftState | null;
   homeTemplate: string | null;
   homePlanMode: boolean;
@@ -68,8 +69,6 @@ interface AppStoreState {
   drawerCheckpoint: { id: string; label: string; files: DiffFileSnapshot[] } | null;
   draftCommentLine: number | null;
   toasts: ToastItem[];
-  // Bumped by `requestComposerFocus`; whoever currently hosts the composer reacts to it.
-  composerFocusRevision: number;
 }
 
 export const [appStore, setAppStore] = createStore<AppStoreState>({
@@ -96,6 +95,7 @@ export const [appStore, setAppStore] = createStore<AppStoreState>({
   mergeSecretArmedDetail: null,
   ambientPopover: null,
   expandedCardId: null,
+  whoOpen: false,
   planDraft: null,
   homeTemplate: null,
   homePlanMode: false,
@@ -112,5 +112,4 @@ export const [appStore, setAppStore] = createStore<AppStoreState>({
   drawerCheckpoint: null,
   draftCommentLine: null,
   toasts: [],
-  composerFocusRevision: 0,
 });

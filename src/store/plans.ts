@@ -2,6 +2,7 @@ import { produce } from "solid-js/store";
 import { kerbApi } from "../api/kerb";
 import { appStore, setAppStore } from "./state";
 import type { PlanPreviewPayload, Task } from "../types/protocol";
+import { attentionCapsules } from "./selectors";
 import { ensureTaskDetail, upsertTask } from "./taskEvents";
 
 export function openQuickDispatch(opts?: { template?: string | null; planMode?: boolean }): void {
@@ -32,14 +33,18 @@ export function setActivePlan(projectId: string, plan: PlanPreviewPayload): void
 }
 
 function clearPlan(planId?: string): void {
+  const cardId = planId !== undefined ? `plan:${planId}` : null;
+  const wasExpanded = cardId !== null && appStore.expandedCardId === cardId;
   setAppStore(
     produce((draft) => {
-      const cardId = `plan:${planId}`;
-      if (planId !== undefined && draft.expandedCardId === cardId) draft.expandedCardId = null;
       draft.activePlanSession = null;
       draft.planDraft = null;
     }),
   );
+  if (wasExpanded) {
+    const next = attentionCapsules()[0] ?? null;
+    setAppStore("expandedCardId", next?.id ?? null);
+  }
 }
 
 export function togglePlanEditing(): void {

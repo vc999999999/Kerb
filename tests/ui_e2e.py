@@ -111,7 +111,8 @@ def run_flows(browser, url, tmp):
         expect(page.locator(".sidebar")).to_have_count(0)
         expect(page.locator(".transcript")).to_have_count(0)
         expect(page.locator("html")).to_have_attribute("data-theme", "paper")
-        expect(page.locator(".fleet-workbench")).to_be_visible()
+        expect(page.locator(".attention-shell")).to_be_visible()
+        expect(page.locator(".attention-dock")).to_be_visible()
 
         # Minimal toolbar invariants: no redundant counters, no theme icon, no horizontal ws strip
         expect(page.locator(".ambient-counters")).to_have_count(0)
@@ -120,59 +121,38 @@ def run_flows(browser, url, tmp):
         expect(page.locator(".ambient-repo-btn")).to_be_visible()
         expect(page.locator(".ambient-new-icon")).to_be_visible()
 
-        # Three-state group badges: 2 Decision, 1 Ready, 1 Running
+        # Dock counts: 2 Decision, 1 Ready, 1 Running. Main screen opens the first decision.
+        expect(page.locator('.attention-dock [data-count="decision"]')).to_contain_text("2")
+        expect(page.locator('.attention-dock [data-count="ready"]')).to_contain_text("1")
+        expect(page.locator('.attention-dock [data-count="running"]')).to_contain_text("1")
+        expect(page.locator(".inspector-sheet .focus-card.decision")).to_be_visible()
+        expect(page.locator(".focus-card.decision .kbd", has_text="Y")).to_be_visible()
+        expect(page.locator(".attention-stack-edge")).to_be_visible()
+        expect(page.locator(".slot-tile")).to_have_count(0)
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+        # W opens the who overlay; running stays off the main queue until asked
+        page.keyboard.press("w")
+        expect(page.locator(".who-overlay")).to_be_visible()
         expect(page.locator('.actor-group[data-group="decision"] .group-count-badge')).to_have_text("2")
         expect(page.locator('.actor-group[data-group="ready"] .group-count-badge')).to_have_text("1")
         expect(page.locator('.actor-group[data-group="running"] .group-count-badge')).to_have_text("1")
-
-        # All task capsules start unselected; right inspector shows calm empty state
-        expect(page.locator(".actor-pill")).to_have_count(4)
-        expect(page.locator(".inspector-empty")).to_be_visible()
-        expect(page.locator(".inspector-active")).to_have_count(0)
-        expect(page.locator(".slot-tile.occupied")).to_have_count(1)
-        expect(page.locator(".slot-tile")).to_have_count(4)
-
-        # Verify left console & right inspector sit horizontally with zero overflow
-        console_box = page.locator(".fleet-console").bounding_box()
-        insp_box = page.locator(".fleet-inspector").bounding_box()
-        assert console_box["x"] < insp_box["x"]
-        assert abs(console_box["y"] - insp_box["y"]) < 2
-        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-
-        # Single-open inspector: click Decision, then Running -> replaces cleanly, shows route chip
-        page.locator('.actor-group[data-group="decision"] .actor-pill').first.click()
-        expect(page.locator(".inspector-active")).to_have_count(1)
-        expect(page.locator(".inspector-sheet .focus-card.decision")).to_be_visible()
-        expect(page.locator(".inspector-timeline .milestone-row")).to_have_count(2)
-
         page.locator('.actor-group[data-group="running"] .actor-pill').first.click()
-        expect(page.locator(".inspector-active")).to_have_count(1)
+        expect(page.locator(".who-overlay")).to_have_count(0)
         expect(page.locator(".inspector-sheet .focus-card.running-card")).to_be_visible()
-        expect(page.locator(".fleet-route-chip")).to_contain_text("S01")
-
-        # Esc closes inspector back to empty state
         page.keyboard.press("Escape")
-        expect(page.locator(".inspector-empty")).to_be_visible()
-
-        # Resolve both Decision capsules via click -> Y (each auto-closes on state move)
-        page.locator('.actor-group[data-group="decision"] .actor-pill').first.click()
         expect(page.locator(".inspector-sheet .focus-card.decision")).to_be_visible()
-        page.keyboard.press("y")
-        expect(page.locator('.actor-group[data-group="decision"] .group-count-badge')).to_have_text("1")
-        expect(page.locator('.actor-group[data-group="running"] .group-count-badge')).to_have_text("2")
-        expect(page.locator(".slot-tile.occupied")).to_have_count(2)
-        expect(page.locator(".inspector-empty")).to_be_visible()
 
-        page.locator('.actor-group[data-group="decision"] .actor-pill').first.click()
+        # Resolve both Decision cards with Y; the next attention card appears immediately
+        page.keyboard.press("y")
+        expect(page.locator('.attention-dock [data-count="decision"]')).to_contain_text("1")
+        expect(page.locator('.attention-dock [data-count="running"]')).to_contain_text("2")
         expect(page.locator(".inspector-sheet .focus-card.decision")).to_be_visible()
-        page.keyboard.press("y")
-        expect(page.locator('.actor-group[data-group="decision"]')).to_have_count(0)
-        expect(page.locator('.actor-group[data-group="running"] .group-count-badge')).to_have_text("3")
-        expect(page.locator(".slot-tile.occupied")).to_have_count(3)
-        expect(page.locator(".inspector-empty")).to_be_visible()
+        expect(page.locator(".focus-card.decision .kbd", has_text="Y")).to_be_visible()
 
-        # Inspect Ready capsule -> diff preview -> D opens DiffDrawer -> M merges
-        page.locator('.actor-group[data-group="ready"] .actor-pill').first.click()
+        page.keyboard.press("y")
+        expect(page.locator('.attention-dock [data-count="decision"]')).to_contain_text("0")
+        expect(page.locator('.attention-dock [data-count="running"]')).to_contain_text("3")
         expect(page.locator(".inspector-sheet .focus-card.acceptance")).to_be_visible()
         expect(page.locator(".focus-diff-preview")).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
@@ -186,10 +166,10 @@ def run_flows(browser, url, tmp):
         expect(page.locator(".drawer")).to_have_count(0)
 
         page.keyboard.press("m")
-        expect(page.locator('.actor-group[data-group="ready"]')).to_have_count(0)
-        expect(page.locator(".inspector-empty")).to_be_visible()
+        expect(page.locator('.attention-dock [data-count="ready"]')).to_contain_text("0")
+        expect(page.locator(".queue-zero")).to_be_visible()
 
-        # Quick Dispatch Modal -> Plan capsule in Decision -> Y launches into slots
+        # Quick Dispatch Modal -> Plan gate appears on the main screen -> Y launches
         page.keyboard.press("Control+n")
         expect(page.locator(".quick-dispatch-modal")).to_be_visible()
         expect(page.locator(".dispatch-ws-chip")).to_contain_text("acme-api")
@@ -199,16 +179,12 @@ def run_flows(browser, url, tmp):
         dispatch_input.press("Enter")
 
         expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
-        expect(page.locator(".actor-pill.plan")).to_be_visible()
-        expect(page.locator(".inspector-empty")).to_be_visible()
-        expect(page.locator('.actor-group[data-group="decision"] .group-count-badge')).to_have_text("1")
-
-        page.locator(".actor-pill.plan").click()
         expect(page.locator(".inspector-sheet .focus-card.plan")).to_be_visible()
+        expect(page.locator('.attention-dock [data-count="decision"]')).to_contain_text("1")
+
         page.keyboard.press("y")
-        expect(page.locator(".actor-pill.plan")).to_have_count(0)
-        expect(page.locator('.actor-group[data-group="running"] .group-count-badge')).to_have_text("5")
-        expect(page.locator(".slot-tile.occupied")).to_have_count(5)
+        expect(page.locator(".focus-card.plan")).to_have_count(0)
+        expect(page.locator('.attention-dock [data-count="running"]')).to_contain_text("5")
 
         # Theme toggle via T: paper -> carbon -> paper
         page.keyboard.press("t")
@@ -227,7 +203,7 @@ def run_flows(browser, url, tmp):
         ):
             assert "Demo" in invoke({"cmd": cmd, "args": args})["error"]
         assert not (tmp / "worktrees").exists()
-        print("Demo: Fleet Console, slot deck, inspector, route bar, Esc/Y/D/M loop, Plan Gate and IPC restrictions passed")
+        print("Demo: attention stage, who overlay, Y/D/M loop, Plan Gate and IPC restrictions passed")
 
     with application(browser, url, "live", tmp) as (page, invoke):
         expect(page.locator(".sidebar")).to_have_count(0)
@@ -300,25 +276,23 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         dispatch_input.press("Enter")
         expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
 
-        def wait_actor(group, title_text):
+        def wait_attention(kind, title_text):
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 page.evaluate("window.__TAURI_INTERNALS__.invoke('get_bootstrap_state')")
-                loc = page.locator(f'.actor-group[data-group="{group}"] .actor-pill', has_text=title_text)
-                if loc.count():
-                    return loc.first
+                card = page.locator(f".inspector-sheet .focus-card.{kind}")
+                if card.count() and title_text in page.locator(".inspector-title").inner_text():
+                    return card.first
                 time.sleep(0.05)
-            raise AssertionError(f"Expected actor '{title_text}' in group '{group}'")
+            raise AssertionError(f"Expected {kind} card '{title_text}'")
 
-        pill = wait_actor("decision", "修复登录竞态")
-        pill.click()
+        wait_attention("decision", "修复登录竞态")
         expect(page.locator(".inspector-sheet .focus-card.decision")).to_contain_text("sessionId")
         (tmp / "ready").touch()
         page.locator(".focus-card.decision").get_by_role("button", name=re.compile("Retry")).click()
 
-        pill = wait_actor("ready", "修复登录竞态")
+        wait_attention("acceptance", "修复登录竞态")
         assert not (repo / "change.txt").exists()
-        pill.click()
         expect(page.locator(".inspector-sheet .focus-card.acceptance")).to_contain_text("change.txt")
 
         page.locator(".focus-file-row", has_text="change.txt").click()
@@ -333,7 +307,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         assert (repo / "change.txt").read_text() == "verified"
         assert not list((tmp / "worktrees").glob("*/*"))
         expect(page.locator(".queue-zero")).to_be_visible()
-        print("Live: ACP failure, retry, Fleet Console inspector, DiffDrawer and M merge passed")
+        print("Live: ACP failure, retry, attention card, DiffDrawer and M merge passed")
 
         worker.write_text("""#!/usr/bin/env node
 const fs = require("node:fs");
@@ -355,8 +329,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         dispatch_input.fill("制造合并冲突")
         dispatch_input.press("Enter")
         expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
-        pill = wait_actor("ready", "制造合并冲突")
-        pill.click()
+        wait_attention("acceptance", "制造合并冲突")
         expect(page.locator(".inspector-sheet .focus-card.acceptance")).to_be_visible()
 
         (repo / "change.txt").write_text("main-v2")
@@ -365,19 +338,17 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
                         "user.email=test@example.org", "commit", "-qm", "main-v2"], check=True)
 
         page.keyboard.press("m")
-        pill = wait_actor("decision", "制造合并冲突")
-        pill.click()
+        wait_attention("decision", "制造合并冲突")
         expect(page.locator(".inspector-sheet .focus-card.decision")).to_contain_text("change.txt")
         assert (repo / "change.txt").read_text() == "main-v2"
         page.locator(".focus-card.decision").get_by_role("button", name=re.compile("Keep Branch")).click()
-        pill = wait_actor("ready", "制造合并冲突")
+        wait_attention("acceptance", "制造合并冲突")
         worktrees = list((tmp / "worktrees").glob("*/*"))
         assert worktrees
         print("Live: merge conflict abort and keep_manual passed")
 
         # Conflict abort commits the task branch, so dirty the leftover worktree again.
         (worktrees[0] / "wip.txt").write_text("uncommitted\n")
-        pill.click()
         expect(page.locator(".inspector-sheet .focus-card.acceptance")).to_be_visible()
 
         # Dirty worktrees refuse the first discard; the dialog stays open and asks again.
@@ -388,7 +359,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         expect(page.locator(".modal")).to_contain_text("uncommitted or untracked")
         page.keyboard.press("Escape")
         expect(page.locator(".modal")).to_have_count(0)
-        wait_actor("ready", "制造合并冲突")
+        wait_attention("acceptance", "制造合并冲突")
         assert list((tmp / "worktrees").glob("*/*"))
 
         page.keyboard.press("x")
@@ -396,7 +367,8 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         expect(page.locator(".modal-title")).to_contain_text("Discard Uncommitted Work?")
         page.get_by_role("button", name=re.compile("Discard Anyway")).click()
         expect(page.locator(".modal")).to_have_count(0)
-        expect(page.locator('.actor-pill', has_text="制造合并冲突")).to_have_count(0)
+        expect(page.locator(".queue-zero")).to_be_visible()
+        expect(page.locator(".inspector-title")).to_have_count(0)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and list((tmp / "worktrees").glob("*/*")):
             time.sleep(0.05)
@@ -425,8 +397,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         dispatch_input.fill("带凭证合并")
         dispatch_input.press("Enter")
         expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
-        pill = wait_actor("ready", "带凭证合并")
-        pill.click()
+        wait_attention("acceptance", "带凭证合并")
         expect(page.locator(".inspector-sheet .focus-card.acceptance")).to_be_visible()
 
         page.keyboard.press("m")

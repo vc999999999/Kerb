@@ -2,10 +2,6 @@ import { t } from "../../i18n";
 import { getLatestConflictFiles, getUnresolvedDecision } from "../../store/appStore";
 import type { Task } from "../../types/protocol";
 
-export function slotCode(idx: number): string {
-  return `S${String(idx + 1).padStart(2, "0")}`;
-}
-
 export function decisionKindTag(task: Task): string {
   const conflicts = getLatestConflictFiles(task.id);
   if (task.stage.includes("冲突") || conflicts.length > 0) return "CONFLICT";

@@ -2,6 +2,8 @@ import { X } from "lucide-solid";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   appStore,
+  attentionCapsules,
+  cycleExpandedCard,
   decisionTasks,
   ensureTaskDetail,
   expandedCapsule,
@@ -11,17 +13,17 @@ import {
   readyTasks,
   runningTasks,
   setAppStore,
+  syncAttentionFocus,
+  toggleWho,
 } from "../store/appStore";
 import { t } from "../i18n";
 import { harnessApi, openHarnessDnaModal } from "../api/harness";
 import type { HarnessProposal } from "../types/protocol";
 import { errorMessage } from "../utils/errors";
 import { TaskInspector } from "./deck/TaskInspector";
-import { TaskTray } from "./deck/TaskTray";
-import { WorktreeSlots } from "./deck/WorktreeSlots";
 import { PhIcon } from "./ui/PhIcon";
 import { LaunchButton } from "./ui/LaunchButton";
-import { SquadCommandDeck } from "./SquadCommandDeck";
+import { WhoOverlay } from "./WhoOverlay";
 
 function WorkspaceOnboarding() {
   const [quickInitializing, setQuickInitializing] = createSignal(false);
@@ -64,7 +66,7 @@ function WorkspaceOnboarding() {
           onClick={() => void handleQuickInit()}
         />
         <button type="button" class="btn" onClick={() => setAppStore("repoModalOpen", true)}>
-          <PhIcon name="folder-open" size={15} class="ph-anim-lift" />
+          <PhIcon name="folder-open" size={15} />
           <span>{t("Open Folder", "打开目录")}</span>
         </button>
       </div>
@@ -98,12 +100,9 @@ function createProposals(decisionCount: () => number, readyCount: () => number) 
     setDnaBusyId(id);
     try {
       await harnessApi.resolveProposal(id, adopt);
-      if (adopt) {
-        setDnaDoneId(id);
-        await new Promise((r) => window.setTimeout(r, 420));
-        setDnaDoneId(null);
-      }
+      if (adopt) setDnaDoneId(id);
       await loadDnaProposals();
+      setDnaDoneId(null);
     } catch {
       // Keep quiet on non-fatal errors; full error shown in DNA modal
     } finally {
@@ -175,64 +174,143 @@ function proposalTitle(title: string): string {
   return t(`Auto-allow \`${match[1]}\``, `自动放行 \`${match[1]}\``);
 }
 
+function nextAttentionTitle(): string | null {
+  const list = attentionCapsules();
+  if (list.length < 2) return null;
+  const idx = list.findIndex((item) => item.id === appStore.expandedCardId);
+  const next = list[(idx + 1 + list.length) % list.length] ?? list[1];
+  if (!next || next.id === appStore.expandedCardId) return null;
+  return next.kind === "plan" ? next.plan.original_prompt : next.task.title;
+}
+
 export function FocusDeck() {
   const decisions = createMemo(decisionTasks);
   const readies = createMemo(readyTasks);
   const runnings = createMemo(runningTasks);
+  const attention = createMemo(attentionCapsules);
   const decisionCount = () => decisions().length + (pendingPlan() ? 1 : 0);
-  const totalCount = () => decisionCount() + readies().length + runnings().length;
   const proposals = createProposals(decisionCount, () => readies().length);
   const [nowMs, setNowMs] = createSignal(Date.now());
 
   createEffect(() => {
-    const ids = new Set([...decisions(), ...readies()].map((task) => task.id));
+    void appStore.tasks;
+    void appStore.activeProjectId;
+    void appStore.activePlanSession?.plan.plan_id;
+    void appStore.expandedCardId;
+    void appStore.whoOpen;
+    syncAttentionFocus();
+  });
+
+  createEffect(() => {
     const item = expandedCapsule();
-    if (item && item.kind !== "plan") ids.add(item.task.id);
-    for (const id of ids) {
-      if (!appStore.taskDetails[id]) void ensureTaskDetail(id);
+    if (item && item.kind !== "plan" && !appStore.taskDetails[item.task.id]) {
+      void ensureTaskDetail(item.task.id);
+    }
+    for (const card of attention()) {
+      if (card.kind !== "plan" && !appStore.taskDetails[card.task.id]) {
+        void ensureTaskDetail(card.task.id);
+      }
     }
   });
 
   createEffect(() => {
-    if (runnings().length === 0) return;
+    const needsClock = appStore.whoOpen || expandedCapsule()?.kind === "running";
+    if (!needsClock) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     onCleanup(() => window.clearInterval(id));
   });
 
-  const activeKey = createMemo(() => {
-    const c = expandedCapsule();
-    return c ? `${c.kind}:${c.id}` : null;
-  });
+  const behindTitle = createMemo(nextAttentionTitle);
+  const attentionIndex = createMemo(() =>
+    attention().findIndex((card) => card.id === appStore.expandedCardId),
+  );
 
   return (
-    <main class={`fleet-stage ${totalCount() === 0 ? "empty" : ""}`}>
+    <main class="attention-stage">
       <Show
         when={!(appStore.mode === "live" && appStore.projects.length === 0)}
         fallback={<WorkspaceOnboarding />}
       >
-        <div class="fleet-workbench">
-          <section class="fleet-console" aria-label="Tasks and worker slots">
-            <TaskTray
-              decisions={decisions()}
-              decisionCount={decisionCount()}
-              ready={readies()}
-              running={runnings()}
-              now={nowMs()}
-              empty={totalCount() === 0 && proposals.dnaProposals().length === 0}
+        <div class="attention-shell">
+          <section class="attention-main" aria-label={t("Current decision", "当前要处理的事")}>
+            <Show
+              when={expandedCapsule()}
+              fallback={
+                <div class="attention-zero queue-zero">
+                  <div class="queue-zero-title">{t("All clear", "全部清零")}</div>
+                  <div class="queue-zero-sub">
+                    <Show
+                      when={runnings().length > 0}
+                      fallback={t("Press ⌘N to dispatch a task.", "按 ⌘N 派发任务。")}
+                    >
+                      {t(
+                        `${runnings().length} running in the background. Press W to see who is doing what.`,
+                        `${runnings().length} 件在后台运行。按 W 看谁在干什么。`,
+                      )}
+                    </Show>
+                  </div>
+                  <ProposalStrip {...proposals} />
+                </div>
+              }
             >
-              <ProposalStrip {...proposals} />
-            </TaskTray>
-            <WorktreeSlots tasks={runnings()} />
-          </section>
-          <aside class="fleet-inspector" aria-label="Command deck and task inspector">
-            <Show when={activeKey()} keyed fallback={<SquadCommandDeck />}>
-              <Show when={expandedCapsule()}>
-                {(item) => <TaskInspector item={item()} now={nowMs()} />}
-              </Show>
+              <div class="attention-card-stack">
+                <Show when={behindTitle()}>
+                  <div class="attention-stack-edge" aria-hidden="true">
+                    <span class="attention-stack-edge-label">{behindTitle()}</span>
+                  </div>
+                </Show>
+                <Show when={expandedCapsule()}>
+                  {(item) => <TaskInspector item={item()} now={nowMs()} />}
+                </Show>
+              </div>
             </Show>
-          </aside>
+          </section>
+
+          <footer class="attention-dock">
+            <div class="attention-dock-row">
+              <div class="attention-dock-counts mono">
+                <span data-count="decision">
+                  {decisionCount()} {t("need you", "件等你")}
+                </span>
+                <span data-count="ready">
+                  {readies().length} {t("to accept", "件待验收")}
+                </span>
+                <span data-count="running">
+                  {runnings().length} {t("running", "件在跑")}
+                </span>
+              </div>
+              <Show when={attentionIndex() >= 0 && attention().length > 1}>
+                <span class="attention-dock-index mono">
+                  {attentionIndex() + 1} / {attention().length}
+                </span>
+              </Show>
+              <div class="attention-dock-actions">
+                <button type="button" class="btn ghost sm" onClick={() => toggleWho()}>
+                  {t("W Who", "W 谁在干什么")}
+                </button>
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  disabled={attention().length < 2 && expandedCapsule()?.kind !== "running"}
+                  onClick={() => cycleExpandedCard(1)}
+                >
+                  {t("Tab next", "Tab 下一件")}
+                </button>
+                <button
+                  type="button"
+                  class="btn sm"
+                  disabled={appStore.mode === "live" && appStore.projects.length === 0}
+                  onClick={() => openQuickDispatch()}
+                >
+                  {t("⌘N Dispatch", "⌘N 派发")}
+                </button>
+              </div>
+            </div>
+            <ProposalStrip {...proposals} />
+          </footer>
         </div>
+        <WhoOverlay now={nowMs()} />
       </Show>
     </main>
   );

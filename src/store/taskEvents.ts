@@ -4,7 +4,7 @@ import { appStore, setAppStore } from "./state";
 import type { BlockedKind, HarnessEvent, HubEnvelope, Task, TaskDetail } from "../types/protocol";
 import { errorMessage } from "../utils/errors";
 import { pushToast, showActionError } from "./notifications";
-import { taskGroup, visibleTasks } from "./selectors";
+import { attentionCapsules, taskGroup, visibleTasks } from "./selectors";
 
 export function upsertTask(task: Task): void {
   setAppStore(
@@ -25,6 +25,12 @@ export function upsertTask(task: Task): void {
       }
     }),
   );
+}
+
+function advanceAttentionIfNeeded(cardId: string): void {
+  if (appStore.expandedCardId !== cardId) return;
+  const next = attentionCapsules()[0] ?? null;
+  setAppStore("expandedCardId", next?.id ?? null);
 }
 
 type PendingDetail = {
@@ -137,7 +143,6 @@ function syncTaskCard(task: Task, previous: Task["state"] | undefined): void {
   if (group === "gone") {
     setAppStore(
       produce((draft) => {
-        if (draft.expandedCardId === cardId) draft.expandedCardId = null;
         if (draft.checkpointModalTaskId === id) draft.checkpointModalTaskId = null;
         if (draft.discardConfirmTaskId === id) {
           draft.discardConfirmTaskId = null;
@@ -146,10 +151,11 @@ function syncTaskCard(task: Task, previous: Task["state"] | undefined): void {
         }
       }),
     );
+    advanceAttentionIfNeeded(cardId);
     return;
   }
 
-  if (changedGroup && appStore.expandedCardId === cardId) setAppStore("expandedCardId", null);
+  if (changedGroup) advanceAttentionIfNeeded(cardId);
   if (group !== "decision" && group !== "ready") return;
   if (!appStore.taskDetails[id]) void ensureTaskDetail(id);
   const queued = appStore.queuedFollowUps[id];

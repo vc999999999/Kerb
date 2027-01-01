@@ -169,7 +169,7 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
             label={t(`Launch (${chosenCount()})`, `启动 (${chosenCount()})`)}
             loadingLabels={[
               t("Spawning squad…", "正在启动小队…"),
-              t("Assigning slots…", "分配 Worktree 槽位…"),
+              t("Starting tasks…", "正在启动任务…"),
             ]}
             doneLabel={t("Launched", "已启动")}
             kbd="Y"

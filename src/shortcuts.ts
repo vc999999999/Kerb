@@ -20,6 +20,7 @@ import {
   showActionError,
   togglePlanEditing,
   toggleTheme,
+  toggleWho,
 } from "./store/appStore";
 import type { Task } from "./types/protocol";
 import { errorMessage } from "./utils/errors";
@@ -39,8 +40,9 @@ function dismissTopLayer(): void {
   if (appStore.dnaModalProjectId !== null) return setAppStore("dnaModalProjectId", null);
   if (appStore.repoModalOpen) return setAppStore("repoModalOpen", false);
   if (appStore.ambientPopover !== null) return setAppStore("ambientPopover", null);
+  if (appStore.whoOpen) return setAppStore("whoOpen", false);
   if (expandedCapsule()?.kind === "plan" && appStore.planDraft?.editing) return togglePlanEditing();
-  if (appStore.expandedCardId !== null) collapseExpandedCard();
+  if (expandedCapsule()?.kind === "running") collapseExpandedCard();
 }
 
 function toggleDispatch(): void {
@@ -139,6 +141,14 @@ export function createShortcutHandler() {
       event.preventDefault();
       return toggleDispatch();
     }
+    if (!command && key === "w") {
+      const active = document.activeElement as HTMLElement | null;
+      const tag = active?.tagName.toUpperCase() ?? "";
+      if (!["INPUT", "TEXTAREA", "SELECT"].includes(tag) && !active?.isContentEditable) {
+        event.preventDefault();
+        return toggleWho();
+      }
+    }
     if (event.key === "Escape") return dismissTopLayer();
 
     const discardId = appStore.discardConfirmTaskId;
@@ -169,6 +179,7 @@ export function createShortcutHandler() {
     }
     if (
       appStore.quickDispatchOpen ||
+      appStore.whoOpen ||
       appStore.checkpointModalTaskId !== null ||
       appStore.settingsModalOpen ||
       appStore.autopilotsModalOpen ||

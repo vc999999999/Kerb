@@ -93,6 +93,11 @@ export function allCapsules(): CapsuleItem[] {
   return list;
 }
 
+/** Cards that need a person: plan gate, decisions, then acceptance. Running stays off this queue. */
+export function attentionCapsules(): CapsuleItem[] {
+  return allCapsules().filter((item) => item.kind !== "running");
+}
+
 export function expandedCapsule(): CapsuleItem | null {
   const id = appStore.expandedCardId;
   if (!id) return null;

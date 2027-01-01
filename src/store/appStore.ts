@@ -4,7 +4,7 @@ import { appStore, setAppStore } from "./state";
 import type { GlobalSettings } from "../types/protocol";
 import { errorMessage } from "../utils/errors";
 import { refreshAllRuntimeStatuses } from "./projects";
-import { allCapsules } from "./selectors";
+import { allCapsules, attentionCapsules, expandedCapsule, type CapsuleItem } from "./selectors";
 import { ensureTaskDetail, upsertTask } from "./taskEvents";
 
 export { appStore, setAppStore } from "./state";
@@ -14,6 +14,7 @@ export * from "./projects";
 export * from "./review";
 export {
   allCapsules,
+  attentionCapsules,
   decisionTasks,
   expandedCapsule,
   getLatestAcceptance,
@@ -79,23 +80,71 @@ async function loadFocusedTask(taskId: string): Promise<void> {
   }
 }
 
+function preloadCapsule(item: CapsuleItem | undefined): void {
+  if (item && item.kind !== "plan") void ensureTaskDetail(item.task.id);
+}
+
+export function preloadAttentionNeighbors(): void {
+  const attention = attentionCapsules();
+  const current = appStore.expandedCardId;
+  const idx = attention.findIndex((item) => item.id === current);
+  preloadCapsule(attention[idx] ?? attention[0]);
+  preloadCapsule(attention[idx + 1] ?? attention[0]);
+  if (idx > 0) preloadCapsule(attention[idx - 1]);
+}
+
+export function syncAttentionFocus(): void {
+  const live = allCapsules();
+  const current = live.find((item) => item.id === appStore.expandedCardId) ?? null;
+  if (current?.kind === "running") {
+    preloadAttentionNeighbors();
+    return;
+  }
+  const attention = attentionCapsules();
+  if (current && attention.some((item) => item.id === current.id)) {
+    preloadAttentionNeighbors();
+    return;
+  }
+  const next = attention[0] ?? null;
+  if ((next?.id ?? null) !== appStore.expandedCardId) {
+    setAppStore("expandedCardId", next?.id ?? null);
+  }
+  if (next?.kind !== "plan" && next) void loadFocusedTask(next.task.id).catch(() => {});
+  preloadAttentionNeighbors();
+}
+
 export function toggleExpandCard(cardId: string): void {
+  if (appStore.whoOpen && appStore.expandedCardId === cardId) {
+    closeWho();
+    return;
+  }
   if (appStore.expandedCardId === cardId) return collapseExpandedCard();
-  setAppStore("expandedCardId", cardId);
+  setAppStore({ expandedCardId: cardId, whoOpen: false });
   if (cardId.startsWith("task:")) void loadFocusedTask(cardId.slice(5)).catch(() => {});
+  preloadAttentionNeighbors();
 }
 
 export function collapseExpandedCard(): void {
   setAppStore("expandedCardId", null);
+  syncAttentionFocus();
 }
 
-/** Ask the visible composer to take keyboard focus, without touching its DOM from elsewhere. */
-export function requestComposerFocus(): void {
-  setAppStore("composerFocusRevision", (n) => n + 1);
+export function openWho(): void {
+  setAppStore({ whoOpen: true, ambientPopover: null });
+}
+
+export function closeWho(): void {
+  setAppStore("whoOpen", false);
+}
+
+export function toggleWho(): void {
+  if (appStore.whoOpen) closeWho();
+  else openWho();
 }
 
 export function cycleExpandedCard(delta: 1 | -1): void {
-  const list = allCapsules();
+  const current = expandedCapsule();
+  const list = current?.kind === "running" ? allCapsules().filter((item) => item.kind === "running") : attentionCapsules();
   if (list.length === 0) return;
   const curIdx = list.findIndex((c) => c.id === appStore.expandedCardId);
   if (curIdx === -1) {
@@ -109,6 +158,7 @@ export function cycleExpandedCard(delta: 1 | -1): void {
   if (next.id.startsWith("task:")) {
     void ensureTaskDetail(next.id.slice(5));
   }
+  preloadAttentionNeighbors();
 }
 
 export async function focusTaskCard(taskId: string): Promise<void> {
@@ -168,7 +218,8 @@ export async function bootstrapApp(): Promise<void> {
     await refreshAllRuntimeStatuses();
 
     if (boot.mode === "live") await selectInitialAdapter(boot.global_settings);
-    setAppStore("expandedCardId", null);
+    setAppStore({ expandedCardId: null, whoOpen: false });
+    syncAttentionFocus();
   } catch (err) {
     setAppStore({
       loading: false,

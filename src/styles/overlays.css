@@ -572,7 +572,7 @@
 }
 
 .modal, .quick-dispatch-modal {
-  animation: modal-pop-in 170ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: none;
 }
 
 @keyframes drawer-slide-in {
@@ -581,7 +581,7 @@
 }
 
 .drawer {
-  animation: drawer-slide-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: none;
 }
 
 .settings-divider {

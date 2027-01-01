@@ -15,7 +15,6 @@ import {
   openQuickDispatch,
   openSettings,
   projectTaskCounts,
-  requestComposerFocus,
   runningTasks,
   setActiveProject,
   setAppStore,
@@ -269,13 +268,7 @@ export function AmbientPill() {
               type="button"
               class="ambient-icon-btn ambient-new-icon"
               disabled={appStore.mode === "live" && appStore.projects.length === 0}
-              onClick={() => {
-                if (appStore.expandedCardId === null) {
-                  requestComposerFocus();
-                } else {
-                  openQuickDispatch();
-                }
-              }}
+              onClick={() => openQuickDispatch()}
               title={t("New Task (⌘N)", "新建任务 (⌘N)")}
               aria-label={t("New Task", "新建任务")}
             >

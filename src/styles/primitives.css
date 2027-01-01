@@ -251,12 +251,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pill-dot.running.live-breath, .capsule-body, .modal, .quick-dispatch-modal, .drawer {
+  .pill-dot.running.live-breath, .modal, .quick-dispatch-modal, .drawer {
     animation: none !important;
-  }
-
-  .task-capsule {
-    transition: none !important;
   }
 }
 
@@ -802,17 +798,17 @@ button:hover:not(:disabled) .ph-anim-lift svg {
   transform: translateY(-1.5px);
 }
 
-.actor-pill.running .dot-matrix .dm-dot, .slot-tile.occupied .dot-matrix .dm-dot, .focus-card.running-card .dot-matrix .dm-dot {
+.actor-pill.running .dot-matrix .dm-dot, .focus-card.running-card .dot-matrix .dm-dot {
   transform-box: fill-box;
   transform-origin: center;
   animation: matrixWaveQuiet 1.8s ease-in-out infinite;
 }
 
-.actor-pill.running .dot-matrix .dm-dot:nth-child(3n+2), .slot-tile.occupied .dot-matrix .dm-dot:nth-child(3n+2), .focus-card.running-card .dot-matrix .dm-dot:nth-child(3n+2) {
+.actor-pill.running .dot-matrix .dm-dot:nth-child(3n+2), .focus-card.running-card .dot-matrix .dm-dot:nth-child(3n+2) {
   animation-delay: 180ms;
 }
 
-.actor-pill.running .dot-matrix .dm-dot:nth-child(3n+3), .slot-tile.occupied .dot-matrix .dm-dot:nth-child(3n+3), .focus-card.running-card .dot-matrix .dm-dot:nth-child(3n+3) {
+.actor-pill.running .dot-matrix .dm-dot:nth-child(3n+3), .focus-card.running-card .dot-matrix .dm-dot:nth-child(3n+3) {
   animation-delay: 360ms;
 }
 

@@ -1,16 +1,16 @@
 import { ChevronLeft, ChevronRight, X } from "lucide-solid";
-import { createMemo, For, Show } from "solid-js";
+import { createMemo, Match, Show, Switch } from "solid-js";
 import {
   allCapsules,
   appStore,
+  attentionCapsules,
   collapseExpandedCard,
   cycleExpandedCard,
   getLatestAcceptance,
-  taskMilestones,
   type CapsuleItem,
 } from "../../store/appStore";
 import { t } from "../../i18n";
-import { decisionKindTag, decisionTone } from "./presentation";
+import { decisionKindLabel, decisionTone } from "./presentation";
 import { AcceptanceFocusCard } from "./AcceptanceFocusCard";
 import { DecisionFocusCard } from "./DecisionFocusCard";
 import { PlanFocusCard } from "./PlanFocusCard";
@@ -36,47 +36,28 @@ function capsuleKindMeta(item: CapsuleItem): string {
   if (item.kind === "running") {
     return item.task.state === "reviewing" ? t("REVIEWING", "评审中") : t("RUNNING", "运行中");
   }
-  return `${t("DECISION", "待决策")} · ${decisionKindTag(item.task)}`;
+  return `${t("DECISION", "待决策")} · ${decisionKindLabel(item.task)}`;
 }
 
 function capsuleTitle(item: CapsuleItem): string {
   return item.kind === "plan" ? item.plan.original_prompt : item.task.title;
 }
 
-// Parent keys by capsule identity (`kind:id`); read `props.item` reactively so background
-// HarnessEvents update state in-place without unmounting inputs or dropping focus.
+// Keep the inspector shell mounted. Swap card bodies by kind so same-kind
+// switches update in place instead of remounting inputs.
 export function TaskInspector(props: { item: CapsuleItem; now: number }) {
   const activeIndexText = createMemo(() => {
-    const list = allCapsules();
-    const cur = appStore.expandedCardId;
-    const idx = list.findIndex((c) => c.id === cur);
+    const list =
+      props.item.kind === "running"
+        ? allCapsules().filter((item) => item.kind === "running")
+        : attentionCapsules();
+    const idx = list.findIndex((c) => c.id === appStore.expandedCardId);
     if (idx === -1) return "";
     return `${idx + 1} / ${list.length}`;
   });
 
-  const milestones = createMemo(() => {
-    const item = props.item;
-    return item.kind === "plan"
-      ? [
-          {
-            label: t(
-              `Split into ${item.plan.items.length} isolated tasks`,
-              `拆分为 ${item.plan.items.length} 个独立任务`,
-            ),
-            time: t("NOW", "当前"),
-            tone: "decision" as const,
-          },
-          {
-            label: t("Awaiting confirmation to launch", "等待确认后启动"),
-            time: t("GATE", "待确认"),
-            tone: "decision" as const,
-          },
-        ]
-      : taskMilestones(item.task.id);
-  });
-
   return (
-    <div class="inspector-active capsule-body" data-color={capsuleTone(props.item)}>
+    <div class="inspector-active" data-color={capsuleTone(props.item)} data-card-id={props.item.id}>
       <div class="inspector-head">
         <div class="inspector-title-block">
           <div class="inspector-eyebrow mono">
@@ -107,53 +88,47 @@ export function TaskInspector(props: { item: CapsuleItem; now: number }) {
           >
             <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            class="round-nav-btn"
-            title={t("Close (ESC)", "关闭 (ESC)")}
-            aria-label={t("Close inspector", "关闭详情")}
-            onClick={collapseExpandedCard}
-          >
-            <X size={13} strokeWidth={2} aria-hidden="true" />
-          </button>
+          <Show when={props.item.kind === "running"}>
+            <button
+              type="button"
+              class="round-nav-btn"
+              title={t("Close (ESC)", "关闭 (ESC)")}
+              aria-label={t("Close inspector", "关闭详情")}
+              onClick={collapseExpandedCard}
+            >
+              <X size={13} strokeWidth={2} aria-hidden="true" />
+            </button>
+          </Show>
         </div>
       </div>
 
-      <div class="inspector-timeline">
-        <For each={milestones()}>
-          {(m) => (
-            <div class={`milestone-row ${m.tone}`}>
-              <span class="milestone-dot" />
-              <span class="milestone-label">{m.label}</span>
-              <span class="milestone-time mono">{m.time}</span>
-            </div>
-          )}
-        </For>
-      </div>
-
       <div class="inspector-sheet">
-        <Show when={props.item.kind === "decision" && props.item}>
-          {(it) => (
-            <DecisionFocusCard task={(it() as Extract<CapsuleItem, { kind: "decision" }>).task} />
-          )}
-        </Show>
-        <Show when={props.item.kind === "plan" && props.item}>
-          {(it) => {
-            const p = () => it() as Extract<CapsuleItem, { kind: "plan" }>;
-            return <PlanFocusCard projectId={p().projectId} plan={p().plan} />;
-          }}
-        </Show>
-        <Show when={props.item.kind === "acceptance" && props.item}>
-          {(it) => <AcceptanceFocusCard task={(it() as Extract<CapsuleItem, { kind: "acceptance" }>).task} />}
-        </Show>
-        <Show when={props.item.kind === "running" && props.item}>
-          {(it) => (
-            <RunningFocusCard
-              task={(it() as Extract<CapsuleItem, { kind: "running" }>).task}
-              now={props.now}
-            />
-          )}
-        </Show>
+        <Switch>
+          <Match when={props.item.kind === "decision" ? props.item : undefined}>
+            {(item) => (
+              <DecisionFocusCard task={(item() as Extract<CapsuleItem, { kind: "decision" }>).task} />
+            )}
+          </Match>
+          <Match when={props.item.kind === "plan" ? props.item : undefined}>
+            {(item) => {
+              const plan = () => item() as Extract<CapsuleItem, { kind: "plan" }>;
+              return <PlanFocusCard projectId={plan().projectId} plan={plan().plan} />;
+            }}
+          </Match>
+          <Match when={props.item.kind === "acceptance" ? props.item : undefined}>
+            {(item) => (
+              <AcceptanceFocusCard task={(item() as Extract<CapsuleItem, { kind: "acceptance" }>).task} />
+            )}
+          </Match>
+          <Match when={props.item.kind === "running" ? props.item : undefined}>
+            {(item) => (
+              <RunningFocusCard
+                task={(item() as Extract<CapsuleItem, { kind: "running" }>).task}
+                now={props.now}
+              />
+            )}
+          </Match>
+        </Switch>
       </div>
     </div>
   );

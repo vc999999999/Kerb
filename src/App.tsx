@@ -50,7 +50,7 @@ export function App() {
           </div>
         }
       >
-        <div class="app blackbox-shell">
+        <div class="app attention-app">
           <AmbientPill />
           <FocusDeck />
           <QuickDispatchModal />

@@ -1,6 +1,6 @@
 import { errorMessage } from "../utils/errors";
 import { AlertTriangle, Check, Layers } from "lucide-solid";
-import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { PhIcon } from "./ui/PhIcon";
 import { harnessApi, openHarnessDnaModal } from "../api/harness";
 import { t } from "../i18n";
@@ -33,6 +33,12 @@ export function SquadCommandDeck() {
 
   onCleanup(() => {
     if (resetTimer !== undefined) window.clearTimeout(resetTimer);
+  });
+
+  createEffect(() => {
+    // The header's "New Task" button asks for focus through the store; the deck owns its own DOM.
+    if (appStore.composerFocusRevision === 0) return;
+    queueMicrotask(() => textareaRef?.focus());
   });
 
   const targetProject = effectiveDispatchProject;
@@ -195,7 +201,6 @@ export function SquadCommandDeck() {
           </Show>
 
           <textarea
-            id="squadCommandInput"
             ref={textareaRef}
             class="squad-textarea"
             rows={3}

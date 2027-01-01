@@ -9,9 +9,9 @@ pub mod experience;
 pub mod summarizer;
 pub mod templates;
 
+use crate::adapters::normalize_adapter_kind;
 use crate::adapters::opencode_acp::{self, AcpSpawnConfig};
 use crate::adapters::runtime::RuntimeManager;
-use crate::adapters::normalize_adapter_kind;
 use crate::event_hub::EventHub;
 use crate::protocol::{
     new_id, EventKind, EventSource, GlobalSettings, HarnessEvent, HubEnvelope, NewEvent,
@@ -244,6 +244,21 @@ fn build_plan_preview(
     }
 }
 
+/// Returns the object holding `tasks` / `conflict_notes` from a planner reply.
+///
+/// `claude -p --output-format json` wraps the model's text in an envelope whose `result` is a
+/// *string*: `{"type":"result","result":"{\"tasks\":[...]}","session_id":...}`. Reading
+/// `result.tasks` off the envelope yields nothing, so the planner silently fell back to the
+/// rule-based path every time.
+fn extract_plan_object(raw: &str) -> Option<serde_json::Value> {
+    let first = brain::extract_json_object(raw)?;
+    if first.get("tasks").is_some() {
+        return Some(first);
+    }
+    let inner = first.get("result").and_then(serde_json::Value::as_str)?;
+    brain::extract_json_object(inner).filter(|v| v.get("tasks").is_some())
+}
+
 /// Optional read-only LLM planner with a strict 15s timeout and clean fallback to `build_plan_preview`.
 pub async fn try_llm_plan_preview(
     project: &Project,
@@ -347,11 +362,8 @@ pub async fn try_llm_plan_preview(
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let parsed = brain::extract_json_object(&text)?;
-    let arr = parsed
-        .get("tasks")
-        .or_else(|| parsed.get("result").and_then(|r| r.get("tasks")))
-        .and_then(|v| v.as_array())?;
+    let parsed = extract_plan_object(&text)?;
+    let arr = parsed.get("tasks").and_then(|v| v.as_array())?;
     let mut items = Vec::new();
     for (idx, entry) in arr.iter().take(4).enumerate() {
         let title = entry.get("title").and_then(|v| v.as_str())?.trim();
@@ -514,6 +526,47 @@ pub fn is_adapter_binary_available(adapter_kind: &str, settings: &GlobalSettings
 
 /// Classifies coordinator chat input into either a non-blocking status query
 /// or a list of independent tasks to dispatch concurrently across Worktrees.
+fn is_batch_keyword_head(head: &str) -> bool {
+    let head = head.trim();
+    head.contains("并行")
+        || head.contains("拆")
+        || head.contains("推进")
+        || head.contains("一起")
+        || head.to_ascii_lowercase().contains("parallel")
+}
+
+/// "并行 A、B、C" / "并行推进 A、B、C" / "parallel A、B、C" without a colon still counts as a batch.
+fn strip_batch_prefix(input: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &[
+        "并行推进",
+        "并行处理",
+        "并行",
+        "一起推进",
+        "一起",
+        "parallel",
+    ];
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in PREFIXES {
+        let rest = if prefix.is_ascii() {
+            if !lower.starts_with(prefix) {
+                continue;
+            }
+            trimmed.get(prefix.len()..).unwrap_or("")
+        } else {
+            match trimmed.strip_prefix(prefix) {
+                Some(rest) => rest,
+                None => continue,
+            }
+        };
+        let rest = rest.trim_start_matches([':', '：', ' ', '\t']);
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
 pub fn classify_and_split_input(input: &str) -> CoordinatorAction {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -568,25 +621,27 @@ pub fn classify_and_split_input(input: &str) -> CoordinatorAction {
         }
     }
 
-    // 2. Single-line delimited batch (e.g., "并行推进：A；B；C" or "A、B、C")
-    let body = trimmed
+    // 2. Single-line delimited batch (e.g., "并行推进：A；B；C" or "并行 A、B、C")
+    let batch_head = trimmed
         .split_once('：')
         .or_else(|| trimmed.split_once(':'))
-        .map(|(head, rest)| {
-            if head.contains("并行")
-                || head.contains("拆")
-                || head.contains("推进")
-                || head.contains("一起")
-                || head.to_ascii_lowercase().contains("parallel")
-            {
-                rest.trim()
-            } else {
-                trimmed
-            }
-        })
-        .unwrap_or(trimmed);
+        .filter(|(head, _)| is_batch_keyword_head(head));
+    let prefix_body = batch_head
+        .is_none()
+        .then(|| strip_batch_prefix(trimmed))
+        .flatten();
+    let dunhao_batch = batch_head.is_some() || prefix_body.is_some();
+    let body = batch_head
+        .map(|(_, rest)| rest.trim().to_string())
+        .or(prefix_body)
+        .unwrap_or_else(|| trimmed.to_string());
 
+    // `、` is the Chinese enumeration comma: "修复登录、注册和退出的 bug" is ONE request. It only
+    // separates tasks under an explicit batch head such as "并行推进：A、B、C" or "并行 A、B、C".
     for sep in ['；', ';', '、'] {
+        if sep == '、' && !dunhao_batch {
+            continue;
+        }
         if body.contains(sep) {
             let parts: Vec<String> = body
                 .split(sep)
@@ -1094,41 +1149,60 @@ pub async fn handle_coordinator_chat_with_squad(
                     reply,
                     message: body,
                 } => {
-                    if let Ok(target) = store.get_task(&task_id) {
-                        if target.project_id == project_id
+                    // The Lead wants to continue an existing task. When that is impossible, say
+                    // so and stop: falling through would hand the user's follow-up to the local
+                    // classifier, which dispatches it as a brand-new task in a new worktree.
+                    let target = store.get_task(&task_id).ok().filter(|target| {
+                        target.project_id == project_id
                             && !target.state.is_hidden_archive()
                             && !runtime.is_task_running(&task_id)
-                        {
-                            publish_user_message(store, hub, project_id, trimmed);
-                            resume_task_with_message(
-                                store,
-                                hub,
-                                runtime,
-                                &task_id,
-                                EventSource::User,
-                                &body,
-                                "继续执行主脑转交指令...",
-                            )?;
-                            publish_coord_msg(
-                                store,
-                                hub,
-                                project_id,
-                                EventSource::Coordinator,
-                                json!({
-                                    "role": "bot",
-                                    "text": reply,
-                                    "brain": true,
-                                    "dispatched_tasks": [{
-                                        "id": target.id,
-                                        "title": target.title,
-                                        "branch": target.branch_name,
-                                        "template": target.task_template
-                                    }]
-                                }),
-                            );
-                            return Ok(CoordinatorReply::Reply { text: reply });
-                        }
-                    }
+                    });
+                    let Some(target) = target else {
+                        let text = format!(
+                            "任务 {task_id} 当前无法追加指令（不存在、不属于本项目、已归档或正在运行），未执行任何操作。"
+                        );
+                        publish_user_message(store, hub, project_id, trimmed);
+                        publish_coord_msg(
+                            store,
+                            hub,
+                            project_id,
+                            EventSource::Coordinator,
+                            json!({
+                                "role": "bot",
+                                "text": text,
+                                "brain": true,
+                            }),
+                        );
+                        return Ok(CoordinatorReply::Reply { text });
+                    };
+                    publish_user_message(store, hub, project_id, trimmed);
+                    resume_task_with_message(
+                        store,
+                        hub,
+                        runtime,
+                        &task_id,
+                        EventSource::User,
+                        &body,
+                        "继续执行主脑转交指令...",
+                    )?;
+                    publish_coord_msg(
+                        store,
+                        hub,
+                        project_id,
+                        EventSource::Coordinator,
+                        json!({
+                            "role": "bot",
+                            "text": reply,
+                            "brain": true,
+                            "dispatched_tasks": [{
+                                "id": target.id,
+                                "title": target.title,
+                                "branch": target.branch_name,
+                                "template": target.task_template
+                            }]
+                        }),
+                    );
+                    return Ok(CoordinatorReply::Reply { text: reply });
                 }
             }
         }
@@ -1150,25 +1224,20 @@ pub async fn handle_coordinator_chat_with_squad(
         CoordinatorAction::PlanRequest(raw_prompt) => {
             publish_user_message(store, hub, project_id, raw_prompt.trim());
             let repo_root = worktree::expand_tilde(&project.repo_path);
-            let plan = match try_llm_plan_preview(
-                &project,
-                store,
-                &raw_prompt,
-                &settings,
-                &squad_pool,
-            )
-            .await
-            {
-                Some(p) => p,
-                None => build_plan_preview(
-                    Some(store),
-                    Some(project_id),
-                    &repo_root,
-                    &raw_prompt,
-                    &settings,
-                    &squad_pool,
-                ),
-            };
+            let plan =
+                match try_llm_plan_preview(&project, store, &raw_prompt, &settings, &squad_pool)
+                    .await
+                {
+                    Some(p) => p,
+                    None => build_plan_preview(
+                        Some(store),
+                        Some(project_id),
+                        &repo_root,
+                        &raw_prompt,
+                        &settings,
+                        &squad_pool,
+                    ),
+                };
             publish_plan_proposed(store, hub, project_id, &plan);
             Ok(CoordinatorReply::Plan { plan })
         }
@@ -1345,6 +1414,9 @@ fn resolve_item_adapter(
     }
 }
 
+// Nine parameters is a smell (see the sibling `#[allow]`s in this crate); the real fix is a
+// `DispatchRequest` struct, which is a refactor of the dispatch core best done on its own.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_plan_items_inner<F>(
     store: &EventStore,
     hub: &EventHub,
@@ -1393,7 +1465,10 @@ where
             ));
         }
         if items.len() > 1 && !worktree::is_git_workspace(&repo.root) {
-            return Err("当前目录不是 Git 仓库，不支持并行派发多个任务；请先 git init 或改为逐条派发。".into());
+            return Err(
+                "当前目录不是 Git 仓库，不支持并行派发多个任务；请先 git init 或改为逐条派发。"
+                    .into(),
+            );
         }
         Some(repo)
     };
@@ -1620,6 +1695,31 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn planner_reply_envelopes_are_unwrapped() {
+        // What `claude -p --output-format json` prints: the plan is a JSON *string* inside `result`.
+        let claude = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1234,"result":"{\"tasks\":[{\"title\":\"Add tests\",\"prompt\":\"cover the parser\",\"template\":\"test\"}],\"conflict_notes\":[]}","session_id":"abc"}"#;
+        let plan = extract_plan_object(claude).expect("claude envelope must be unwrapped");
+        let tasks = plan["tasks"].as_array().expect("tasks array");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["title"], "Add tests");
+        assert_eq!(tasks[0]["template"], "test");
+
+        // `codex exec` prints the object directly, possibly amid log lines or a code fence.
+        let codex = "planner: thinking\n{\"tasks\":[{\"title\":\"A\",\"prompt\":\"a\"}],\"conflict_notes\":[\"overlaps #12\"]}\n";
+        let plan = extract_plan_object(codex).expect("bare object must parse");
+        assert_eq!(plan["conflict_notes"][0], "overlaps #12");
+        let fenced = "```json\n{\"tasks\":[{\"title\":\"A\",\"prompt\":\"a\"}]}\n```";
+        assert!(extract_plan_object(fenced).unwrap().get("tasks").is_some());
+
+        // An envelope without a plan, or plain prose, is not a plan.
+        assert!(
+            extract_plan_object(r#"{"type":"result","result":"I could not produce a plan."}"#)
+                .is_none()
+        );
+        assert!(extract_plan_object("no json here").is_none());
+    }
+
+    #[test]
     fn parse_multi_task_dispatch_and_status_query() {
         for input in [
             "/brief 统计订单、退款和净收入",
@@ -1650,6 +1750,31 @@ mod tests {
                 "重构重试队列".to_string(),
                 "补齐限流单测".to_string()
             ])
+        );
+        assert_eq!(
+            classify_and_split_input("并行 修登录、补测试、改文档"),
+            CoordinatorAction::DispatchTasks(vec![
+                "修登录".to_string(),
+                "补测试".to_string(),
+                "改文档".to_string()
+            ])
+        );
+        assert_eq!(
+            classify_and_split_input("并行推进 修登录、补测试、改文档"),
+            CoordinatorAction::DispatchTasks(vec![
+                "修登录".to_string(),
+                "补测试".to_string(),
+                "改文档".to_string()
+            ])
+        );
+        // Without a batch head, `、` is an enumeration comma and must not spawn one task per item.
+        assert_eq!(
+            classify_and_split_input("修复登录、注册和退出的 bug"),
+            CoordinatorAction::DispatchTasks(vec!["修复登录、注册和退出的 bug".to_string()])
+        );
+        assert_eq!(
+            classify_and_split_input("注意：修复登录、注册和退出"),
+            CoordinatorAction::DispatchTasks(vec!["注意：修复登录、注册和退出".to_string()])
         );
 
         assert_eq!(

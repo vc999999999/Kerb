@@ -52,7 +52,9 @@ impl EventStore {
         let sql = format!("SELECT {AUTOPILOT_COLS} FROM autopilots WHERE id = ?1");
         conn.query_row(&sql, params![id], row_to_autopilot)
             .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => StoreError::NotFound(format!("autopilot {id}")),
+                rusqlite::Error::QueryReturnedNoRows => {
+                    StoreError::NotFound(format!("autopilot {id}"))
+                }
                 other => StoreError::Sql(other),
             })
     }

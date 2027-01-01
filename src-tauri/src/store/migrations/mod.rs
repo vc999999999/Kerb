@@ -3,7 +3,7 @@
 //! before upgrading any existing database.
 
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const V001_INIT: &str = include_str!("v001_init.sql");
 const V003_COLD_INDEX: &str = include_str!("v003_cold_archive_index.sql");
@@ -47,24 +47,39 @@ pub(super) fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<b
     Ok(count > 0)
 }
 
-fn backup_db_file(conn: &Connection, db_path: &Path, current_version: i64) {
-    if !db_path.is_file() {
-        return;
-    }
+/// Writes a consistent snapshot of the database (WAL contents included) to `<db>.bak-v<N>`.
+///
+/// `VACUUM INTO` reads a transactionally consistent copy, unlike copying the main file, which
+/// can miss everything still sitting in the WAL. Any failure is reported: migrating without
+/// the promised backup is how an upgrade turns into unrecoverable data loss.
+fn backup_db_file(conn: &Connection, db_path: &Path, current_version: i64) -> rusqlite::Result<()> {
     let non_empty = db_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
     if !non_empty {
-        return;
+        // A brand-new (or empty) database has nothing to lose and needs no backup.
+        return Ok(());
     }
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-    let Some(file_name) = db_path.file_name().and_then(|s| s.to_str()) else {
-        return;
-    };
-    let backup_name = format!("{file_name}.bak-v{current_version}");
+    let file_name = db_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?;
     let backup_path = db_path
         .parent()
-        .map(|p| p.join(&backup_name))
-        .unwrap_or_else(|| std::path::PathBuf::from(&backup_name));
-    let _ = std::fs::copy(db_path, backup_path);
+        .map(|p| p.join(format!("{file_name}.bak-v{current_version}")))
+        .unwrap_or_else(|| PathBuf::from(format!("{file_name}.bak-v{current_version}")));
+    // A previous attempt may have written the backup and then failed mid-migration.
+    // `VACUUM INTO` refuses to overwrite, so reuse a complete snapshot and retry.
+    if backup_path.is_file() {
+        let existing = backup_path.metadata().map(|m| m.len()).unwrap_or(0);
+        if existing > 0 {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&backup_path);
+    }
+    conn.execute(
+        "VACUUM INTO ?1",
+        [backup_path.to_string_lossy().to_string()],
+    )?;
+    Ok(())
 }
 
 pub fn run_migrations(conn: &mut Connection) -> rusqlite::Result<i64> {
@@ -83,7 +98,7 @@ pub fn run_migrations_with_backup(
     let has_tasks_table = table_exists(conn, "tasks")?;
     if current_version > 0 || has_tasks_table {
         if let Some(path) = db_path {
-            backup_db_file(conn, path, current_version);
+            backup_db_file(conn, path, current_version)?;
         }
     }
 

@@ -7,10 +7,11 @@ import {
   collapseExpandedCard,
   confirmActivePlan,
   cycleExpandedCard,
-  deleteTaskConversation,
+  confirmDiscardTask,
+  confirmMergeAcceptanceTask,
   expandedCapsule,
   getUnresolvedDecision,
-  mergeAcceptanceTask,
+  MERGE_SECRET_MARKER,
   openDiffDrawer,
   openQuickDispatch,
   resolveDecision,
@@ -26,7 +27,10 @@ import { errorMessage } from "./utils/errors";
 // Escape closes exactly one layer, starting with the most specific editor.
 function dismissTopLayer(): void {
   if (appStore.draftCommentLine !== null) return setAppStore("draftCommentLine", null);
-  if (appStore.discardConfirmTaskId !== null) return setAppStore("discardConfirmTaskId", null);
+  if (appStore.discardConfirmTaskId !== null) {
+    if (appStore.discardConfirmBusy) return;
+    return setAppStore({ discardConfirmTaskId: null, discardForceArmed: false });
+  }
   if (appStore.checkpointModalTaskId !== null) return setAppStore("checkpointModalTaskId", null);
   if (appStore.drawerTaskId !== null) return closeDiffDrawer();
   if (appStore.quickDispatchOpen) return closeQuickDispatch();
@@ -43,6 +47,14 @@ function toggleDispatch(): void {
   if (appStore.quickDispatchOpen) closeQuickDispatch();
   else if (appStore.projects.length > 0 || appStore.mode === "demo") openQuickDispatch();
   else setAppStore("repoModalOpen", true);
+}
+
+function openDiscardConfirm(taskId: string): void {
+  setAppStore({
+    discardConfirmTaskId: taskId,
+    discardForceArmed: false,
+    discardConfirmBusy: false,
+  });
 }
 
 function handlePlan(event: KeyboardEvent, key: string): void {
@@ -64,8 +76,11 @@ function handlePlan(event: KeyboardEvent, key: string): void {
 function handleAcceptance(event: KeyboardEvent, key: string, task: Task, onButton: boolean): void {
   if (key === "m") {
     event.preventDefault();
-    void mergeAcceptanceTask(task.id).catch((err) => {
-      if (!errorMessage(err).includes("合并冲突")) showActionError(err);
+    void confirmMergeAcceptanceTask(task.id).catch((err) => {
+      const msg = errorMessage(err);
+      // A conflict raises its own decision card and a secret refusal is rendered inline by
+      // the acceptance card, so neither needs a toast on top.
+      if (!msg.includes("合并冲突") && !msg.includes(MERGE_SECRET_MARKER)) showActionError(err);
     });
   } else if ((key === "d" || (key === " " && !onButton)) && task.branch_name !== "local") {
     event.preventDefault();
@@ -103,7 +118,7 @@ function handleDeck(event: KeyboardEvent, key: string, onButton: boolean): void 
   const { task } = card;
   if (key === "x") {
     event.preventDefault();
-    setAppStore("discardConfirmTaskId", task.id);
+    openDiscardConfirm(task.id);
   } else if (key === "b") {
     if (appStore.taskDetails[task.id]?.checkpoints.length) {
       event.preventDefault();
@@ -130,8 +145,7 @@ export function createShortcutHandler() {
     if (discardId !== null) {
       if (key === "x" || event.key === "Enter") {
         event.preventDefault();
-        setAppStore("discardConfirmTaskId", null);
-        void deleteTaskConversation(discardId);
+        void confirmDiscardTask();
       }
       return;
     }

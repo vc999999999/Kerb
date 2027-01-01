@@ -366,7 +366,10 @@ impl EventStore {
         &self,
         kind: &str,
         task_id: Option<&str>,
-    ) -> Result<(crate::protocol::HarnessEvent, Option<crate::protocol::Task>), crate::store::StoreError> {
+    ) -> Result<
+        (crate::protocol::HarnessEvent, Option<crate::protocol::Task>),
+        crate::store::StoreError,
+    > {
         if !self.is_demo() {
             return Err(crate::store::StoreError::Mode("Live 模式禁止模拟事件"));
         }

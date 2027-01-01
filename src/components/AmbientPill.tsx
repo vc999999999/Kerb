@@ -15,9 +15,11 @@ import {
   openQuickDispatch,
   openSettings,
   projectTaskCounts,
+  requestComposerFocus,
   runningTasks,
   setActiveProject,
   setAppStore,
+  showActionError,
   simulateAlert,
   toggleTheme,
 } from "../store/appStore";
@@ -67,6 +69,9 @@ export function AmbientPill() {
       setPolicyPulse(true);
       if (pulseTimer !== undefined) window.clearTimeout(pulseTimer);
       pulseTimer = window.setTimeout(() => setPolicyPulse(false), 520);
+    } catch (err) {
+      // Without this the badge silently keeps the old policy while the user believes it switched.
+      showActionError(err);
     } finally {
       setPolicySaving(false);
     }
@@ -265,9 +270,8 @@ export function AmbientPill() {
               class="ambient-icon-btn ambient-new-icon"
               disabled={appStore.mode === "live" && appStore.projects.length === 0}
               onClick={() => {
-                const deckInput = document.getElementById("squadCommandInput") as HTMLTextAreaElement | null;
-                if (deckInput && appStore.expandedCardId === null) {
-                  deckInput.focus();
+                if (appStore.expandedCardId === null) {
+                  requestComposerFocus();
                 } else {
                   openQuickDispatch();
                 }

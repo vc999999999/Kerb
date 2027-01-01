@@ -30,7 +30,9 @@ export {
   applyEnvelope,
   cancelActiveTask,
   clearQueuedFollowUp,
+  confirmDiscardTask,
   deleteTaskConversation,
+  discardTask,
   ensureTaskDetail,
   queueTaskFollowUp,
   replyCustomToDecision,
@@ -85,6 +87,11 @@ export function toggleExpandCard(cardId: string): void {
 
 export function collapseExpandedCard(): void {
   setAppStore("expandedCardId", null);
+}
+
+/** Ask the visible composer to take keyboard focus, without touching its DOM from elsewhere. */
+export function requestComposerFocus(): void {
+  setAppStore("composerFocusRevision", (n) => n + 1);
 }
 
 export function cycleExpandedCard(delta: 1 | -1): void {

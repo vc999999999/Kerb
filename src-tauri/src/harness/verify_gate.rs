@@ -25,6 +25,14 @@ pub async fn run_shell_probe(
     timeout_secs: u64,
     max_tail_chars: usize,
 ) -> Result<ProbeResult, String> {
+    // Legacy `verify_gate` rows written before the create-time floor check must still
+    // be refused here: this is the function that actually shells out.
+    if policy::is_safety_floor_pattern(command.trim()) {
+        return Err(format!(
+            "不可变安全底线拒绝执行该校验命令: {}",
+            command.trim()
+        ));
+    }
     let mut cmd = if cfg!(unix) {
         let mut c = tokio::process::Command::new("/bin/sh");
         c.arg("-c").arg(command);
@@ -42,11 +50,12 @@ pub async fn run_shell_probe(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("校验命令启动失败: {e}"))?;
+    let child = cmd.spawn().map_err(|e| format!("校验命令启动失败: {e}"))?;
     #[cfg(unix)]
-    let pgid = child.id().and_then(|id| i32::try_from(id).ok()).filter(|&p| p > 1);
+    let pgid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|&p| p > 1);
 
     let output = match tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs.clamp(5, 300)),
@@ -224,7 +233,6 @@ pub async fn complete_turn_or_rework(
     if let Some(rework_prompt) = gate.rework_prompt {
         return Ok(TurnOutcome {
             rework_prompt: Some(rework_prompt),
-            ..Default::default()
         });
     }
     let diff = worktree::collect_worktree_diff(cwd).unwrap_or(worktree::WorktreeDiffSummary {
@@ -272,6 +280,11 @@ pub async fn probe_command_for_project(
             exit_code: 0,
             output_tail: format!("Demo mode: simulated `{clean}` → ok"),
         });
+    }
+    // The probe runs this text through a shell inside the user's main checkout, so it must
+    // never become a way to execute what the Vault Guard safety floor would block.
+    if policy::is_safety_floor_pattern(clean) {
+        return Err(format!("不可变安全底线拒绝执行该校验命令: {clean}"));
     }
     let project = store.get_project(project_id).map_err(|e| e.to_string())?;
     let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;

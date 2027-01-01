@@ -239,3 +239,65 @@ fn second_live_instance_cannot_reconcile_an_active_database() {
     drop(lock_live_db(&path).expect("released database lock"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// No command may run its body on the thread that handles IPC (the main thread in a real
+/// app): git, directory walks and SQLite all go through the store, so "which thread touched
+/// the store" is the property that matters. A plain `#[tauri::command]` fn runs inline on
+/// the IPC thread and fails this test.
+#[cfg(all(test, unix))]
+#[test]
+fn commands_never_touch_the_store_from_the_ipc_thread() {
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+    fn request(cmd: &str, args: serde_json::Value) -> tauri::webview::InvokeRequest {
+        tauri::webview::InvokeRequest {
+            cmd: cmd.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        }
+    }
+
+    let store = std::sync::Arc::new(EventStore::demo().unwrap());
+    let hub = std::sync::Arc::new(EventHub::new(32));
+    let runtime = std::sync::Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
+    let app = mock_builder()
+        .manage(AppState::new(store.clone(), hub, runtime))
+        .invoke_handler(kerb_invoke_handler!())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let ipc_thread = std::thread::current().id();
+
+    // Lightweight (`#[tauri::command(async)]`) and heavy (`async fn` + `spawn_blocking`)
+    // commands must both read the store off the IPC thread.
+    let probes: [(&str, serde_json::Value); 3] = [
+        ("get_global_settings", serde_json::json!({})),
+        (
+            "get_task_detail",
+            serde_json::json!({ "taskId": "no-such-task" }),
+        ),
+        (
+            "retry_task",
+            serde_json::json!({ "taskId": "no-such-task" }),
+        ),
+    ];
+    for (cmd, args) in probes {
+        store.test_clear_thread_probe();
+        let _ = get_ipc_response(&view, request(cmd, args));
+        let touched = store.test_touched_threads();
+        assert!(
+            !touched.is_empty(),
+            "{cmd}: expected the command to touch the store"
+        );
+        assert!(
+            !touched.contains(&ipc_thread),
+            "{cmd}: command body ran on the IPC thread {ipc_thread:?}"
+        );
+    }
+}

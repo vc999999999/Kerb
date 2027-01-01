@@ -413,6 +413,10 @@ pub fn create_harness_rule(
     if kind == "guard_allow" && is_safety_floor_pattern(pattern) {
         return Err(format!("不可变安全底线拒绝放行规则: {pattern}"));
     }
+    // `verify_gate` is the one rule kind that gets executed by a shell; the floor binds it too.
+    if kind == "verify_gate" && is_safety_floor_pattern(pattern) {
+        return Err(format!("不可变安全底线拒绝该校验命令: {pattern}"));
+    }
     let value = if kind == "route_pref" {
         normalize_adapter_kind(&input.value).to_string()
     } else {
@@ -560,10 +564,16 @@ pub fn load_enabled_gates(store: &EventStore, project_id: &str) -> Vec<(String, 
     ) else {
         return Vec::new();
     };
-    stmt.query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .ok()
-        .map(|iter| iter.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+    stmt.query_map(params![project_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })
+    .ok()
+    .map(|iter| {
+        iter.filter_map(Result::ok)
+            .filter(|(pattern, _)| !is_safety_floor_pattern(pattern))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Exports enabled rules and route scorecard to `<repo>/.kerb/harness.json` (returns JSON string in demo mode).

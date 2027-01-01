@@ -186,16 +186,11 @@ pub async fn run_claude_turn_with_gate(
                                     }
                                 }
                                 "tool_use" => {
-                                    let name = block
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("tool");
-                                    let input =
-                                        block.get("input").cloned().unwrap_or(Value::Null);
-                                    let call_id = block
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(name);
+                                    let name =
+                                        block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                    let input = block.get("input").cloned().unwrap_or(Value::Null);
+                                    let call_id =
+                                        block.get("id").and_then(Value::as_str).unwrap_or(name);
                                     let command = input
                                         .get("command")
                                         .and_then(Value::as_str)

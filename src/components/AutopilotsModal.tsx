@@ -42,6 +42,30 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
   const [intervalMins, setIntervalMins] = createSignal(60);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [noticeMsg, setNoticeMsg] = createSignal<string | null>(null);
+  // One in-flight action per row: without it a double click fires the request twice.
+  const [rowBusyId, setRowBusyId] = createSignal<string | null>(null);
+  // Deleting is irreversible, so it takes two clicks on the same row.
+  const [confirmDeleteId, setConfirmDeleteId] = createSignal<string | null>(null);
+
+  const onDeleteClick = (id: string) => {
+    if (confirmDeleteId() !== id) {
+      setConfirmDeleteId(id);
+      return;
+    }
+    setConfirmDeleteId(null);
+    const ap = items().find((item) => item.id === id);
+    if (ap) void runRowAction(ap, () => handleDelete(ap));
+  };
+
+  const runRowAction = async (ap: Autopilot, action: () => Promise<void>) => {
+    if (rowBusyId() !== null) return;
+    setRowBusyId(ap.id);
+    try {
+      await action();
+    } finally {
+      setRowBusyId(null);
+    }
+  };
 
   const load = async () => {
     setLoading(true);
@@ -61,6 +85,7 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
         setProjectId(appStore.projects[0].id);
       }
       setNoticeMsg(null);
+      setConfirmDeleteId(null);
       void load();
     }
   });
@@ -185,25 +210,32 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
                         type="button"
                         class="btn ghost sm"
                         title={t("Toggle enabled", "启用/暂停")}
-                        onClick={() => void handleToggle(ap)}
+                        disabled={rowBusyId() !== null}
+                        onClick={() => void runRowAction(ap, () => handleToggle(ap))}
                       >
                         {ap.enabled ? t("On", "已启用") : t("Paused", "已暂停")}
                       </button>
                       <button
                         type="button"
                         class="btn ghost icon-btn"
-                        title="Run now"
-                        aria-label="Run now"
-                        onClick={() => void handleRunNow(ap)}
+                        title={t("Run now", "立即运行")}
+                        aria-label={t("Run now", "立即运行")}
+                        disabled={rowBusyId() !== null}
+                        onClick={() => void runRowAction(ap, () => handleRunNow(ap))}
                       >
                         <Play size={13} strokeWidth={2} />
                       </button>
                       <button
                         type="button"
-                        class="btn ghost icon-btn"
-                        title="Delete"
-                        aria-label="Delete autopilot"
-                        onClick={() => void handleDelete(ap)}
+                        class={`btn ghost icon-btn ${confirmDeleteId() === ap.id ? "danger" : ""}`}
+                        title={
+                          confirmDeleteId() === ap.id
+                            ? t("Click again to delete", "再次点击以删除")
+                            : t("Delete", "删除")
+                        }
+                        aria-label={confirmDeleteId() === ap.id ? t("Confirm delete", "确认删除") : t("Delete autopilot", "删除巡检")}
+                        disabled={rowBusyId() !== null}
+                        onClick={() => onDeleteClick(ap.id)}
                       >
                         <Trash2 size={13} strokeWidth={1.9} />
                       </button>
@@ -240,7 +272,11 @@ export function AutopilotsModal(props: { open: boolean; onClose: () => void }) {
                   onChange={(e) => setIntervalMins(Number(e.currentTarget.value))}
                 >
                   <For each={INTERVAL_OPTIONS}>
-                    {(opt) => <option value={String(opt.value)}>{opt.label}</option>}
+                    {(opt) => (
+                      <option value={String(opt.value)}>
+                        {opt.value === 1440 ? t("Daily", "每天") : opt.label}
+                      </option>
+                    )}
                   </For>
                 </select>
               </div>

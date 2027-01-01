@@ -22,6 +22,8 @@ export function RepoConfigModal() {
   const [editPath, setEditPath] = createSignal("");
   const [saving, setSaving] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  // Workspace whose "Remove" was clicked once and is waiting for a confirming second click.
+  const [confirmRemoveId, setConfirmRemoveId] = createSignal<string | null>(null);
   let inputRef: HTMLInputElement | undefined;
 
   createEffect(() => {
@@ -30,6 +32,7 @@ export function RepoConfigModal() {
       setEditingId(null);
       setEditPath("");
       setErrorMsg(null);
+      setConfirmRemoveId(null);
       queueMicrotask(() => inputRef?.focus());
     }
   });
@@ -101,6 +104,17 @@ export function RepoConfigModal() {
       setErrorMsg(errorMessage(err));
     } finally {
       setSaving(false);
+      setConfirmRemoveId(null);
+    }
+  };
+
+  // Removing a workspace deletes every task and event in it, so it takes two clicks:
+  // the first arms the button, the second (within the same row) goes through.
+  const onRemoveClick = (projectId: string) => {
+    if (confirmRemoveId() === projectId) {
+      void handleRemove(projectId);
+    } else {
+      setConfirmRemoveId(projectId);
     }
   };
 
@@ -232,12 +246,16 @@ export function RepoConfigModal() {
                           <Show when={appStore.projects.length > 1}>
                             <button
                               type="button"
-                              class="btn ghost sm"
+                              class={`btn ghost sm ${confirmRemoveId() === proj.id ? "danger" : ""}`}
                               disabled={saving()}
-                              style={{ color: "var(--sig-blocked)" }}
-                              onClick={() => void handleRemove(proj.id)}
+                              title={
+                                confirmRemoveId() === proj.id
+                                  ? t("Click again to remove this workspace and all its tasks", "再次点击以移除该工作区及其全部任务")
+                                  : t("Remove", "移除")
+                              }
+                              onClick={() => onRemoveClick(proj.id)}
                             >
-                              {t("Remove", "移除")}
+                              {confirmRemoveId() === proj.id ? t("Confirm Remove", "确认移除") : t("Remove", "移除")}
                             </button>
                           </Show>
                         </div>

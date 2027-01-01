@@ -7,11 +7,13 @@ import { kerbApi } from "../../api/kerb";
 import { t } from "../../i18n";
 import {
   appStore,
+  confirmMergeAcceptanceTask,
   getLatestAcceptance,
-  mergeAcceptanceTask,
+  MERGE_SECRET_MARKER,
   openDiffDrawer,
   projectById,
   sendMessageToTask,
+  setAppStore,
   showActionError,
 } from "../../store/appStore";
 import type { DiffLineItem, MergeSafetyStatus, Task } from "../../types/protocol";
@@ -54,6 +56,8 @@ export function AcceptanceFocusCard(props: { task: Task }) {
     void props.task.id;
     setMergeError(null);
     setMergeState("idle");
+    // Only one acceptance card is expanded at a time, so a flag left by another task is stale.
+    setAppStore({ mergeSecretArmedTaskId: null, mergeSecretArmedDetail: null });
     setFilesExpanded(false);
     setEscapeMenuOpen(false);
     setExportedNotice(false);
@@ -104,7 +108,10 @@ export function AcceptanceFocusCard(props: { task: Task }) {
     );
   };
 
+  const secretArmed = () => appStore.mergeSecretArmedTaskId === props.task.id;
+
   const mergeLabel = () => {
+    if (secretArmed()) return t("Merge Anyway", "仍然合并");
     if (isLocalDir()) return t("Mark Done", "标记完成");
     if (mergeSafety()?.is_direct_checkout) return t("Mark Merged", "标记已合并");
     if (appStore.mode === "demo") return t("Simulate Merge", "模拟合并");
@@ -134,14 +141,16 @@ export function AcceptanceFocusCard(props: { task: Task }) {
     setMergeState("loading");
     setMergeError(null);
     try {
-      await mergeAcceptanceTask(props.task.id);
+      await confirmMergeAcceptanceTask(props.task.id);
       setMergeState("done");
       if (mergeResetTimer !== undefined) window.clearTimeout(mergeResetTimer);
       mergeResetTimer = window.setTimeout(() => setMergeState("idle"), 650);
     } catch (err) {
       setMergeState("idle");
       const msg = errorMessage(err);
-      if (!msg.includes("合并冲突")) setMergeError(msg);
+      // A secret refusal renders from the armed state (shared with the M shortcut), so the
+      // card must not also duplicate it here.
+      if (!msg.includes(MERGE_SECRET_MARKER) && !msg.includes("合并冲突")) setMergeError(msg);
     } finally {
       setMerging(false);
     }
@@ -232,11 +241,11 @@ export function AcceptanceFocusCard(props: { task: Task }) {
       <Show when={changedFiles().length > 0}>
         <div class="focus-files-list">
           <For each={visibleFiles()}>
-            {(f, idx) => (
+            {(f) => (
               <button
                 type="button"
                 class="focus-file-row"
-                onClick={() => void openDiffDrawer(props.task.id, idx())}
+                onClick={() => void openDiffDrawer(props.task.id, f.path)}
               >
                 <span class="mono focus-file-path">{f.path}</span>
                 <span class="mono focus-file-stats">
@@ -265,11 +274,11 @@ export function AcceptanceFocusCard(props: { task: Task }) {
             role="button"
             tabIndex={0}
             title={t("Click or press D to open full Diff", "点击或按 D 打开完整 Diff")}
-            onClick={() => void openDiffDrawer(props.task.id, 0)}
+            onClick={() => void openDiffDrawer(props.task.id, preview().path)}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
-                void openDiffDrawer(props.task.id, 0);
+                void openDiffDrawer(props.task.id, preview().path);
               }
             }}
           >
@@ -289,6 +298,20 @@ export function AcceptanceFocusCard(props: { task: Task }) {
             </div>
           </div>
         )}
+      </Show>
+
+      <Show when={secretArmed()}>
+        <div class="composer-inline-error" role="alert">
+          <div>
+            {t(
+              `This branch adds a credential-looking file. Merging anyway commits it to ${targetBranch()} for good.`,
+              `该分支新增了疑似凭证文件，仍要合并会把它永久提交到 ${targetBranch()}。`,
+            )}
+          </div>
+          <Show when={appStore.mergeSecretArmedDetail}>
+            <div style={{ "margin-top": "4px", opacity: "0.85" }}>{appStore.mergeSecretArmedDetail}</div>
+          </Show>
+        </div>
       </Show>
 
       <Show when={mergeError()}>
@@ -327,7 +350,10 @@ export function AcceptanceFocusCard(props: { task: Task }) {
             <button
               type="button"
               class="btn sm"
-              onClick={() => void openDiffDrawer(props.task.id, 0)}
+              onClick={() => {
+                const path = diffPreview()?.path;
+                void openDiffDrawer(props.task.id, path);
+              }}
             >
               <PhIcon name="git-diff" size={13.5} class="ph-anim-nudge" />
               <span>{t("Diff", "查看差异")}</span>

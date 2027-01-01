@@ -762,3 +762,215 @@ process.exit(0);
     let _ = worktree::remove_worktree(&repo, &wt2.path, true);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Regression: a `ToolCallBatch` flush used to invalidate the pending entries of every tool
+/// still in flight, so a slow tool that finished after a batch was emitted lost its duration
+/// and error status. Tool A starts first and finishes last (as an error) while B, C, D start
+/// and finish in between, which is exactly what used to trigger the flush.
+#[tokio::test]
+async fn tool_finishing_after_a_batch_flush_keeps_its_duration_and_error() {
+    let tmp = std::env::temp_dir().join(format!("kerb-matrix-batch-{}", new_id()));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("kerb").join("wt");
+    init_repo(&repo);
+
+    let tool_use = |id: &str, name: &str| json!({ "type": "tool_use", "id": id, "name": name, "input": { "command": format!("{name} --run") } });
+    let lines = [
+        json!({ "type": "assistant", "message": { "content": [tool_use("A", "slow_lint")] } }),
+        json!({ "type": "assistant", "message": { "content": [tool_use("B", "fmt"), tool_use("C", "clippy"), tool_use("D", "test")] } }),
+        // B, C, D finish quickly -> three completed entries -> one batch is emitted.
+        json!({ "type": "tool_call", "call_id": "B", "subtype": "completed", "tool_call": {} }),
+        json!({ "type": "tool_call", "call_id": "C", "subtype": "completed", "tool_call": {} }),
+        json!({ "type": "tool_call", "call_id": "D", "subtype": "completed", "tool_call": {} }),
+        // Only now does A finish, and it failed.
+        json!({ "type": "tool_call", "call_id": "A", "subtype": "completed", "tool_call": { "error": "lint failed" } }),
+        json!({ "type": "result", "subtype": "success", "result": "done" }),
+    ];
+    let emit = |value: &Value| format!("process.stdout.write({:?} + '\\n');", value.to_string());
+    let script = [
+        emit(&lines[0]),
+        emit(&lines[1]),
+        emit(&lines[2]),
+        emit(&lines[3]),
+        emit(&lines[4]),
+        // Give A a measurable runtime; everything above happens within a millisecond.
+        "setTimeout(() => {".to_string(),
+        format!("  {};", emit(&lines[5])),
+        format!("  {};", emit(&lines[6])),
+        "}, 40);".to_string(),
+    ]
+    .join("\n");
+    let mock = write_mock(&tmp, "mock_batch.mjs", &script);
+
+    let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
+    let hub = Arc::new(EventHub::new(64));
+    let mut rx = hub.subscribe();
+    let runtime = RuntimeManager::new(store.clone(), hub.clone());
+    let proj = store
+        .create_project("repo", repo.to_str().unwrap(), "main", "")
+        .unwrap();
+    let wt =
+        worktree::create_worktree(&repo, "repo", "main", "kerb/matrix-batch", &wt_root).unwrap();
+    let task = store
+        .insert_task_row_full(
+            &proj.id,
+            "Batch Matrix Task",
+            TaskState::Running,
+            "init",
+            wt.path.to_str().unwrap(),
+            "kerb/matrix-batch",
+            "cursor",
+            Some("feat"),
+            DEFAULT_DISK_LIMIT_BYTES,
+            600,
+            3,
+            0,
+        )
+        .unwrap();
+
+    runtime
+        .spawn_task_turn(
+            task.clone(),
+            "run tools".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock.to_string_lossy().to_string()],
+                cwd: wt.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
+
+    let mut batches: Vec<Value> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline && batches.len() < 2 {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            if env.event.kind == EventKind::ToolCallBatch {
+                batches.push(env.event.payload["items"].clone());
+            }
+        }
+    }
+
+    let all: Vec<Value> = batches
+        .iter()
+        .flat_map(|items| items.as_array().cloned().unwrap_or_default())
+        .collect();
+    let names: Vec<&str> = all.iter().filter_map(|i| i["tool"].as_str()).collect();
+    assert_eq!(
+        names,
+        ["fmt", "clippy", "test", "slow_lint"],
+        "every tool must land in exactly one batch"
+    );
+
+    let slow = &all[3];
+    assert_eq!(
+        slow["status"], "error",
+        "A's error status must survive the flush"
+    );
+    assert!(
+        slow["duration_ms"].as_i64().unwrap_or(0) > 0,
+        "A's duration must be recorded, got {}",
+        slow["duration_ms"]
+    );
+    assert!(all[..3].iter().all(|i| i["status"] == "ok"));
+
+    let _ = worktree::remove_worktree(&repo, &wt.path, true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Regression: aborting a turn used to drop the tool that was still running, because
+/// entries moved into the batch only on finish. Cancel must still record that tool.
+#[tokio::test]
+async fn cancelling_a_turn_records_the_tool_that_was_still_running() {
+    let tmp = std::env::temp_dir().join(format!("kerb-matrix-abort-{}", new_id()));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("kerb").join("wt");
+    init_repo(&repo);
+
+    let started = tmp.join("tool-started");
+    let tool_use = json!({
+        "type": "assistant",
+        "message": { "content": [{ "type": "tool_use", "id": "hang", "name": "slow_lint", "input": { "command": "sleep 30" } }] }
+    });
+    let mock = write_mock(
+        &tmp,
+        "mock_abort_tool.mjs",
+        &format!(
+            "import fs from 'node:fs';\n\
+             process.stdout.write({:?} + '\\n');\n\
+             fs.writeFileSync({}, '1');\n\
+             setInterval(() => {{}}, 1000);\n",
+            tool_use.to_string(),
+            serde_json::to_string(started.to_str().unwrap()).unwrap()
+        ),
+    );
+
+    let store = Arc::new(EventStore::open(&tmp.join("kerb.db")).unwrap());
+    let hub = Arc::new(EventHub::new(64));
+    let mut rx = hub.subscribe();
+    let runtime = RuntimeManager::new(store.clone(), hub.clone());
+    let proj = store
+        .create_project("repo", repo.to_str().unwrap(), "main", "")
+        .unwrap();
+    let wt =
+        worktree::create_worktree(&repo, "repo", "main", "kerb/matrix-abort", &wt_root).unwrap();
+    let task = store
+        .insert_task_row_full(
+            &proj.id,
+            "Abort Matrix Task",
+            TaskState::Running,
+            "init",
+            wt.path.to_str().unwrap(),
+            "kerb/matrix-abort",
+            "cursor",
+            Some("feat"),
+            DEFAULT_DISK_LIMIT_BYTES,
+            600,
+            3,
+            0,
+        )
+        .unwrap();
+
+    runtime
+        .spawn_task_turn(
+            task.clone(),
+            "run tools".to_string(),
+            Some(AcpSpawnConfig {
+                program: PathBuf::from("node"),
+                args: vec![mock.to_string_lossy().to_string()],
+                cwd: wt.path.clone(),
+                env: Vec::new(),
+            }),
+        )
+        .unwrap();
+
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < ready_deadline {
+        if started.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(started.exists(), "mock must start the hanging tool");
+    // Give the adapter a beat to parse the tool_use line after the marker is written.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(runtime.cancel_task(&task.id));
+
+    let mut aborted = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await {
+            if env.event.kind == EventKind::ToolCallBatch {
+                aborted = env.event.payload["items"].as_array().cloned();
+                break;
+            }
+        }
+    }
+    let items = aborted.expect("cancel must flush the in-flight tool into a batch");
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["tool"], "slow_lint");
+    assert_eq!(items[0]["status"], "aborted");
+
+    let _ = worktree::remove_worktree(&repo, &wt.path, true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

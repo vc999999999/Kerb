@@ -40,6 +40,13 @@ interface AppStoreState {
   quickDispatchOpen: boolean;
   checkpointModalTaskId: string | null;
   discardConfirmTaskId: string | null;
+  // The backend refused the first delete because the worktree holds uncommitted work.
+  discardForceArmed: boolean;
+  discardConfirmBusy: boolean;
+  // Task whose first merge was refused because the branch adds a credential-looking file,
+  // plus the refusal text (which path tripped the guard) shown next to the confirm.
+  mergeSecretArmedTaskId: string | null;
+  mergeSecretArmedDetail: string | null;
   ambientPopover: null | "repo" | "demo" | "policy";
   expandedCardId: string | null;
   planDraft: PlanDraftState | null;
@@ -61,6 +68,8 @@ interface AppStoreState {
   drawerCheckpoint: { id: string; label: string; files: DiffFileSnapshot[] } | null;
   draftCommentLine: number | null;
   toasts: ToastItem[];
+  // Bumped by `requestComposerFocus`; whoever currently hosts the composer reacts to it.
+  composerFocusRevision: number;
 }
 
 export const [appStore, setAppStore] = createStore<AppStoreState>({
@@ -81,6 +90,10 @@ export const [appStore, setAppStore] = createStore<AppStoreState>({
   quickDispatchOpen: false,
   checkpointModalTaskId: null,
   discardConfirmTaskId: null,
+  discardForceArmed: false,
+  discardConfirmBusy: false,
+  mergeSecretArmedTaskId: null,
+  mergeSecretArmedDetail: null,
   ambientPopover: null,
   expandedCardId: null,
   planDraft: null,
@@ -99,4 +112,5 @@ export const [appStore, setAppStore] = createStore<AppStoreState>({
   drawerCheckpoint: null,
   draftCommentLine: null,
   toasts: [],
+  composerFocusRevision: 0,
 });

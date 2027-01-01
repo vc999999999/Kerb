@@ -1,9 +1,6 @@
 //! Line-oriented test transport. No network listener, production DB or real agent.
 use kerb_lib::{
-    adapters::runtime::RuntimeManager,
-    commands::AppState,
-    event_hub::EventHub,
-    store::EventStore,
+    adapters::runtime::RuntimeManager, commands::AppState, event_hub::EventHub, store::EventStore,
 };
 use serde_json::{json, Value};
 use std::{

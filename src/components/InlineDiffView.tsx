@@ -5,6 +5,7 @@ import {
   appStore,
   removeReviewComment,
   setAppStore,
+  showActionError,
 } from "../store/appStore";
 import type { DiffFileSnapshot } from "../types/protocol";
 import { detectLangFromPath, highlightDiffLine } from "../utils/highlighter";
@@ -49,15 +50,17 @@ export function InlineDiffView(props: {
   const currentFile = () => props.files[fileIdx()] ?? null;
 
   createEffect(() => {
+    // Drop the previous file's colours first: the map is keyed by line index, so
+    // leaving it in place would paint the next file with stale tokens until the
+    // async highlight resolves.
+    setHighlightedMap({});
     const file = currentFile();
     const theme = appStore.theme;
     if (!file || file.is_binary) {
-      setHighlightedMap({});
       return;
     }
     const lang = detectLangFromPath(file.path);
     if (!lang) {
-      setHighlightedMap({});
       return;
     }
     let cancelled = false;
@@ -98,7 +101,13 @@ export function InlineDiffView(props: {
   const handleSave = async (path: string, lineNum: number) => {
     const val = draftBody().trim();
     if (!val) return;
-    await addReviewComment(props.taskId, path, lineNum, val);
+    try {
+      await addReviewComment(props.taskId, path, lineNum, val);
+    } catch (err) {
+      // Keep the draft text so a failed save costs the user nothing.
+      showActionError(err);
+      return;
+    }
     setDraftBody("");
     setDraftLine(null);
     setAppStore("draftCommentLine", null);
@@ -222,7 +231,9 @@ export function InlineDiffView(props: {
                             </div>
                             <button
                               class="btn ghost sm"
-                              onClick={() => void removeReviewComment(props.taskId, c.id)}
+                              onClick={() =>
+                                void removeReviewComment(props.taskId, c.id).catch(showActionError)
+                              }
                             >
                               {t("Delete", "删除")}
                             </button>

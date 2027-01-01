@@ -156,6 +156,9 @@ pub(super) enum ToolBatch {
     Pi,
 }
 
+/// Threshold at which finished tool entries are emitted as one `ToolCallBatch` event.
+const TOOL_BATCH_FLUSH_AT: usize = 3;
+
 impl ToolBatch {
     pub(super) fn flush(
         &self,
@@ -195,6 +198,39 @@ impl ToolBatch {
                 }),
             },
         );
+    }
+
+    /// Emits finished entries once enough have accumulated. Tools still in flight keep
+    /// their entry until they finish, so a flush never orphans a running tool's stats.
+    pub(super) fn flush_if_full(
+        &self,
+        store: &EventStore,
+        hub: &EventHub,
+        task: &Task,
+        finished: &mut Vec<Value>,
+    ) {
+        if finished.len() >= TOOL_BATCH_FLUSH_AT {
+            self.flush(store, hub, task, finished);
+        }
+    }
+}
+
+/// One tool call in progress: when it started, and the entry it will contribute to the
+/// batch once it finishes (absent for tools the UI does not list individually).
+struct InFlightTool {
+    started: Instant,
+    entry: Option<Value>,
+}
+
+/// Turns still-running tools into batch entries when a turn is cancelled, halted or timed out.
+/// Without this the UI would lose the tool that was actually executing at abort time.
+fn abort_in_flight(in_flight: &mut HashMap<String, InFlightTool>, finished: &mut Vec<Value>) {
+    for (_, tool) in in_flight.drain() {
+        if let Some(mut entry) = tool.entry {
+            entry["duration_ms"] = json!(tool.started.elapsed().as_millis() as i64);
+            entry["status"] = json!("aborted");
+            finished.push(entry);
+        }
     }
 }
 
@@ -410,8 +446,9 @@ pub(super) struct StreamActions<'a> {
     pub vault_approvals: &'a vault_guard::VaultApprovals,
     pub sampling: &'a Sampling,
     pub quota: &'a mut QuotaTracker,
-    pub tool_items: &'a mut Vec<Value>,
-    pub started_cmds: &'a mut HashMap<String, (Instant, usize)>,
+    /// Entries of tools that have finished and are waiting to be emitted.
+    finished_tools: &'a mut Vec<Value>,
+    in_flight: &'a mut HashMap<String, InFlightTool>,
     pub state: &'a mut StreamState,
     pub bypass_guard: bool,
     pub batch: &'a ToolBatch,
@@ -431,7 +468,7 @@ impl StreamActions<'_> {
             return;
         }
         self.batch
-            .flush(self.store, self.hub, self.task, self.tool_items);
+            .flush(self.store, self.hub, self.task, self.finished_tools);
         self.state.batch_index += 1;
         self.state.last_emitted_text = trimmed.to_string();
         self.state.assistant_text = trimmed.to_string();
@@ -462,7 +499,9 @@ impl StreamActions<'_> {
                 &start.paths,
                 self.cwd,
             ) {
-                let approved = self.vault_approvals.is_allowed(&self.task.id, &risk.rule_key)
+                let approved = self
+                    .vault_approvals
+                    .is_allowed(&self.task.id, &risk.rule_key)
                     || self
                         .store
                         .has_task_permission_grant(&self.task.id, &risk.rule_key);
@@ -472,11 +511,12 @@ impl StreamActions<'_> {
             }
         }
         self.state.executed_any_tool = true;
-        self.quota
-            .on_command_start(&start.call_id, start.command.as_deref().unwrap_or(&start.name));
-        let item_idx = if start.record_batch {
-            let idx = self.tool_items.len();
-            self.tool_items.push(json!({
+        self.quota.on_command_start(
+            &start.call_id,
+            start.command.as_deref().unwrap_or(&start.name),
+        );
+        let entry = start.record_batch.then(|| {
+            json!({
                 "tool": start.name,
                 "summary": start
                     .command
@@ -485,21 +525,15 @@ impl StreamActions<'_> {
                     .unwrap_or(&start.name),
                 "status": "ok",
                 "duration_ms": 0
-            }));
-            idx
-        } else {
-            usize::MAX
-        };
-        self.started_cmds
-            .insert(start.call_id, (Instant::now(), item_idx));
-        if self.tool_items.len() >= 3 {
-            // Reset item indices after flushing because the buffer is emptied.
-            self.batch
-                .flush(self.store, self.hub, self.task, self.tool_items);
-            for (_, idx) in self.started_cmds.values_mut() {
-                *idx = usize::MAX;
-            }
-        }
+            })
+        });
+        self.in_flight.insert(
+            start.call_id,
+            InFlightTool {
+                started: Instant::now(),
+                entry,
+            },
+        );
         None
     }
 
@@ -517,13 +551,13 @@ impl StreamActions<'_> {
                 },
             );
         }
-        if let Some((started, item_idx)) = self.started_cmds.remove(&fin.call_id) {
-            let elapsed_ms = started.elapsed().as_millis() as i64;
-            if let Some(item) = self.tool_items.get_mut(item_idx) {
-                item["duration_ms"] = json!(elapsed_ms);
+        if let Some(tool) = self.in_flight.remove(&fin.call_id) {
+            if let Some(mut entry) = tool.entry {
+                entry["duration_ms"] = json!(tool.started.elapsed().as_millis() as i64);
                 if fin.is_error {
-                    item["status"] = json!("error");
+                    entry["status"] = json!("error");
                 }
+                self.finished_tools.push(entry);
             }
         }
         self.quota
@@ -591,8 +625,8 @@ where
         .get_global_settings()
         .permission_policy
         .eq_ignore_ascii_case("bypass");
-    let mut tool_items: Vec<Value> = Vec::new();
-    let mut started_cmds: HashMap<String, (Instant, usize)> = HashMap::new();
+    let mut finished_tools: Vec<Value> = Vec::new();
+    let mut in_flight: HashMap<String, InFlightTool> = HashMap::new();
     let mut state = StreamState::default();
     let mut halted_by_guard = false;
     let mut error_breach: Option<QuotaBreach> = None;
@@ -620,7 +654,8 @@ where
                 } else {
                     let _ = child.kill().await;
                 }
-                spec.batch.flush(&store, &hub, &task, &mut tool_items);
+                abort_in_flight(&mut in_flight, &mut finished_tools);
+                spec.batch.flush(&store, &hub, &task, &mut finished_tools);
                 return Ok(TurnOutcome::default());
             }
             _ = monitor_tick.tick() => {
@@ -703,17 +738,21 @@ where
             vault_approvals: &vault_approvals,
             sampling: &sampling,
             quota: &mut quota,
-            tool_items: &mut tool_items,
-            started_cmds: &mut started_cmds,
+            finished_tools: &mut finished_tools,
+            in_flight: &mut in_flight,
             state: &mut state,
             bypass_guard,
             batch: &spec.batch,
             source: spec.source,
         };
         match on_message(&msg, &mut actions) {
-            StreamLineResult::Continue => {}
+            StreamLineResult::Continue => {
+                spec.batch
+                    .flush_if_full(&store, &hub, &task, &mut finished_tools)
+            }
             StreamLineResult::HaltedByGuard(risk) => {
-                spec.batch.flush(&store, &hub, &task, &mut tool_items);
+                abort_in_flight(&mut in_flight, &mut finished_tools);
+                spec.batch.flush(&store, &hub, &task, &mut finished_tools);
                 let _ = child.kill().await;
                 emit_guard_card(&store, &hub, &task, &risk);
                 halted_by_guard = true;
@@ -727,7 +766,8 @@ where
         }
     }
 
-    spec.batch.flush(&store, &hub, &task, &mut tool_items);
+    abort_in_flight(&mut in_flight, &mut finished_tools);
+    spec.batch.flush(&store, &hub, &task, &mut finished_tools);
 
     if halted_by_guard {
         return Ok(TurnOutcome::default());

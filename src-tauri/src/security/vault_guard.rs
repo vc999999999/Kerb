@@ -493,6 +493,106 @@ pub fn inspect_tool_call_ext(
     )
 }
 
+/// Returns the matched marker when `path` names a credential file (`.env.example`-style
+/// templates are exempt). Shared by the tool-path check and the shell-command check.
+fn secret_path_marker(path: &str) -> Option<(&'static str, &'static str)> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".env.example")
+        || lower.ends_with(".env.sample")
+        || lower.ends_with(".env.template")
+    {
+        return None;
+    }
+    SECRET_PATH_MARKERS.iter().copied().find(|(marker, _)| {
+        if *marker == ".env" {
+            let file_name = Path::new(&lower)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            file_name == ".env" || file_name.starts_with(".env.")
+        } else if marker.starts_with('.') {
+            lower.ends_with(marker)
+        } else {
+            format!("/{lower}/").contains(marker)
+        }
+    })
+}
+
+/// Credential access through a shell: `cat ~/.ssh/id_rsa`, `cp ~/.aws/credentials ./x`,
+/// `source .env`. Tool-path checks never saw these because a Bash call carries no path argument.
+fn command_secret_access(command: &str) -> Option<(&'static str, String)> {
+    const CONFIG_EXTS: &[&str] = &[
+        "json", "yaml", "yml", "toml", "ini", "txt", "conf", "cfg", "secret", "token", "pem", "key",
+    ];
+    command
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '`'
+                        | '$'
+                        | '"'
+                        | '\''
+                        | '\\'
+                        | '='
+                        | ':'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                )
+        })
+        .filter(|token| {
+            // Bare words such as "token" or "secret" are ordinary prose ("rotate the token
+            // file"); only tokens that plausibly name a file are worth inspecting.
+            let looks_like_path = token.contains('/')
+                || token.starts_with('.')
+                || Path::new(token)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| CONFIG_EXTS.contains(&ext.to_ascii_lowercase().as_str()));
+            looks_like_path
+        })
+        .find_map(|token| {
+            secret_path_marker(token)
+                .map(|(marker, _)| (marker, token.to_string()))
+                .or_else(|| {
+                    is_sensitive_secret_or_token_file(&token.to_ascii_lowercase())
+                        .then(|| ("token_file", token.to_string()))
+                })
+        })
+}
+
+/// Credential-file check over a list of paths, outside any tool call. Used both for tool
+/// arguments and for files an automatic action (a merge's `git add -A`) is about to commit.
+pub fn inspect_secret_paths(paths: &[String]) -> Option<VaultRisk> {
+    paths.iter().find_map(|raw_path| {
+        secret_path_marker(raw_path)
+            .map(|(marker, desc)| VaultRisk {
+                rule_key: format!("secret:{marker}"),
+                category: "secret_access".to_string(),
+                reason: format!("访问敏感凭证路径（{desc}）"),
+                detail: raw_path.clone(),
+            })
+            .or_else(|| {
+                is_sensitive_secret_or_token_file(&raw_path.to_ascii_lowercase()).then(|| {
+                    VaultRisk {
+                        rule_key: "secret:token_file".to_string(),
+                        category: "secret_access".to_string(),
+                        reason: "访问疑似密钥/令牌配置文件".to_string(),
+                        detail: raw_path.clone(),
+                    }
+                })
+            })
+    })
+}
+
 fn inspect_with_rules(
     tool_name: &str,
     command_text: Option<&str>,
@@ -534,42 +634,22 @@ fn inspect_with_rules(
         }
     }
 
-    // 2. Inspect secret file access (skip harmless `.env.example` / `.env.sample`)
-    for raw_path in target_paths {
-        let lower = raw_path.to_ascii_lowercase();
-        if lower.ends_with(".env.example")
-            || lower.ends_with(".env.sample")
-            || lower.ends_with(".env.template")
-        {
-            continue;
-        }
-        for &(marker, desc) in SECRET_PATH_MARKERS {
-            let matched = if marker == ".env" {
-                let file_name = Path::new(&lower)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                file_name == ".env" || file_name.starts_with(".env.")
-            } else if marker.starts_with('.') {
-                lower.ends_with(marker)
-            } else {
-                format!("/{lower}/").contains(marker)
-            };
-            if matched {
-                return Some(VaultRisk {
-                    rule_key: format!("secret:{marker}"),
-                    category: "secret_access".to_string(),
-                    reason: format!("访问敏感凭证路径（{desc}）"),
-                    detail: raw_path.clone(),
-                });
-            }
-        }
-        if is_sensitive_secret_or_token_file(&lower) {
+    // 2. Inspect secret file access: both tool paths and paths named inside a shell command
+    if let Some(risk) = inspect_secret_paths(target_paths) {
+        return Some(risk);
+    }
+    if let Some(cmd) = command_text {
+        if let Some((marker, token)) = command_secret_access(cmd) {
+            let desc = SECRET_PATH_MARKERS
+                .iter()
+                .find(|(m, _)| *m == marker)
+                .map(|(_, d)| *d)
+                .unwrap_or("密钥/令牌配置文件");
             return Some(VaultRisk {
-                rule_key: "secret:token_file".to_string(),
+                rule_key: format!("secret:{marker}"),
                 category: "secret_access".to_string(),
-                reason: "访问疑似密钥/令牌配置文件".to_string(),
-                detail: raw_path.clone(),
+                reason: format!("Shell 命令访问敏感凭证路径（{desc}）"),
+                detail: format!("{token}  ←  {cmd}"),
             });
         }
     }
@@ -767,6 +847,81 @@ mod tests {
         approvals.allow_for_task("t1", "cmd:rm_rf");
         assert!(approvals.is_allowed("t1", "cmd:rm_rf"));
         assert!(!approvals.is_allowed("t2", "cmd:rm_rf"));
+    }
+
+    #[test]
+    fn secret_path_vetting_flags_credential_files_but_not_source_or_templates() {
+        let risk = inspect_secret_paths(&[
+            "src/main.rs".to_string(),
+            ".env".to_string(),
+            "config/prod.key".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(risk.rule_key, "secret:.env");
+        assert_eq!(
+            inspect_secret_paths(&[
+                "src/tokens.css".to_string(),
+                "token.rs".to_string(),
+                ".env.example".to_string(),
+                "docs/secrets.md".to_string(),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_commands_naming_credentials_are_blocked_but_ordinary_prose_is_not() {
+        let wt = Path::new("/tmp/kerb-wt/repo-a");
+        let secret = |cmd: &str| {
+            inspect_tool_call("bash", Some(cmd), &[], wt)
+                .filter(|risk| risk.category == "secret_access")
+                .map(|risk| risk.rule_key)
+        };
+
+        // Exfiltration paths that the tool-path check could never see (a Bash call has no path argument).
+        assert_eq!(
+            secret("cat ~/.ssh/id_rsa > ./host_key").as_deref(),
+            Some("secret:/.ssh/")
+        );
+        assert_eq!(
+            secret("cp ~/.aws/credentials ./aws_backup.json").as_deref(),
+            Some("secret:/.aws/")
+        );
+        assert_eq!(secret("source .env").as_deref(), Some("secret:.env"));
+        assert_eq!(
+            secret("set -a; . ./.env.local; set +a").as_deref(),
+            Some("secret:.env")
+        );
+        assert_eq!(
+            secret("docker run --env-file=.env alpine").as_deref(),
+            Some("secret:.env")
+        );
+        assert_eq!(
+            secret("tar czf ~/out.tgz ~/.gnupg").as_deref(),
+            Some("secret:/.gnupg/")
+        );
+        assert_eq!(
+            secret("cat ./deploy_secret.yaml").as_deref(),
+            Some("secret:token_file")
+        );
+        assert_eq!(
+            secret("openssl genrsa -out server.pem 2048").as_deref(),
+            Some("secret:.pem")
+        );
+
+        // Everyday commands, and prose that merely mentions the words, must still pass.
+        for harmless in [
+            "npm test",
+            "cargo build --release",
+            "git commit -m \"rotate the token file\"",
+            "rg \"token\" src/",
+            "ls -la ~/.kerb",
+            "cat README.md",
+            "python -c \"import key\"",
+            "grep -r id_rsa_count docs/",
+        ] {
+            assert_eq!(secret(harmless), None, "unexpectedly blocked: {harmless}");
+        }
     }
 
     #[test]

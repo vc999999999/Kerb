@@ -13,7 +13,8 @@ const TASK_COLS: &str = "id, project_id, title, state, blocked_kind, stage, \
     worktree_path, branch_name, adapter_kind, task_template, session_id, last_error_summary, \
     quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors, \
     disk_usage_bytes, unread_alert, muted, created_at, updated_at";
-const EVENT_COLS: &str = "seq, event_id, task_id, project_id, source, kind, payload_json, created_at";
+const EVENT_COLS: &str =
+    "seq, event_id, task_id, project_id, source, kind, payload_json, created_at";
 const CHECKPOINT_COLS: &str =
     "id, task_id, label, git_tree_oid, session_anchor, changed_files_count, disk_delta_bytes, created_at";
 
@@ -22,9 +23,9 @@ use crate::protocol::{
     EventKind, EventSource, GlobalSettings, HarnessEvent, NewEvent, PermissionGrant, Project,
     ReviewComment, ReviewCommentEntry, Task, TaskDetail, TaskState,
 };
-use crate::quota::{DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_CONSECUTIVE_ERRORS};
 #[cfg(test)]
 use crate::quota::DEFAULT_DISK_LIMIT_BYTES;
+use crate::quota::{DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_CONSECUTIVE_ERRORS};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,8 @@ use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
 const GLOBAL_SETTINGS_KEY: &str = "global_settings_v1";
+/// Holds the last settings blob that could not be parsed, so a save never destroys it.
+const GLOBAL_SETTINGS_RECOVERY_KEY: &str = "global_settings_v1.recovery";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -56,6 +59,10 @@ pub struct EventStore {
     mode: AppMode,
     conn: Mutex<Connection>,
     blobs_dir: PathBuf,
+    /// Test-only: ids of every thread that took the connection lock, so tests can assert
+    /// that command bodies run off the IPC (main) thread.
+    #[cfg(test)]
+    touched_threads: Mutex<Vec<std::thread::ThreadId>>,
 }
 
 impl EventStore {
@@ -67,6 +74,8 @@ impl EventStore {
             conn: Mutex::new(conn),
             mode: AppMode::Demo,
             blobs_dir: PathBuf::new(),
+            #[cfg(test)]
+            touched_threads: Mutex::new(Vec::new()),
         };
         store.seed_demo_if_first_run()?;
         Ok(store)
@@ -117,6 +126,8 @@ impl EventStore {
             conn: Mutex::new(conn),
             blobs_dir,
             mode: AppMode::Live,
+            #[cfg(test)]
+            touched_threads: Mutex::new(Vec::new()),
         })
     }
 
@@ -131,7 +142,21 @@ impl EventStore {
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        #[cfg(test)]
+        if let Ok(mut threads) = self.touched_threads.lock() {
+            threads.push(std::thread::current().id());
+        }
         self.conn.lock().expect("EventStore mutex poisoned")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clear_thread_probe(&self) {
+        self.touched_threads.lock().unwrap().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touched_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.touched_threads.lock().unwrap().clone()
     }
 
     pub fn journal_mode(&self) -> Result<String, StoreError> {
@@ -674,15 +699,26 @@ impl EventStore {
         self.get_global_settings_with_conn(&conn)
     }
 
-    fn get_global_settings_with_conn(&self, conn: &Connection) -> GlobalSettings {
+    fn stored_global_settings_json(conn: &Connection) -> Option<String> {
         conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
             params![GLOBAL_SETTINGS_KEY],
             |row| row.get::<_, String>(0),
         )
         .ok()
-        .and_then(|json_str| serde_json::from_str::<GlobalSettings>(&json_str).ok())
-        .unwrap_or_default()
+    }
+
+    /// A missing row (first launch) yields defaults. A row that fails to parse is reported:
+    /// silently substituting defaults here is what let a later save overwrite real settings.
+    fn get_global_settings_with_conn(&self, conn: &Connection) -> GlobalSettings {
+        match Self::stored_global_settings_json(conn) {
+            None => GlobalSettings::default(),
+            Some(json_str) => serde_json::from_str::<GlobalSettings>(&json_str).unwrap_or_else(|err| {
+                let head: String = json_str.chars().take(200).collect();
+                eprintln!("Global settings JSON is unreadable ({err}); using defaults until re-saved: {head}");
+                GlobalSettings::default()
+            }),
+        }
     }
 
     pub fn save_global_settings(
@@ -742,6 +778,18 @@ impl EventStore {
         };
         let payload = serde_json::to_string(&normalized)?;
         let conn = self.conn();
+        // The caller may have built `settings` from defaults it received because the stored
+        // blob was unreadable. Keep that blob before replacing it so nothing is lost silently.
+        if let Some(existing) = Self::stored_global_settings_json(&conn) {
+            if serde_json::from_str::<GlobalSettings>(&existing).is_err() {
+                eprintln!("Replacing unreadable global settings; original kept under `{GLOBAL_SETTINGS_RECOVERY_KEY}`.");
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![GLOBAL_SETTINGS_RECOVERY_KEY, existing],
+                )?;
+            }
+        }
         conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1598,6 +1646,69 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_global_settings_fall_back_loudly_and_are_kept_on_overwrite() {
+        let path = temp_db_path("settings-recovery");
+        let store = EventStore::open(&path).unwrap();
+        let put = |key: &str, value: &str| {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )
+                .unwrap();
+        };
+        let get = |key: &str| -> String {
+            store
+                .conn()
+                .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+
+        // A blob written before some fields existed must still load with defaults filled in.
+        put(
+            GLOBAL_SETTINGS_KEY,
+            r#"{"default_adapter":"codex","permission_policy":"strict","custom_vault_patterns":["rm -rf"]}"#,
+        );
+        let legacy = store.get_global_settings();
+        assert_eq!(legacy.default_adapter, "codex");
+        assert_eq!(legacy.permission_policy, "strict");
+        assert_eq!(legacy.custom_vault_patterns, vec!["rm -rf".to_string()]);
+        assert_eq!(
+            legacy.default_disk_limit_mb,
+            GlobalSettings::default().default_disk_limit_mb
+        );
+
+        // A corrupt blob degrades to defaults for this session only...
+        put(GLOBAL_SETTINGS_KEY, "{not json");
+        assert_eq!(store.get_global_settings().permission_policy, "guardrail");
+
+        // ...and the next save parks the unreadable text instead of destroying it.
+        store
+            .save_global_settings(&GlobalSettings::default())
+            .unwrap();
+        assert_eq!(get(GLOBAL_SETTINGS_RECOVERY_KEY), "{not json");
+        assert_eq!(store.get_global_settings().permission_policy, "guardrail");
+        assert!(serde_json::from_str::<GlobalSettings>(&get(GLOBAL_SETTINGS_KEY)).is_ok());
+
+        // Saving over a healthy blob does not touch the recovery slot.
+        put(GLOBAL_SETTINGS_KEY, "{}");
+        put(GLOBAL_SETTINGS_RECOVERY_KEY, "untouched");
+        store
+            .save_global_settings(&GlobalSettings::default())
+            .unwrap();
+        assert_eq!(get(GLOBAL_SETTINGS_RECOVERY_KEY), "untouched");
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
     fn global_settings_and_archive_persistence() {
         let path = temp_db_path("settings");
         let task_id: String;
@@ -1762,6 +1873,41 @@ mod tests {
         let proj = upgraded.get_project("p-old").unwrap();
         assert_eq!(proj.name, "legacy-repo");
         assert!(proj.adapter_override.is_none());
+
+        drop(upgraded);
+        let _ = std::fs::remove_file(&backup_path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn migration_retries_when_a_previous_backup_already_exists() {
+        let path = temp_db_path("migrate-retry");
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy.execute_batch(include_str!("schema.sql")).unwrap();
+            legacy
+                .execute(
+                    "INSERT INTO projects (id, name, repo_path, default_branch, coordinator_instructions, created_at)
+                     VALUES ('p-old', 'legacy-repo', '/tmp/legacy', 'main', 'keep me', '2026-01-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+        }
+        let backup_path = path.parent().unwrap().join(format!(
+            "{}.bak-v0",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&backup_path, b"prior-backup").unwrap();
+
+        let upgraded = EventStore::open(&path).expect("existing backup must not block retry");
+        assert_eq!(
+            upgraded.schema_version().unwrap(),
+            migrations::LATEST_SCHEMA_VERSION
+        );
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"prior-backup");
+        assert_eq!(upgraded.get_project("p-old").unwrap().name, "legacy-repo");
 
         drop(upgraded);
         let _ = std::fs::remove_file(&backup_path);

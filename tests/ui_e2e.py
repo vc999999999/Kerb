@@ -249,7 +249,11 @@ def run_flows(browser, url, tmp):
         path.fill(str(plain))
         path.press("Enter")
         expect(page.locator(".modal")).to_contain_text("plain data dir")
-        page.locator(".modal .project-list-row", has_text="plain data dir").get_by_role("button", name="Remove").click()
+        remove = page.locator(".modal .project-list-row", has_text="plain data dir").get_by_role("button", name="Remove")
+        # Removing a workspace deletes all of its tasks, so one click only arms the button.
+        remove.click()
+        expect(page.locator(".modal")).to_contain_text("plain data dir")
+        page.locator(".modal .project-list-row", has_text="plain data dir").get_by_role("button", name="Confirm Remove").click()
         expect(page.locator(".modal")).not_to_contain_text("plain data dir")
 
         repo = tmp / "test repo"
@@ -262,6 +266,7 @@ def run_flows(browser, url, tmp):
         path.press("Enter")
         expect(page.locator(".modal")).to_contain_text("Not Ready")
         page.locator(".modal .project-list-row", has_text="默认工作区").get_by_role("button", name="Remove").click()
+        page.locator(".modal .project-list-row", has_text="默认工作区").get_by_role("button", name="Confirm Remove").click()
         page.keyboard.press("Escape")
 
         page.keyboard.press("Control+n")
@@ -365,9 +370,80 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         expect(page.locator(".inspector-sheet .focus-card.decision")).to_contain_text("change.txt")
         assert (repo / "change.txt").read_text() == "main-v2"
         page.locator(".focus-card.decision").get_by_role("button", name=re.compile("Keep Branch")).click()
+        pill = wait_actor("ready", "制造合并冲突")
+        worktrees = list((tmp / "worktrees").glob("*/*"))
+        assert worktrees
+        print("Live: merge conflict abort and keep_manual passed")
+
+        # Conflict abort commits the task branch, so dirty the leftover worktree again.
+        (worktrees[0] / "wip.txt").write_text("uncommitted\n")
+        pill.click()
+        expect(page.locator(".inspector-sheet .focus-card.acceptance")).to_be_visible()
+
+        # Dirty worktrees refuse the first discard; the dialog stays open and asks again.
+        page.keyboard.press("x")
+        expect(page.locator(".modal-title")).to_contain_text("Discard Task?")
+        page.keyboard.press("x")
+        expect(page.locator(".modal-title")).to_contain_text("Discard Uncommitted Work?")
+        expect(page.locator(".modal")).to_contain_text("uncommitted or untracked")
+        page.keyboard.press("Escape")
+        expect(page.locator(".modal")).to_have_count(0)
         wait_actor("ready", "制造合并冲突")
         assert list((tmp / "worktrees").glob("*/*"))
-        print("Live: merge conflict abort and keep_manual passed")
+
+        page.keyboard.press("x")
+        page.keyboard.press("x")
+        expect(page.locator(".modal-title")).to_contain_text("Discard Uncommitted Work?")
+        page.get_by_role("button", name=re.compile("Discard Anyway")).click()
+        expect(page.locator(".modal")).to_have_count(0)
+        expect(page.locator('.actor-pill', has_text="制造合并冲突")).to_have_count(0)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and list((tmp / "worktrees").glob("*/*")):
+            time.sleep(0.05)
+        assert not list((tmp / "worktrees").glob("*/*"))
+        print("Live: dirty worktree discard requires a second confirm and then cleans up")
+
+        # A task branch that adds a credential-looking file must refuse the first merge,
+        # arm the acceptance card, and only go through on the second confirm.
+        worker.write_text("""#!/usr/bin/env node
+const fs = require("node:fs");
+require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+  const {id, method} = JSON.parse(line);
+  let result = {};
+  if (method === "initialize") result = {protocolVersion: 1};
+  if (method === "session/new") result = {sessionId: "ui-e2e-secret"};
+  if (method === "session/prompt") {
+    fs.writeFileSync("feature.txt", "shipped");
+    fs.writeFileSync(".env", "OPENAI_API_KEY=sk-live\\n");
+    result = {stopReason: "end_turn"};
+  }
+  console.log(JSON.stringify({id, jsonrpc: "2.0", result}));
+});
+""")
+        worker.chmod(0o700)
+        page.keyboard.press("Control+n")
+        dispatch_input.fill("带凭证合并")
+        dispatch_input.press("Enter")
+        expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
+        pill = wait_actor("ready", "带凭证合并")
+        pill.click()
+        expect(page.locator(".inspector-sheet .focus-card.acceptance")).to_be_visible()
+
+        page.keyboard.press("m")
+        card = page.locator(".inspector-sheet .focus-card.acceptance")
+        expect(card).to_contain_text("credential-looking")
+        expect(card).to_contain_text(".env")
+        expect(card).to_contain_text("Merge Anyway")
+        assert not (repo / ".env").exists(), "a refused merge must not reach the target branch"
+        assert not (repo / "feature.txt").exists()
+
+        page.keyboard.press("m")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (repo / ".env").exists():
+            time.sleep(0.05)
+        assert (repo / "feature.txt").read_text() == "shipped"
+        assert (repo / ".env").read_text() == "OPENAI_API_KEY=sk-live\n"
+        print("Live: merge carrying a credential path requires a second confirm")
 
 
 if __name__ == "__main__":

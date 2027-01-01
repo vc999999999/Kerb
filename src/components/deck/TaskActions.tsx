@@ -21,7 +21,13 @@ export function TaskActions(props: { taskId: string; discardTitle: string }) {
       <button
         type="button"
         class="btn ghost sm"
-        onClick={() => setAppStore("discardConfirmTaskId", props.taskId)}
+        onClick={() =>
+          setAppStore({
+            discardConfirmTaskId: props.taskId,
+            discardForceArmed: false,
+            discardConfirmBusy: false,
+          })
+        }
         title={props.discardTitle}
       >
         <PhIcon name="trash" size={13.5} class="ph-anim-wiggle" />

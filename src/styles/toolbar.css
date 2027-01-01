@@ -398,7 +398,9 @@
   background: var(--bg-hover);
 }
 
-.ambient-ws-add-pill:active, .btn:active:not(:disabled) {
+/* Only the workspace pill: a global `.btn` rule here used to override the press
+   animation every other button gets from primitives.css. */
+.ambient-ws-add-pill:active {
   transform: scale(0.97);
 }
 

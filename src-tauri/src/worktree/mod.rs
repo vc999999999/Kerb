@@ -395,29 +395,44 @@ pub fn create_worktree(
         &["worktree", "add", "-b", branch_name, &wt_str, base_branch],
     )?;
 
-    let admin =
-        admin_dir(&wt_path).ok_or_else(|| WorktreeError::Git("无法验证 Git Worktree".into()))?;
-    let owner = Ownership {
-        repo: repo_root.canonicalize()?,
-        path: wt_path.canonicalize()?,
-        branch: branch_name.into(),
-    };
-    if admin.parent() != Some(owner.repo.join(".git/worktrees").as_path()) {
-        return Err(WorktreeError::Git("Git Worktree 归属不符".into()));
-    }
-    std::fs::write(
-        admin.join("kerb-owner.json"),
-        serde_json::to_vec(&owner).map_err(std::io::Error::other)?,
-    )?;
-    let base_commit =
-        run_git(&wt_path, &["rev-parse", "--short", "HEAD"]).unwrap_or_else(|_| "HEAD".to_string());
+    // From here on the branch and directory exist. Any failure must undo them, or the next
+    // attempt for the same branch dies on "branch already exists" with no record in the store.
+    let registered = (|| -> Result<WorktreeInfo, WorktreeError> {
+        let admin = admin_dir(&wt_path)
+            .ok_or_else(|| WorktreeError::Git("无法验证 Git Worktree".into()))?;
+        let owner = Ownership {
+            repo: repo_root.canonicalize()?,
+            path: wt_path.canonicalize()?,
+            branch: branch_name.into(),
+        };
+        if admin.parent() != Some(owner.repo.join(".git/worktrees").as_path()) {
+            return Err(WorktreeError::Git("Git Worktree 归属不符".into()));
+        }
+        std::fs::write(
+            admin.join("kerb-owner.json"),
+            serde_json::to_vec(&owner).map_err(std::io::Error::other)?,
+        )?;
+        let base_commit = run_git(&wt_path, &["rev-parse", "--short", "HEAD"])
+            .unwrap_or_else(|_| "HEAD".to_string());
+        Ok(WorktreeInfo {
+            path: wt_path.clone(),
+            branch: branch_name.to_string(),
+            base_commit,
+            managed_by_kerb: true,
+        })
+    })();
 
-    Ok(WorktreeInfo {
-        path: wt_path,
-        branch: branch_name.to_string(),
-        base_commit,
-        managed_by_kerb: true,
-    })
+    match registered {
+        Ok(info) => Ok(info),
+        Err(err) => {
+            // The ownership marker may not have been written yet, so bypass the ownership check.
+            let _ = run_git(repo_root, &["worktree", "remove", "--force", &wt_str]);
+            let _ = run_git(repo_root, &["branch", "-D", branch_name]);
+            Err(WorktreeError::Git(format!(
+                "注册 Git Worktree 失败（已自动回滚清理）: {err}"
+            )))
+        }
+    }
 }
 
 /// Creates a worktree and optionally runs a project/global setup hook inside it.
@@ -909,6 +924,81 @@ pub fn is_real_worktree(raw_path: &str) -> bool {
 pub fn is_linked_worktree(raw_path: &str) -> bool {
     let expanded = expand_tilde(raw_path);
     expanded.is_dir() && expanded.join(".git").is_file()
+}
+
+/// Untracked, non-ignored files: exactly the files `git add -A` would start tracking.
+pub fn list_untracked_files(worktree_path: &Path) -> Result<Vec<String>, WorktreeError> {
+    let out = run_git(
+        worktree_path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    Ok(split_nul_paths(&out))
+}
+
+fn split_nul_paths(out: &str) -> Vec<String> {
+    out.split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn extend_nul_paths(paths: &mut Vec<String>, out: &str) {
+    for path in split_nul_paths(out) {
+        if !paths.iter().any(|existing| existing == &path) {
+            paths.push(path);
+        }
+    }
+}
+
+/// Files already present on `branch`. Used to tell a newly introduced secret path
+/// apart from a file the default branch already tracks on purpose.
+pub fn list_tracked_files_on_branch(
+    repo_root: &Path,
+    branch: &str,
+) -> Result<Vec<String>, WorktreeError> {
+    validate_branch(repo_root, branch)?;
+    Ok(split_nul_paths(&run_git(
+        repo_root,
+        &["ls-tree", "-r", "--name-only", "-z", branch],
+    )?))
+}
+
+/// Paths a merge would carry onto the default branch: commits unique to the task
+/// branch, plus staged, unstaged and untracked files that `git add -A` would commit.
+pub fn list_paths_pending_merge(
+    worktree_path: &Path,
+    default_branch: &str,
+) -> Result<Vec<String>, WorktreeError> {
+    validate_branch(worktree_path, default_branch)?;
+    let mut paths = Vec::new();
+    let committed = run_git(
+        worktree_path,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            &format!("{default_branch}...HEAD"),
+        ],
+    )?;
+    extend_nul_paths(&mut paths, &committed);
+    let unstaged = run_git(worktree_path, &["diff", "--name-only", "-z", "HEAD"])?;
+    extend_nul_paths(&mut paths, &unstaged);
+    let staged = run_git(worktree_path, &["diff", "--name-only", "-z", "--cached"])?;
+    extend_nul_paths(&mut paths, &staged);
+    extend_nul_paths(
+        &mut paths,
+        &run_git(
+            worktree_path,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )?,
+    );
+    Ok(paths)
+}
+
+/// True when the tree has staged, unstaged or untracked changes, i.e. what
+/// `git worktree remove` refuses to discard unless it is forced.
+pub fn has_uncommitted_changes(worktree_path: &Path) -> Result<bool, WorktreeError> {
+    Ok(!run_git(worktree_path, &["status", "--porcelain"])?.is_empty())
 }
 
 /// Shared-checkout guard (borrowed from t3code `sharedCheckoutGuard.ts`):

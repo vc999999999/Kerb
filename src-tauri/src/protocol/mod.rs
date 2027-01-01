@@ -347,6 +347,24 @@ fn default_permission_policy() -> String {
     "guardrail".to_string()
 }
 
+// Missing fields must never make the whole settings blob unreadable: a parse failure
+// would otherwise fall back to defaults and get persisted over the user's real values.
+fn default_model_label() -> String {
+    "全局统一配置 (OpenCode CLI 默认)".to_string()
+}
+
+fn default_disk_limit_mb() -> i64 {
+    1024
+}
+
+fn default_timeout_secs() -> i64 {
+    600
+}
+
+fn default_max_errors() -> i64 {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppMode {
@@ -356,10 +374,15 @@ pub enum AppMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalSettings {
+    #[serde(default = "default_model_label")]
     pub model_label: String,
+    #[serde(default)]
     pub opencode_bin: String,
+    #[serde(default = "default_disk_limit_mb")]
     pub default_disk_limit_mb: i64,
+    #[serde(default = "default_timeout_secs")]
     pub default_timeout_secs: i64,
+    #[serde(default = "default_max_errors")]
     pub default_max_errors: i64,
     #[serde(default = "default_adapter_name")]
     pub default_adapter: String,
@@ -430,11 +453,11 @@ impl GlobalSettings {
 impl Default for GlobalSettings {
     fn default() -> Self {
         Self {
-            model_label: "全局统一配置 (OpenCode CLI 默认)".to_string(),
+            model_label: default_model_label(),
             opencode_bin: String::new(),
-            default_disk_limit_mb: 1024,
-            default_timeout_secs: 600,
-            default_max_errors: 3,
+            default_disk_limit_mb: default_disk_limit_mb(),
+            default_timeout_secs: default_timeout_secs(),
+            default_max_errors: default_max_errors(),
             default_adapter: default_adapter_name(),
             claude_bin: String::new(),
             codex_bin: String::new(),

@@ -979,13 +979,15 @@
   flex-shrink: 0;
 }
 
-.dna-mini-btn {
+/* Scoped under `.btn`: this element carries `btn ghost icon-btn sm`, and an unscoped
+   `.dna-mini-btn` lost to `.btn.sm`/`.btn.icon-btn` on specificity, rendering 22x28. */
+.btn.dna-mini-btn {
   height: 22px;
   padding: 0 8px;
   font-size: 11px;
 }
 
-.dna-mini-btn.icon-btn {
+.btn.dna-mini-btn.icon-btn {
   width: 22px;
   padding: 0;
 }

@@ -573,7 +573,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
                 EventSource::Other("adapter:codex".to_string()),
                 &custom_vault,
                 &vault_approvals,
-                &permission_policy,
+                permission_policy,
                 risk.as_ref(),
                 command,
                 command.unwrap_or("工作区文件变更"),

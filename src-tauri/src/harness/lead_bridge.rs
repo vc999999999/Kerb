@@ -50,8 +50,7 @@ mod imp {
     use crate::coordinator;
     use crate::harness::dna;
     use crate::protocol::{
-        new_id, EventKind, EventSource, HarnessProposalCreateInput,
-        PlanTaskItem, Task, TaskState,
+        new_id, EventKind, EventSource, HarnessProposalCreateInput, PlanTaskItem, Task, TaskState,
     };
     use crate::worktree;
     use serde::{Deserialize, Serialize};

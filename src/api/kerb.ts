@@ -60,7 +60,8 @@ export const kerbApi = {
   steerTaskSampling: (taskId: string, samplingToken: string) =>
     invoke<HubEnvelope>("steer_task_sampling", { taskId, samplingToken }),
   retryTask: (taskId: string) => invoke<HubEnvelope>("retry_task", { taskId }),
-  deleteTask: (taskId: string, force = true) =>
+  // Never forces its way past uncommitted work unless the caller explicitly opts in.
+  deleteTask: (taskId: string, force = false) =>
     invoke<HubEnvelope>("delete_task", { taskId, force }),
   diffCheckpoint: (taskId: string, checkpointId: string) =>
     invoke<DiffFileSnapshot[]>("diff_checkpoint", { taskId, checkpointId }),
@@ -103,7 +104,8 @@ export const kerbApi = {
     invoke<void>("delete_review_comment", { commentId }),
   submitReviewComments: (taskId: string) =>
     invoke<HubEnvelope>("submit_review_comments", { taskId }),
-  mergeTask: (taskId: string) => invoke<HubEnvelope[]>("merge_task", { taskId }),
+  mergeTask: (taskId: string, force = false) =>
+    invoke<HubEnvelope[]>("merge_task", { taskId, force }),
   openTaskWorkspace: (taskId: string, target: ExternalOpenTarget) =>
     invoke<void>("open_task_workspace", { taskId, target }),
   simulateEvent: (kind: string, taskId?: string) =>

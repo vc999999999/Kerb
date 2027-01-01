@@ -2,6 +2,7 @@ import { produce } from "solid-js/store";
 import { kerbApi } from "../api/kerb";
 import { appStore, setAppStore } from "./state";
 import type { BlockedKind, HarnessEvent, HubEnvelope, Task, TaskDetail } from "../types/protocol";
+import { errorMessage } from "../utils/errors";
 import { pushToast, showActionError } from "./notifications";
 import { taskGroup, visibleTasks } from "./selectors";
 
@@ -138,7 +139,11 @@ function syncTaskCard(task: Task, previous: Task["state"] | undefined): void {
       produce((draft) => {
         if (draft.expandedCardId === cardId) draft.expandedCardId = null;
         if (draft.checkpointModalTaskId === id) draft.checkpointModalTaskId = null;
-        if (draft.discardConfirmTaskId === id) draft.discardConfirmTaskId = null;
+        if (draft.discardConfirmTaskId === id) {
+          draft.discardConfirmTaskId = null;
+          draft.discardForceArmed = false;
+          draft.discardConfirmBusy = false;
+        }
       }),
     );
     return;
@@ -183,8 +188,45 @@ export function retryFailedTask(taskId: string) {
   return runTaskAction(() => kerbApi.retryTask(taskId));
 }
 
-export function deleteTaskConversation(taskId: string) {
-  return runTaskAction(() => kerbApi.deleteTask(taskId));
+export async function deleteTaskConversation(taskId: string, force = false): Promise<void> {
+  applyEnvelope(await kerbApi.deleteTask(taskId, force));
+}
+
+/** Stable text the backend prefixes to a refused delete; matched instead of display copy. */
+export const DIRTY_WORKTREE_MARKER = "[dirty_worktree]";
+
+/**
+ * Discarding never forces its way past uncommitted work on the first attempt. When the
+ * backend refuses because the worktree is dirty, the caller must come back with `force`.
+ */
+export async function discardTask(taskId: string, force: boolean): Promise<"deleted" | "dirty"> {
+  try {
+    await deleteTaskConversation(taskId, force);
+    return "deleted";
+  } catch (err) {
+    if (!force && errorMessage(err).includes(DIRTY_WORKTREE_MARKER)) return "dirty";
+    throw err;
+  }
+}
+
+/** Shared by the discard modal and keyboard confirm so both keep the dialog open until the backend answers. */
+export async function confirmDiscardTask(): Promise<void> {
+  const taskId = appStore.discardConfirmTaskId;
+  if (!taskId || appStore.discardConfirmBusy) return;
+  setAppStore("discardConfirmBusy", true);
+  try {
+    const result = await discardTask(taskId, appStore.discardForceArmed);
+    if (result === "dirty") {
+      setAppStore("discardForceArmed", true);
+    } else {
+      setAppStore({ discardConfirmTaskId: null, discardForceArmed: false });
+    }
+  } catch (err) {
+    setAppStore("discardForceArmed", false);
+    showActionError(err);
+  } finally {
+    setAppStore("discardConfirmBusy", false);
+  }
 }
 
 export function cancelActiveTask(taskId: string) {

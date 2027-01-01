@@ -127,6 +127,16 @@ async fn run_pi_turn(
     verify_rework_remaining: u8,
     verify_rework_round: u8,
 ) -> Result<TurnOutcome, String> {
+    // `--no-approve` only decides whether Pi trusts the project folder: Pi never asks
+    // before each tool call, so Kerb's strict policy cannot be honoured here. Refuse the
+    // combination instead of pretending the capability exists.
+    if spawn.args.iter().any(|arg| arg == "--no-approve") {
+        return Err(
+            "Pi CLI 不支持逐操作人工审批，strict 策略无法兑现；请改用其他适配器或非 strict 策略"
+                .to_string(),
+        );
+    }
+
     let spec = StreamRunSpec {
         name: "Pi CLI",
         batch: ToolBatch::Pi,
@@ -159,7 +169,23 @@ async fn run_pi_turn(
             {
                 actions.persist_session_id(sid);
             }
+            // Pi reports the turn outcome in `stopReason`; a zero exit code alone does not
+            // mean the turn succeeded, so a non-success terminal reason must block acceptance.
+            if let Some(reason) = msg
+                .get("stopReason")
+                .or_else(|| msg.get("stop_reason"))
+                .and_then(Value::as_str)
+            {
+                if matches!(reason, "error" | "aborted" | "length") {
+                    actions.state.result_is_error = true;
+                }
+            }
             match msg.get("type").and_then(Value::as_str).unwrap_or("") {
+                "session" => {
+                    if let Some(id) = msg.get("id").and_then(Value::as_str) {
+                        actions.persist_session_id(id);
+                    }
+                }
                 "tool_execution_start" => {
                     let name = msg
                         .get("toolName")

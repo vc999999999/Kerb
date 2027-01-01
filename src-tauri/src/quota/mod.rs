@@ -1,6 +1,6 @@
 //! Quota-as-Attention budget limits, runtime circuit breaker tracker, and cache cleanup.
 
-use crate::worktree::estimate_dir_bytes;
+use crate::worktree::{estimate_dir_bytes, DISK_SCAN_MAX_DEPTH};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -174,7 +174,7 @@ impl QuotaTracker {
         if self.breached || self.limits.disk_limit_bytes <= 0 {
             return None;
         }
-        let current = estimate_dir_bytes(worktree_path, 6);
+        let current = estimate_dir_bytes(worktree_path, DISK_SCAN_MAX_DEPTH);
         let delta = (current - self.baseline_bytes).max(0);
         if delta > self.limits.disk_limit_bytes {
             self.breached = true;
@@ -254,7 +254,7 @@ pub fn clean_worktree_caches(worktree_path: &Path) -> i64 {
     for rel in REBUILDABLE_CACHE_DIRS {
         let dir = worktree_path.join(rel);
         if crate::worktree::safe_relative_path(worktree_path, Path::new(rel)) && dir.is_dir() {
-            let bytes = estimate_dir_bytes(&dir, 6);
+            let bytes = estimate_dir_bytes(&dir, DISK_SCAN_MAX_DEPTH);
             if std::fs::remove_dir_all(&dir).is_ok() {
                 reclaimed += bytes;
             }

@@ -593,6 +593,74 @@ pub fn inspect_secret_paths(paths: &[String]) -> Option<VaultRisk> {
     })
 }
 
+/// True when `raw` cannot be resolved to a safe location inside the worktree.
+fn path_escapes(root: &Path, worktree_root: &Path, raw: &str) -> bool {
+    let candidate = Path::new(raw);
+    let rel = if candidate.is_absolute() {
+        candidate
+            .strip_prefix(root)
+            .or_else(|_| candidate.strip_prefix(worktree_root))
+            .ok()
+    } else {
+        Some(candidate)
+    };
+    raw.starts_with('~')
+        || raw.contains(['\0', '\\'])
+        || !rel.is_some_and(|rel| crate::worktree::safe_relative_path(root, rel))
+}
+
+pub(crate) fn is_shell_tool(tool: &str) -> bool {
+    tool.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "bash"
+                    | "shell"
+                    | "sh"
+                    | "zsh"
+                    | "exec"
+                    | "execute"
+                    | "run"
+                    | "terminal"
+                    | "command"
+                    | "cmd"
+                    | "process"
+                    | "spawn"
+            )
+        })
+}
+
+/// Path-looking tokens in a shell command: absolute, `~`-prefixed or containing `..`.
+fn shell_path_tokens(command: &str) -> Vec<String> {
+    command
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '(' | ')' | '`' | '"' | '\'' | '=' | ','
+                )
+        })
+        .map(|token| token.trim_start_matches(['>', '<']))
+        .filter(|token| !token.is_empty() && !token.starts_with('-'))
+        .filter(|token| token.starts_with('/') || token.starts_with('~') || token.contains(".."))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Only commands that plausibly write are worth resolving; reading an outside path is
+/// already covered by the secret-path rules.
+fn shell_has_write_signal(command: &str) -> bool {
+    const WRITE_VERBS: &[&str] = &[
+        "rm", "mv", "cp", "tee", "dd", "touch", "mkdir", "ln", "rsync", "install", "truncate",
+        "chmod", "chown",
+    ];
+    command.contains('>')
+        || command.split_whitespace().any(|word| {
+            let base = word.rsplit('/').next().unwrap_or(word);
+            WRITE_VERBS.contains(&base)
+        })
+}
+
 fn inspect_with_rules(
     tool_name: &str,
     command_text: Option<&str>,
@@ -656,35 +724,42 @@ fn inspect_with_rules(
 
     // Reject traversal and symlinks in every component, including parents of new files.
     let tool = tool_name.to_ascii_lowercase();
+    let root = worktree_root
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_root.to_owned());
     if [
         "write", "edit", "patch", "delete", "move", "rename", "create", "remove",
     ]
     .iter()
     .any(|s| tool.contains(s))
     {
-        let root = worktree_root
-            .canonicalize()
-            .unwrap_or_else(|_| worktree_root.to_owned());
         for raw in target_paths {
-            let candidate = Path::new(raw);
-            let rel = if candidate.is_absolute() {
-                candidate
-                    .strip_prefix(&root)
-                    .or_else(|_| candidate.strip_prefix(worktree_root))
-                    .ok()
-            } else {
-                Some(candidate)
-            };
-            if raw.starts_with('~')
-                || raw.contains(['\0', '\\'])
-                || !rel.is_some_and(|rel| crate::worktree::safe_relative_path(&root, rel))
-            {
+            if path_escapes(&root, worktree_root, raw) {
                 return Some(VaultRisk {
                     rule_key: "escape:outside_worktree".into(),
                     category: "path_escape".into(),
                     reason: "写入目标越界或包含不安全的路径组件".into(),
                     detail: raw.clone(),
                 });
+            }
+        }
+    }
+
+    // Shell tools never reach the write-tool gate above, yet they can write anywhere.
+    // A shell's real write set cannot be derived from text, so this only catches the
+    // targets we can still resolve; a mandatory workspace write sandbox stays the real
+    // boundary. Anything we cannot resolve escalates to a human instead of auto-approving.
+    if is_shell_tool(&tool) {
+        if let Some(cmd) = command_text.filter(|cmd| shell_has_write_signal(cmd)) {
+            for raw in shell_path_tokens(cmd) {
+                if path_escapes(&root, worktree_root, &raw) {
+                    return Some(VaultRisk {
+                        rule_key: "escape:outside_worktree".into(),
+                        category: "path_escape".into(),
+                        reason: "Shell 命令的写入目标越界或包含不安全的路径组件".into(),
+                        detail: format!("{raw}  ←  {cmd}"),
+                    });
+                }
             }
         }
     }
@@ -921,6 +996,40 @@ mod tests {
             "grep -r id_rsa_count docs/",
         ] {
             assert_eq!(secret(harmless), None, "unexpectedly blocked: {harmless}");
+        }
+    }
+
+    #[test]
+    fn shell_writes_outside_the_worktree_are_flagged_but_reads_are_not() {
+        let wt = Path::new("/tmp/kerb-wt/repo-a");
+        let escape = |cmd: &str| {
+            inspect_tool_call("bash", Some(cmd), &[], wt)
+                .filter(|risk| risk.category == "path_escape")
+                .map(|risk| risk.rule_key)
+        };
+
+        assert_eq!(
+            escape("cp build/out ~/release.bin").as_deref(),
+            Some("escape:outside_worktree"),
+            "a shell write to a home path must not slip past the write-tool gate"
+        );
+        assert_eq!(
+            escape("echo done > /etc/kerb-marker").as_deref(),
+            Some("escape:outside_worktree")
+        );
+        assert_eq!(
+            escape("mv a ../sibling/file").as_deref(),
+            Some("escape:outside_worktree")
+        );
+
+        // Reading outside is not this rule's business, and in-worktree writes stay unflagged.
+        for harmless in [
+            "ls -la /usr/lib",
+            "cat /etc/hosts",
+            "cp a b",
+            "echo x > src/out.txt",
+        ] {
+            assert_eq!(escape(harmless), None, "unexpectedly blocked: {harmless}");
         }
     }
 

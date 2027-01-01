@@ -1000,19 +1000,41 @@ pub async fn finalize_acceptance_payload(
     payload
 }
 
-fn spec_to_plan_item(spec: brain::LeadTaskSpec, settings: &GlobalSettings) -> PlanTaskItem {
+#[allow(clippy::too_many_arguments)]
+fn spec_to_plan_item(
+    spec: brain::LeadTaskSpec,
+    settings: &GlobalSettings,
+    store: &EventStore,
+    project: &Project,
+    squad_pool: &[String],
+    idx: usize,
+) -> PlanTaskItem {
     let tpl = spec
         .template
         .as_deref()
         .and_then(templates::find_template)
         .or_else(|| templates::infer_template_from_text(&spec.brief));
     let (disk_mb, timeout_secs, max_errors) = templates::effective_limits(tpl.as_ref(), settings);
+    // The Lead's plan must keep the squad the user picked, exactly like the rule-based
+    // paths do; leaving this None silently fell back to default/DNA routing on confirm.
+    let adapter_kind = (!squad_pool.is_empty()).then(|| {
+        crate::harness::dna::choose_adapter_from_pool(
+            store,
+            project,
+            settings,
+            &spec.brief,
+            "",
+            squad_pool,
+            idx,
+        )
+        .to_string()
+    });
     PlanTaskItem {
         id: new_id(),
         title: spec.title,
         prompt: spec.brief,
         template: tpl.map(|t| t.id),
-        adapter_kind: None,
+        adapter_kind,
         scope_hint: String::new(),
         disk_limit_mb: disk_mb,
         timeout_secs,
@@ -1102,7 +1124,10 @@ pub async fn handle_coordinator_chat_with_squad(
                     publish_user_message(store, hub, project_id, trimmed);
                     let items: Vec<PlanTaskItem> = tasks
                         .into_iter()
-                        .map(|s| spec_to_plan_item(s, &settings))
+                        .enumerate()
+                        .map(|(idx, s)| {
+                            spec_to_plan_item(s, &settings, store, &project, &squad_pool, idx)
+                        })
                         .collect();
                     let plan = PlanPreviewPayload {
                         plan_id: new_id(),
@@ -1127,7 +1152,10 @@ pub async fn handle_coordinator_chat_with_squad(
                     publish_user_message(store, hub, project_id, trimmed);
                     let items: Vec<PlanTaskItem> = tasks
                         .into_iter()
-                        .map(|s| spec_to_plan_item(s, &settings))
+                        .enumerate()
+                        .map(|(idx, s)| {
+                            spec_to_plan_item(s, &settings, store, &project, &squad_pool, idx)
+                        })
                         .collect();
                     let created = dispatch_plan_items_inner::<
                         fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>,
@@ -1357,6 +1385,16 @@ where
         None,
         &[],
     )
+    .map_err(|error| partial_dispatch_message(error, items))
+}
+
+/// A batch that stopped part-way is not a total failure: say so, and say that retrying the
+/// same plan is safe because already dispatched items are reused rather than duplicated.
+fn partial_dispatch_message(error: String, items: &[PlanTaskItem]) -> String {
+    if items.len() < 2 {
+        return error;
+    }
+    format!("{error}（批次可能已部分派发；用同一计划重试会复用已派发的计划项，不会重复派发）")
 }
 
 pub fn dispatch_plan_items_with_adapter<F>(
@@ -1382,6 +1420,7 @@ where
         adapter_override,
         &[],
     )
+    .map_err(|error| partial_dispatch_message(error, items))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1481,6 +1520,18 @@ where
     let allow_direct_mode = settings.default_workspace_mode == "direct" && items.len() == 1;
     let mut used_adapters: Vec<&'static str> = Vec::new();
     for (idx, item) in items.iter().enumerate() {
+        // Idempotent retry: a plan item that already produced a task must not dispatch again,
+        // so retrying a partially dispatched plan fills the gaps instead of duplicating work.
+        if let Some(existing_id) = store.plan_item_task(&item.id).map_err(|e| e.to_string())? {
+            // Only reuse a task that still exists and is still visible: a plan item whose
+            // task was deleted or archived must dispatch again instead of blocking the plan.
+            if let Ok(existing) = store.get_task(&existing_id) {
+                if !existing.state.is_hidden_archive() {
+                    created.push(existing);
+                    continue;
+                }
+            }
+        }
         let item_adapter = resolve_item_adapter(
             store,
             &project,
@@ -1575,6 +1626,11 @@ where
                 if is_live { 0 } else { 42 * 1024 * 1024 },
             )
             .map_err(|e| e.to_string())?;
+        // Persist the mapping before the turn starts: a crash after dispatch then still lets
+        // a retry recognise this plan item instead of dispatching it a second time.
+        if let Err(error) = store.record_plan_item_dispatch(&item.id, project_id, &task.id) {
+            eprintln!("记录计划项派发映射失败（重试可能重复派发）: {error}");
+        }
 
         let (ev, fresh) = store
             .append_event(NewEvent {

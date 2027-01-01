@@ -961,6 +961,9 @@ fn resolve_decision_inner(
         .store
         .get_task_detail(&task_id)
         .map_err(|e| e.to_string())?;
+    // Look for the newest event that belongs to *this* card. Only testing the single
+    // newest decision event made every older card unresolvable as soon as a second
+    // permission request arrived, and let an already resolved card be resolved again.
     let card = detail
         .events
         .iter()
@@ -969,14 +972,12 @@ fn resolve_decision_inner(
             matches!(
                 ev.kind,
                 EventKind::DecisionRequired | EventKind::Error | EventKind::DecisionResolved
-            )
-        })
-        .filter(|ev| {
-            ev.kind != EventKind::DecisionResolved
-                && ev.payload["card_id"] == card_id
-                && ev.payload["kind"] == kind.as_str()
+            ) && ev.payload["card_id"] == card_id
         })
         .ok_or("无效或已过期的决策卡")?;
+    if card.kind == EventKind::DecisionResolved || card.payload["kind"] != kind.as_str() {
+        return Err("无效或已过期的决策卡".into());
+    }
     if !matches!(
         task.state,
         crate::protocol::TaskState::Blocked | crate::protocol::TaskState::Failed
@@ -996,7 +997,7 @@ fn resolve_decision_inner(
     if action_id == "clean" && is_real {
         let wt_path = workspace(&state.store, &task)?;
         let _reclaimed = quota::clean_worktree_caches(&wt_path);
-        let remaining = worktree::estimate_dir_bytes(&wt_path, 6);
+        let remaining = worktree::estimate_dir_bytes(&wt_path, worktree::DISK_SCAN_MAX_DEPTH);
         let _ = state.store.update_task_disk_usage(&task_id, remaining);
         disk_override = Some(remaining);
     }
@@ -1354,40 +1355,51 @@ pub async fn restore_checkpoint(
         let wt_path = workspace(&state.store, &task)?;
 
         // Restoring overwrites every change made since the snapshot. Snapshot the current state
-        // first, so the overwrite itself can be undone from the same checkpoint list.
+        // first, so the overwrite itself can be undone from the same checkpoint list. A failed
+        // capture must abort the restore: without a backup the overwrite cannot be undone.
+        let mut pre_backup_oid: Option<String> = None;
         if worktree::is_real_worktree(&wt_path.to_string_lossy()) {
             let pre_id = new_id();
-            if let Ok(snap) = worktree::checkpoint::capture_shadow_checkpoint(
+            let snap = worktree::checkpoint::capture_shadow_checkpoint(
                 &wt_path,
                 &task_id,
                 &pre_id,
                 None,
-            ) {
-                if snap.git_tree_oid != cp.git_tree_oid {
-                    let (cev, cupdated) = state
-                        .store
-                        .append_event(NewEvent {
-                            task_id: Some(task_id.clone()),
-                            project_id: task.project_id.clone(),
-                            source: EventSource::Harness,
-                            kind: EventKind::CheckpointCreated,
-                            payload: json!({
-                                "checkpoint_id": pre_id,
-                                "label": "回退前自动快照",
-                                "git_tree_oid": snap.git_tree_oid,
-                                "session_anchor": task.session_id,
-                                "changed_files_count": snap.changed_files_count,
-                                "disk_delta_bytes": snap.disk_delta_bytes
-                            }),
-                        })
-                        .map_err(|e| e.to_string())?;
-                    emit_pair(&state.store, &state.hub, cev, cupdated);
-                }
+            )
+            .map_err(|e| format!("回退前自动快照失败，已中止回退以免丢失当前修改: {e}"))?;
+            if snap.git_tree_oid != cp.git_tree_oid {
+                let (cev, cupdated) = state
+                    .store
+                    .append_event(NewEvent {
+                        task_id: Some(task_id.clone()),
+                        project_id: task.project_id.clone(),
+                        source: EventSource::Harness,
+                        kind: EventKind::CheckpointCreated,
+                        payload: json!({
+                            "checkpoint_id": pre_id,
+                            "label": "回退前自动快照",
+                            "git_tree_oid": snap.git_tree_oid,
+                            "session_anchor": task.session_id,
+                            "changed_files_count": snap.changed_files_count,
+                            "disk_delta_bytes": snap.disk_delta_bytes
+                        }),
+                    })
+                    .map_err(|e| e.to_string())?;
+                emit_pair(&state.store, &state.hub, cev, cupdated);
+                pre_backup_oid = Some(snap.git_tree_oid);
             }
         }
 
-        worktree::checkpoint::restore_shadow_checkpoint(&wt_path, &cp.git_tree_oid)
-            .map_err(|e| format!("回退快照失败: {e}"))?;
+        if let Err(err) =
+            worktree::checkpoint::restore_shadow_checkpoint(&wt_path, &cp.git_tree_oid)
+        {
+            // The restore deletes files before checking them out, so a failure can leave a
+            // half-applied tree. Put the pre-restore state back before reporting.
+            if let Some(backup_oid) = &pre_backup_oid {
+                let _ = worktree::checkpoint::restore_shadow_checkpoint(&wt_path, backup_oid);
+            }
+            return Err(format!("回退快照失败: {err}"));
+        }
 
         let short_oid = &cp.git_tree_oid[..cp.git_tree_oid.len().min(10)];
         let anchor = cp.session_anchor.as_deref().unwrap_or("无会话锚点");
@@ -1400,7 +1412,10 @@ pub async fn restore_checkpoint(
                 kind: EventKind::Message,
                 payload: json!({
                     "role": "bot",
-                    "text": format!("已回退代码快照至「{}」（tree:{short_oid} · 会话锚点：{anchor}）。回退前的工作区已保存为「回退前自动快照」，可随时再回退。", cp.label)
+                    "text": match &pre_backup_oid {
+                    Some(_) => format!("已回退代码快照至「{}」（tree:{short_oid} · 会话锚点：{anchor}）。回退前的工作区已保存为「回退前自动快照」，可随时再回退。", cp.label),
+                    None => format!("已回退代码快照至「{}」（tree:{short_oid} · 会话锚点：{anchor}）。回退前工作区与目标快照一致，未生成额外快照。", cp.label),
+                }
                 }),
             })
             .map_err(|e| e.to_string())?;
@@ -1464,7 +1479,7 @@ pub async fn get_merge_safety(
         Ok(MergeSafetyStatus {
             is_real_worktree: true,
             is_direct_checkout: false,
-            disk_usage_bytes: worktree::estimate_dir_bytes(&wt_path, 6),
+            disk_usage_bytes: worktree::estimate_dir_bytes(&wt_path, worktree::DISK_SCAN_MAX_DEPTH),
             report,
         })
     })
@@ -1624,7 +1639,7 @@ fn merge_task_inner(
 
             if !outcome.recycled {
                 return Err(
-                    "代码已合入主分支，但未全部满足 5 条件安全回收判据，Worktree 已保留供手动确认"
+                    "代码已合入主分支，但未满足自动回收条件（安全判据未全部通过，或 Worktree 仍含被 .gitignore 忽略的本地文件），Worktree 已保留供手动确认"
                         .to_string(),
                 );
             }

@@ -2,7 +2,9 @@
 //! Never touches the user's `.git/index` or creates commits on `git log`.
 
 use crate::protocol::{new_id, DiffFileSnapshot};
-use crate::worktree::{estimate_dir_bytes, parse_unified_diff, run_git_with_env, WorktreeError};
+use crate::worktree::{
+    estimate_dir_bytes, parse_unified_diff, run_git_with_env, WorktreeError, DISK_SCAN_MAX_DEPTH,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -51,7 +53,7 @@ pub fn capture_shadow_checkpoint(
     .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count() as i64)
     .unwrap_or(0);
 
-    let disk_delta_bytes = estimate_dir_bytes(worktree_path, 6);
+    let disk_delta_bytes = estimate_dir_bytes(worktree_path, DISK_SCAN_MAX_DEPTH);
 
     Ok(CapturedSnapshot {
         git_tree_oid: tree_oid,
@@ -244,6 +246,39 @@ mod tests {
         let _ = remove_worktree(&repo, &wt.path, true);
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&wt_root);
+    }
+
+    #[test]
+    fn shadow_index_neutralises_custom_clean_filters_but_keeps_git_lfs() {
+        let repo = init_repo();
+        let custom_marker = repo.join("custom-filter-ran");
+        let lfs_marker = repo.join("lfs-filter-ran");
+
+        let custom_cmd = format!("touch {}; cat", custom_marker.display());
+        // The keep-path keys on the command naming git-lfs, as a real LFS filter does.
+        let lfs_cmd = format!("touch {}; echo git-lfs; cat", lfs_marker.display());
+        run_git_with_env(&repo, &["config", "filter.marker.clean", &custom_cmd], None).unwrap();
+        run_git_with_env(&repo, &["config", "filter.lfs.clean", &lfs_cmd], None).unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt filter=marker\n*.bin filter=lfs\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("note.txt"), "hello\n").unwrap();
+        std::fs::write(repo.join("blob.bin"), "data\n").unwrap();
+
+        capture_shadow_checkpoint(&repo, "task-1", "cp-filter", None).unwrap();
+
+        assert!(
+            !custom_marker.exists(),
+            "a repo-configured clean filter must not run on the shadow index"
+        );
+        assert!(
+            lfs_marker.exists(),
+            "git-lfs filters must keep working on the shadow index"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

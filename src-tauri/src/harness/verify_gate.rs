@@ -6,16 +6,43 @@ use super::{dna, policy, store as dna_store};
 use crate::adapters::TurnOutcome;
 use crate::coordinator;
 use crate::event_hub::EventHub;
-use crate::protocol::{EventKind, EventSource, NewEvent, ProbeResult, Task, VerifyGateReport};
+use crate::protocol::{
+    EventKind, EventSource, NewEvent, ProbeResult, Task, TaskState, VerifyGateReport,
+};
 use crate::store::EventStore;
 use crate::worktree;
 use serde_json::{json, Value};
 use std::path::Path;
+use tokio::sync::mpsc;
+
+/// Marks a probe error caused by task cancellation rather than by the command itself.
+pub(crate) const CANCELLED_MARKER: &str = "[cancelled]";
+
+#[cfg(unix)]
+fn kill_probe_group(pgid: Option<i32>) {
+    if let Some(pid) = pgid {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_probe_group(_pgid: Option<i32>) {}
+
+fn cancel_requested(cancel: &mut Option<&mut mpsc::Receiver<()>>) -> bool {
+    match cancel.as_deref_mut() {
+        Some(rx) => rx.try_recv().is_ok(),
+        None => false,
+    }
+}
 
 pub struct VerifyGateEvaluation {
     pub test_status: String,
     pub report: Option<VerifyGateReport>,
     pub rework_prompt: Option<String>,
+    /// The gate was interrupted by a task cancel; the turn must not finalize.
+    pub cancelled: bool,
 }
 
 /// Runs a shell command inside `cwd` with timeout and returns bounded stdout+stderr tail.
@@ -24,6 +51,7 @@ pub async fn run_shell_probe(
     command: &str,
     timeout_secs: u64,
     max_tail_chars: usize,
+    cancel: Option<&mut mpsc::Receiver<()>>,
 ) -> Result<ProbeResult, String> {
     // Legacy `verify_gate` rows written before the create-time floor check must still
     // be refused here: this is the function that actually shells out.
@@ -51,28 +79,38 @@ pub async fn run_shell_probe(
     cmd.process_group(0);
 
     let child = cmd.spawn().map_err(|e| format!("校验命令启动失败: {e}"))?;
-    #[cfg(unix)]
     let pgid = child
         .id()
         .and_then(|id| i32::try_from(id).ok())
         .filter(|&p| p > 1);
 
-    let output = match tokio::time::timeout(
+    let wait = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs.clamp(5, 300)),
         child.wait_with_output(),
-    )
-    .await
-    {
-        Ok(res) => res.map_err(|e| format!("校验命令执行失败: {e}"))?,
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = pgid {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
+    );
+    let output = match cancel {
+        Some(rx) => {
+            tokio::select! {
+                res = wait => match res {
+                    Ok(res) => res.map_err(|e| format!("校验命令执行失败: {e}"))?,
+                    Err(_) => {
+                        kill_probe_group(pgid);
+                        return Err(format!("校验命令执行超时 ({timeout_secs}s)"));
+                    }
+                },
+                _ = rx.recv() => {
+                    kill_probe_group(pgid);
+                    return Err(format!("{CANCELLED_MARKER} 校验命令已因任务取消而中止"));
                 }
             }
-            return Err(format!("校验命令执行超时 ({timeout_secs}s)"));
         }
+        None => match wait.await {
+            Ok(res) => res.map_err(|e| format!("校验命令执行失败: {e}"))?,
+            Err(_) => {
+                kill_probe_group(pgid);
+                return Err(format!("校验命令执行超时 ({timeout_secs}s)"));
+            }
+        },
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -130,12 +168,14 @@ pub async fn evaluate_before_acceptance(
     cwd: &Path,
     rework_remaining: u8,
     current_round: u8,
+    mut cancel: Option<&mut mpsc::Receiver<()>>,
 ) -> VerifyGateEvaluation {
     if store.is_demo() || !cwd.is_dir() {
         return VerifyGateEvaluation {
             test_status: "unknown".to_string(),
             report: None,
             rework_prompt: None,
+            cancelled: false,
         };
     }
     let gates = dna_store::load_enabled_gates(store, &task.project_id);
@@ -144,6 +184,7 @@ pub async fn evaluate_before_acceptance(
             test_status: "unknown".to_string(),
             report: None,
             rework_prompt: None,
+            cancelled: false,
         };
     }
 
@@ -157,13 +198,23 @@ pub async fn evaluate_before_acceptance(
             continue;
         }
         dna_store::increment_rule_hit(store, &task.project_id, "verify_gate", &cmd);
-        let probe = run_shell_probe(cwd, trimmed_cmd, 120, 3000)
-            .await
-            .unwrap_or_else(|err| ProbeResult {
+        let probe = match run_shell_probe(cwd, trimmed_cmd, 120, 3000, cancel.as_deref_mut()).await
+        {
+            Ok(probe) => probe,
+            Err(err) if err.starts_with(CANCELLED_MARKER) => {
+                return VerifyGateEvaluation {
+                    test_status: "cancelled".to_string(),
+                    report: None,
+                    rework_prompt: None,
+                    cancelled: true,
+                };
+            }
+            Err(err) => ProbeResult {
                 passed: false,
                 exit_code: -1,
                 output_tail: err,
-            });
+            },
+        };
         let report = VerifyGateReport {
             command: trimmed_cmd.to_string(),
             passed: probe.passed,
@@ -195,6 +246,7 @@ pub async fn evaluate_before_acceptance(
                 test_status: "failed".to_string(),
                 report: Some(report),
                 rework_prompt,
+                cancelled: false,
             };
         }
         last_report = Some(report);
@@ -214,11 +266,15 @@ pub async fn evaluate_before_acceptance(
         test_status: "passed".to_string(),
         report: last_report,
         rework_prompt: None,
+        cancelled: false,
     }
 }
 
 /// Shared turn finalizer for all adapters: runs Verify Gate, requests bounded rework on failure,
 /// or collects diff and emits `AcceptanceReady`.
+// The cancel receiver is the eighth argument; folding these into a request struct would touch
+// every adapter call site for no behavioural gain.
+#[allow(clippy::too_many_arguments)]
 pub async fn complete_turn_or_rework(
     store: &EventStore,
     hub: &EventHub,
@@ -227,9 +283,21 @@ pub async fn complete_turn_or_rework(
     assistant_text: &str,
     rework_remaining: u8,
     rework_round: u8,
+    mut cancel: Option<&mut mpsc::Receiver<()>>,
 ) -> Result<TurnOutcome, String> {
-    let gate =
-        evaluate_before_acceptance(store, hub, task, cwd, rework_remaining, rework_round).await;
+    let gate = evaluate_before_acceptance(
+        store,
+        hub,
+        task,
+        cwd,
+        rework_remaining,
+        rework_round,
+        cancel.as_deref_mut(),
+    )
+    .await;
+    if gate.cancelled {
+        return Ok(TurnOutcome::default());
+    }
     if let Some(rework_prompt) = gate.rework_prompt {
         return Ok(TurnOutcome {
             rework_prompt: Some(rework_prompt),
@@ -250,6 +318,25 @@ pub async fn complete_turn_or_rework(
     .await;
     if let Some(report) = gate.report {
         payload["verify_gate_report"] = serde_json::to_value(report).unwrap_or(Value::Null);
+    }
+    // A cancel that landed while the gate ran, or a manual stop that already moved the task
+    // to a terminal state, must not be overwritten by a late acceptance from this turn.
+    // A stale permission card can legitimately leave the task `blocked` here, so only a
+    // terminal state means this turn no longer owns the task.
+    if cancel_requested(&mut cancel) {
+        return Ok(TurnOutcome::default());
+    }
+    if let Ok(current) = store.get_task(&task.id) {
+        if matches!(
+            current.state,
+            TaskState::Failed
+                | TaskState::Done
+                | TaskState::Merged
+                | TaskState::Archived
+                | TaskState::Deleted
+        ) {
+            return Ok(TurnOutcome::default());
+        }
     }
     let _ = coordinator::append_and_broadcast(
         store,
@@ -288,5 +375,26 @@ pub async fn probe_command_for_project(
     }
     let project = store.get_project(project_id).map_err(|e| e.to_string())?;
     let repo = worktree::validate_workspace(&project.repo_path).map_err(|e| e.to_string())?;
-    run_shell_probe(&repo.root, clean, 120, 3000).await
+    run_shell_probe(&repo.root, clean, 120, 3000, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::new_id;
+
+    #[tokio::test]
+    async fn a_cancel_during_the_probe_aborts_instead_of_reporting_a_failed_gate() {
+        let dir = std::env::temp_dir().join(format!("kerb-vg-cancel-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        tx.send(()).await.unwrap();
+
+        let err = run_shell_probe(&dir, "sleep 30", 120, 200, Some(&mut rx))
+            .await
+            .unwrap_err();
+        assert!(err.starts_with(CANCELLED_MARKER), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

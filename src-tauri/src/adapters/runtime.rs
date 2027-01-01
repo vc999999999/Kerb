@@ -653,6 +653,7 @@ mod tests {
                 "done",
                 ctx.verify_rework_remaining,
                 ctx.verify_rework_round,
+                None,
             )
             .await
         }

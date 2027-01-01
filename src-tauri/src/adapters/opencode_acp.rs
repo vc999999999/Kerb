@@ -526,15 +526,33 @@ pub async fn run_acp_turn_with_vault_and_gate(
                                     .collect()
                             })
                             .unwrap_or_default();
+                        // The real command and target paths live in `rawInput`; the title is
+                        // display text only and must never be what the guard inspects.
+                        let raw_input = tool_call.get("rawInput");
+                        let real_command = raw_input
+                            .and_then(|input| input.get("command"))
+                            .and_then(Value::as_str);
+                        let mut guard_paths = raw_paths.clone();
+                        if let Some(path) = raw_input
+                            .and_then(|input| input.get("filePath"))
+                            .and_then(Value::as_str)
+                        {
+                            guard_paths.push(path.to_string());
+                        }
+                        let tool_kind = tool_call
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
                         let vault_risk = custom_vault_r.inspect(
-                            tool_call
-                                .get("kind")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool"),
-                            Some(summary_title),
-                            &raw_paths,
+                            tool_kind,
+                            real_command.or(Some(summary_title)),
+                            &guard_paths,
                             &cwd_r,
                         );
+                        // A request whose scope we cannot read must reach a human.
+                        let wants_escalation = real_command.is_none()
+                            && (guard_paths.is_empty()
+                                || crate::security::vault_guard::is_shell_tool(tool_kind));
                         let permission_policy = store_r.get_global_settings().permission_policy;
                         let first_allow = options
                             .iter()
@@ -553,9 +571,9 @@ pub async fn run_acp_turn_with_vault_and_gate(
                             &vault_r,
                             &permission_policy,
                             vault_risk.as_ref(),
-                            Some(summary_title),
+                            real_command.or(Some(summary_title)),
                             summary_title,
-                            false,
+                            wants_escalation,
                             first_allow.is_some(),
                         ) {
                             turn::LivePermissionVerdict::AutoDeny => {
@@ -606,6 +624,9 @@ pub async fn run_acp_turn_with_vault_and_gate(
                         let mut dec_payload = json!({
                             "card_id": card_id,
                             "kind": "permission",
+                            // Marks a card backed by a live waiter, so a restart cannot
+                            // resolve it into a Running task with nothing running.
+                            "live_request": true,
                             "command": summary_title,
                             "summary": summary,
                             "context_preview": context_preview,
@@ -958,6 +979,7 @@ pub async fn run_acp_turn_with_vault_and_gate(
                 &raw_summary,
                 verify_rework_remaining,
                 verify_rework_round,
+                Some(&mut cancel_rx),
             )
             .await
         }

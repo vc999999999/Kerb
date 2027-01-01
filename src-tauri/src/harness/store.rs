@@ -128,7 +128,7 @@ pub(super) fn task_had_rework_or_failure(store: &EventStore, task_id: &str) -> b
         .conn()
         .query_row(
             "SELECT COUNT(*) FROM friction_events
-             WHERE task_id = ?1 AND kind IN ('review_rejected', 'verify_failed')",
+             WHERE task_id = ?1 AND kind IN ('review_rejected', 'verify_failed', 'error_hit')",
             params![task_id],
             |r| r.get(0),
         )

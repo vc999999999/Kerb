@@ -88,7 +88,7 @@ pub(super) fn capture_checkpoint(
 }
 
 pub(super) fn quota_tracker(task: &Task, cwd: &Path) -> QuotaTracker {
-    let baseline = worktree::estimate_dir_bytes(cwd, 6);
+    let baseline = worktree::estimate_dir_bytes(cwd, worktree::DISK_SCAN_MAX_DEPTH);
     QuotaTracker::new(
         QuotaLimits {
             disk_limit_bytes: task.quota_disk_limit_bytes,
@@ -821,6 +821,7 @@ where
             &state.assistant_text,
             verify_rework_remaining,
             verify_rework_round,
+            Some(&mut cancel_rx),
         )
         .await
     } else {

@@ -247,7 +247,13 @@ async fn post_chat_completion(
 
         let mut buf = Vec::with_capacity(4096);
         let mut chunk = [0u8; 4096];
+        // The per-read timeout bounds one read, not the response. A server that trickles
+        // bytes or never closes the connection must not extend the whole request forever.
+        let started = std::time::Instant::now();
         loop {
+            if started.elapsed() > timeout {
+                return None;
+            }
             let n = stream.read(&mut chunk).ok()?;
             if n == 0 {
                 break;

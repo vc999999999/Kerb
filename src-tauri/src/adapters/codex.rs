@@ -824,6 +824,7 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
             &assistant_text,
             verify_rework_remaining,
             verify_rework_round,
+            Some(&mut cancel_rx),
         )
         .await
     } else {

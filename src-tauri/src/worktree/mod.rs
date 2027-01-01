@@ -156,6 +156,10 @@ pub(crate) fn git_command(repo_dir: &Path) -> Command {
             "commit.gpgSign=false",
             "-c",
             "merge.autoStash=false",
+            // Without this, non-ASCII paths come back octal-escaped and quoted, so the
+            // parsed diff path is no longer a real path the UI or review comments can use.
+            "-c",
+            "core.quotePath=false",
         ]);
     cmd
 }
@@ -175,6 +179,9 @@ pub(super) fn run_git_with_env(
 ) -> Result<String, WorktreeError> {
     // Force LC_ALL=C (borrowed from herdr) so Git error messages are locale-independent.
     let mut cmd = git_command(repo_dir);
+    if index_file.is_some() {
+        cmd.args(no_filter_overrides(repo_dir));
+    }
     cmd.args(args);
     if let Some(idx) = index_file {
         cmd.env("GIT_INDEX_FILE", idx);
@@ -199,6 +206,30 @@ pub(super) fn run_git_with_env(
 
 fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     run_git_with_env(repo_dir, args, None)
+}
+
+/// `-c filter.<name>.clean=` overrides for every configured clean filter except git-lfs.
+/// A clean filter runs an arbitrary command, and the shadow-index paths call `git add -A`
+/// outside any agent approval chain, so a repo-configured filter would execute there.
+fn no_filter_overrides(repo_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(listing) = run_git(
+        repo_dir,
+        &["config", "--get-regexp", r"^filter\..*\.clean$"],
+    ) else {
+        return out;
+    };
+    for line in listing.lines() {
+        let Some((key, command)) = line.split_once(' ') else {
+            continue;
+        };
+        if command.contains("git-lfs") {
+            continue;
+        }
+        out.push("-c".to_string());
+        out.push(format!("{key}="));
+    }
+    out
 }
 
 pub fn validate_git_repo(raw_path: &str) -> Result<RepoInfo, WorktreeError> {
@@ -569,7 +600,7 @@ pub fn collect_worktree_diff(worktree_path: &Path) -> Result<WorktreeDiffSummary
         }
     }
 
-    let disk_usage_bytes = estimate_dir_bytes(worktree_path, 6);
+    let disk_usage_bytes = estimate_dir_bytes(worktree_path, DISK_SCAN_MAX_DEPTH);
     Ok(WorktreeDiffSummary {
         changed_files,
         diff_files,
@@ -577,10 +608,59 @@ pub fn collect_worktree_diff(worktree_path: &Path) -> Result<WorktreeDiffSummary
     })
 }
 
+/// A single diff line longer than this is stored clipped: one minified line must not
+/// travel through the event store and the UI in full.
+const MAX_DIFF_LINE_BYTES: usize = 8 * 1024;
+/// Total text budget for one file's diff lines.
+const MAX_DIFF_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+fn clip_at_char_boundary(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Appends one diff line under both the line and byte budgets, marking the snapshot
+/// truncated instead of silently dropping or over-buffering the text.
+fn push_diff_line(
+    snap: &mut DiffFileSnapshot,
+    num: i64,
+    kind: &str,
+    line: &str,
+    budget: &mut usize,
+) {
+    if snap.lines.len() >= MAX_DIFF_LINES_PER_FILE || *budget >= MAX_DIFF_FILE_BYTES {
+        snap.truncated = true;
+        snap.omitted_lines += 1;
+        return;
+    }
+    let mut text = clip_at_char_boundary(line, MAX_DIFF_LINE_BYTES);
+    if text.len() < line.len() {
+        snap.truncated = true;
+    }
+    if *budget + text.len() > MAX_DIFF_FILE_BYTES {
+        let room = MAX_DIFF_FILE_BYTES.saturating_sub(*budget);
+        text = clip_at_char_boundary(&text, room);
+        snap.truncated = true;
+    }
+    *budget += text.len();
+    snap.lines.push(DiffLineItem {
+        num,
+        kind: kind.to_string(),
+        text,
+    });
+}
+
 pub(crate) fn parse_unified_diff(raw: &str) -> Vec<DiffFileSnapshot> {
     let mut files: Vec<DiffFileSnapshot> = Vec::new();
     let mut current: Option<DiffFileSnapshot> = None;
     let mut new_line_num: i64 = 0;
+    let mut budget: usize = 0;
 
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -598,6 +678,7 @@ pub(crate) fn parse_unified_diff(raw: &str) -> Vec<DiffFileSnapshot> {
                 is_binary: false,
             });
             new_line_num = 0;
+            budget = 0;
             continue;
         }
 
@@ -632,52 +713,19 @@ pub(crate) fn parse_unified_diff(raw: &str) -> Vec<DiffFileSnapshot> {
                     new_line_num = n;
                 }
             }
-            if snap.lines.len() < MAX_DIFF_LINES_PER_FILE {
-                snap.lines.push(DiffLineItem {
-                    num: new_line_num,
-                    kind: "hunk".to_string(),
-                    text: line.to_string(),
-                });
-            }
+            push_diff_line(snap, new_line_num, "hunk", line, &mut budget);
             continue;
         }
 
         if line.starts_with('+') {
             snap.added += 1;
-            if snap.lines.len() < MAX_DIFF_LINES_PER_FILE {
-                snap.lines.push(DiffLineItem {
-                    num: new_line_num,
-                    kind: "add".to_string(),
-                    text: line.to_string(),
-                });
-            } else {
-                snap.truncated = true;
-                snap.omitted_lines += 1;
-            }
+            push_diff_line(snap, new_line_num, "add", line, &mut budget);
             new_line_num += 1;
         } else if line.starts_with('-') {
             snap.deleted += 1;
-            if snap.lines.len() < MAX_DIFF_LINES_PER_FILE {
-                snap.lines.push(DiffLineItem {
-                    num: new_line_num,
-                    kind: "del".to_string(),
-                    text: line.to_string(),
-                });
-            } else {
-                snap.truncated = true;
-                snap.omitted_lines += 1;
-            }
+            push_diff_line(snap, new_line_num, "del", line, &mut budget);
         } else if line.starts_with(' ') {
-            if snap.lines.len() < MAX_DIFF_LINES_PER_FILE {
-                snap.lines.push(DiffLineItem {
-                    num: new_line_num,
-                    kind: "ctx".to_string(),
-                    text: line.to_string(),
-                });
-            } else {
-                snap.truncated = true;
-                snap.omitted_lines += 1;
-            }
+            push_diff_line(snap, new_line_num, "ctx", line, &mut budget);
             new_line_num += 1;
         }
     }
@@ -687,6 +735,10 @@ pub(crate) fn parse_unified_diff(raw: &str) -> Vec<DiffFileSnapshot> {
     }
     files
 }
+
+/// Deep enough for real repositories. A shallow fixed limit silently reported zero bytes
+/// for everything below it, so the disk quota could not see the files it was meant to bound.
+pub const DISK_SCAN_MAX_DEPTH: usize = 32;
 
 /// Lightweight directory size estimate (skips heavy `.git` internals).
 pub fn estimate_dir_bytes(root: &Path, max_depth: usize) -> i64 {
@@ -787,7 +839,7 @@ pub fn merge_and_recycle(
         ));
     }
 
-    let freed_bytes = estimate_dir_bytes(worktree_path, 6);
+    let freed_bytes = estimate_dir_bytes(worktree_path, DISK_SCAN_MAX_DEPTH);
 
     validate_branch(repo_root, branch_name)?;
     validate_branch(repo_root, default_branch)?;
@@ -880,9 +932,19 @@ pub fn merge_and_recycle(
     let report = check_merge_safety(repo_root, worktree_path, branch_name, default_branch, false);
     let mut recycled = false;
     if report.all_passed() {
-        remove_worktree(repo_root, worktree_path, false)?;
-        let _ = run_git(repo_root, &["branch", "-d", branch_name]);
-        recycled = true;
+        // `git status --porcelain` hides ignored files, so the gate above calls the tree
+        // clean while `git worktree remove` would still delete them. Never auto-recycle
+        // over local files the repository never tracked.
+        match list_ignored_files(worktree_path) {
+            Ok(ignored) if !ignored.is_empty() => {}
+            Ok(_) => {
+                remove_worktree(repo_root, worktree_path, false)?;
+                let _ = run_git(repo_root, &["branch", "-d", branch_name]);
+                recycled = true;
+            }
+            // Unreadable status: keep the worktree rather than risk deleting it.
+            Err(_) => {}
+        }
     }
 
     Ok(MergeRecycleOutcome {
@@ -993,6 +1055,17 @@ pub fn list_paths_pending_merge(
         )?,
     );
     Ok(paths)
+}
+
+/// Files Git ignores. They are invisible to `git status --porcelain`, so a tree holding
+/// only ignored files still looks clean while `git worktree remove` deletes them.
+pub fn list_ignored_files(worktree_path: &Path) -> Result<Vec<String>, WorktreeError> {
+    let out = run_git(worktree_path, &["status", "--porcelain", "--ignored"])?;
+    Ok(out
+        .lines()
+        .filter_map(|line| line.strip_prefix("!! "))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// True when the tree has staged, unstaged or untracked changes, i.e. what
@@ -1169,6 +1242,22 @@ pub fn clean_orphan_worktrees(worktree_root: &Path, active_paths: &[String]) -> 
 mod tests {
     use super::*;
     use crate::protocol::new_id;
+
+    #[test]
+    fn estimate_dir_bytes_counts_files_below_the_old_six_level_limit() {
+        let dir = std::env::temp_dir().join(format!("kerb-depth-{}", new_id()));
+        let deep = dir.join("a/b/c/d/e/f/g/h/i/j");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.bin"), vec![0u8; 4096]).unwrap();
+
+        let bytes = estimate_dir_bytes(&dir, DISK_SCAN_MAX_DEPTH);
+        assert!(
+            bytes >= 4096,
+            "a file below the old 6-level limit must still count toward the quota: {bytes}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn init_temp_git_repo(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kerb-wt-{}-{}", prefix, new_id()));

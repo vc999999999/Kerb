@@ -1,4 +1,5 @@
 mod autopilot;
+pub use autopilot::AutopilotRunClaim;
 pub mod blobs;
 pub mod memory;
 pub mod migrations;
@@ -1434,6 +1435,60 @@ mod tests {
 
     fn temp_db_path(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("kerb-test-{}-{}.db", label, new_id()))
+    }
+
+    /// The v010 block must upgrade a database that already holds data, not only a fresh one.
+    #[test]
+    fn migrates_an_existing_v9_database_to_v10_and_keeps_its_data() {
+        let path = temp_db_path("migrate-v9-v10");
+        let project_id = {
+            let store = EventStore::open(&path).expect("fresh db");
+            let project = store
+                .create_project("repo", "/tmp/legacy", "main", "keep me")
+                .unwrap();
+            drop(store);
+            project.id
+        };
+        // Roll the schema back to what a v9 install left behind.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE autopilot_runs;
+                 DROP TABLE plan_item_dispatches;
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+
+        let upgraded = EventStore::open(&path).expect("v9 database must migrate");
+        assert_eq!(
+            upgraded.schema_version().unwrap(),
+            migrations::LATEST_SCHEMA_VERSION
+        );
+        for table in ["autopilot_runs", "plan_item_dispatches"] {
+            let exists: i64 = upgraded
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "{table} must exist after the v010 migration");
+        }
+        assert_eq!(upgraded.get_project(&project_id).unwrap().name, "repo");
+
+        let backup = path.parent().unwrap().join(format!(
+            "{}.bak-v9",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(backup.is_file(), "migrating v9 must leave a backup");
+
+        drop(upgraded);
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     #[test]

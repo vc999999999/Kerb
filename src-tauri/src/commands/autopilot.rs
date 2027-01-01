@@ -3,7 +3,7 @@ use crate::adapters::{opencode_acp::AcpSpawnConfig, runtime::RuntimeManager};
 use crate::coordinator;
 use crate::event_hub::EventHub;
 use crate::protocol::{new_id, Autopilot, PlanTaskItem, Project, Task};
-use crate::store::{EventStore, StoreError};
+use crate::store::{AutopilotRunClaim, EventStore, StoreError};
 use crate::worktree;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -214,6 +214,34 @@ impl AutopilotRunner {
         let Some(ap) = self.current(id, expected_due)? else {
             return Ok(None);
         };
+        // Claim the round durably before anything is dispatched. A crash between dispatch
+        // and bookkeeping then leaves a claim to recover from, not an expired schedule that
+        // dispatches the same round a second time.
+        let run_claim = match expected_due {
+            Some(due) => match self
+                .store
+                .claim_autopilot_run(id, due)
+                .map_err(|e| e.to_string())?
+            {
+                AutopilotRunClaim::Fresh(run_id) => Some(run_id),
+                AutopilotRunClaim::Existing {
+                    task_id,
+                    precheck_status,
+                    ..
+                } => {
+                    if let Some(task_id) = task_id {
+                        // The previous process dispatched but died before recording it.
+                        let _ = self.store.mark_autopilot_dispatched(
+                            id,
+                            &task_id,
+                            precheck_status.as_deref(),
+                        );
+                    }
+                    return Ok(None);
+                }
+            },
+            None => None,
+        };
         let project = self
             .store
             .get_project(&ap.project_id)
@@ -229,8 +257,19 @@ impl AutopilotRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let probe =
-                crate::harness::verify_gate::run_shell_probe(&repo.root, cmd, 120, 4000).await?;
+            let probe = match crate::harness::verify_gate::run_shell_probe(
+                &repo.root, cmd, 120, 4000, None,
+            )
+            .await
+            {
+                Ok(probe) => probe,
+                Err(error) => {
+                    // A pre-check we could not evaluate at all must not retry on every tick
+                    // and must not block the other due autopilots behind it.
+                    let _ = self.store.mark_autopilot_precheck_error(id, &error);
+                    return Err(error);
+                }
+            };
             // A scheduled run disabled/deleted while its local check was running must not wake an agent.
             // A manually requested run of a disabled schedule is still intentional.
             if !self.still_current(&ap, &project, expected_due)? {
@@ -295,6 +334,14 @@ impl AutopilotRunner {
         // A task has already been dispatched at this point. Do not pretend the
         // dispatch failed on a later bookkeeping error and encourage a duplicate.
         self.remember_dispatch(id, task.id.clone(), precheck_status);
+        if let Some(run_id) = &run_claim {
+            if let Err(error) =
+                self.store
+                    .attach_autopilot_run_task(run_id, &task.id, precheck_status)
+            {
+                eprintln!("{error}");
+            }
+        }
         if let Err(error) = self.reconcile_pending_record(id) {
             eprintln!("{error}");
         }
@@ -457,6 +504,7 @@ mod autopilot_precheck_tests {
             "echo \"ERR_SENTINEL_99\" >&2; exit 2",
             120,
             4000,
+            None,
         )
         .await
         .unwrap();

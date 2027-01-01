@@ -551,7 +551,7 @@ mod tests {
                 .all(|(pattern, _)| pattern == "cargo test"),
             "legacy floor-crossing verify_gate rows must not load"
         );
-        let err = crate::harness::verify_gate::run_shell_probe(&dir, "rm -rf /tmp/x", 5, 200)
+        let err = crate::harness::verify_gate::run_shell_probe(&dir, "rm -rf /tmp/x", 5, 200, None)
             .await
             .unwrap_err();
         assert!(err.contains("安全底线"), "{err}");

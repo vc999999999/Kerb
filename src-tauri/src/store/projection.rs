@@ -168,10 +168,37 @@ pub(super) fn apply_projection(
             )?;
         }
         EventKind::ReviewCommentsSent => {
-            tx.execute(
-                "UPDATE review_comments SET status = 'sent' WHERE task_id = ?1 AND status = 'draft'",
-                params![task_id],
-            )?;
+            // Only the comments this event carries were delivered. Marking every draft
+            // also marked comments saved after the read but before this transaction,
+            // which then never reached the agent.
+            let carried = payload
+                .get("comments")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string))
+                        .collect::<Vec<String>>()
+                });
+            match carried {
+                Some(ids) => {
+                    for id in &ids {
+                        tx.execute(
+                            "UPDATE review_comments SET status = 'sent'
+                             WHERE id = ?1 AND task_id = ?2 AND status = 'draft'",
+                            params![id, task_id],
+                        )?;
+                    }
+                }
+                // An event written before this projection carried no list: keep the
+                // old behaviour rather than silently delivering nothing.
+                None => {
+                    tx.execute(
+                        "UPDATE review_comments SET status = 'sent'
+                         WHERE task_id = ?1 AND status = 'draft'",
+                        params![task_id],
+                    )?;
+                }
+            }
             tx.execute(
                 "UPDATE tasks SET state = 'reviewing', blocked_kind = NULL, stage = '根据批注修改中...',
                  unread_alert = 0, updated_at = ?2 WHERE id = ?1",

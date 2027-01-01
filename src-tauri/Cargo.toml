@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 default-run = "kerb"
 description = "Kerb — Local-first Personal ADE & Attention Console"
+license = "MIT"
 
 [lib]
 name = "kerb_lib"

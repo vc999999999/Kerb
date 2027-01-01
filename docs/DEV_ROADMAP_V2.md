@@ -3,7 +3,7 @@
 > **版本**：v2.0（MVP 后继完整开发路线）
 > **更新日期**：2026-12-28
 > **前置基线**：M0–M3 核心闭环 + 多项目 `ALL` 聚合视图 + Endfield × ZZZ 双主题视觉系统已完成
-> **关联文档**：[`PRD.md`](./PRD.md) · [`UI_DESIGN.md`](./UI_DESIGN.md) · [`ade.md`](../ade.md)
+> **关联文档**：[`PRD.md`](./PRD.md) · [`UI_DESIGN.md`](./UI_DESIGN.md) · [`ade.md`](./ade.md)
 
 ---
 

@@ -160,8 +160,10 @@ pnpm test:e2e
 │   ├── examples/ui_bridge.rs   # UI E2E 用的无监听 IPC 桥接器
 │   └── tests/              # mock_cli_matrix.rs 与 runtime_faults.rs 集成/故障测试
 ├── tests/ui_e2e.py         # Playwright 端到端 UI + Rust IPC 测试
+├── integrations/           # 第三方 Agent 宿主的接入插件
 ├── docs/                   # 产品与设计文档
-└── .github/workflows/ci.yml
+├── .github/                # CI 工作流、Issue 与 PR 模板
+└── CONTRIBUTING.md · SECURITY.md · LICENSE
 ```
 
 ## 相关文档
@@ -169,4 +171,23 @@ pnpm test:e2e
 - [`docs/PRD.md`](docs/PRD.md) — 产品定位、状态机、注意力纪律与核心设计
 - [`docs/DEV_ROADMAP_V2.md`](docs/DEV_ROADMAP_V2.md) — M4–M7 演进路线与协议规范
 - [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md) — 界面视觉与交互设计规范
-- [`ade.md`](ade.md) — 初版设计总结
+- [`docs/ade.md`](docs/ade.md) — 初版设计总结
+- [`docs/INTERACTION_REDESIGN_BLACKBOX.md`](docs/INTERACTION_REDESIGN_BLACKBOX.md) — 单卡交互重设计
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — 本地验证命令与提交约定
+- [`SECURITY.md`](SECURITY.md) — 漏洞上报方式
+
+---
+
+## 致谢与参考
+
+Kerb 的设计参考过多个同类的开源项目，其中影响最大的是
+[OpenCode](https://github.com/anomalyco/opencode)、[T3 Code](https://github.com/pingdotgg/t3code)、
+[Paseo](https://github.com/getpaseo/paseo)、[Herdr](https://github.com/herdrdev/herdr) 与
+[Orca](https://github.com/stablyai/orca)。它们各自的状态机、事件流、Worktree 安全回收与注意力路由
+思路为本项目提供了重要启发；具体实现均为 Kerb 自行编写。
+
+---
+
+## License
+
+[MIT](LICENSE)

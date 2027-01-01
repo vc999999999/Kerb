@@ -1,6 +1,6 @@
 //! OpenCode ACP (Agent Client Protocol) NDJSON JSON-RPC 2.0 client.
 //!
-//! Protocol contract matches `refs/opencode/packages/cli-rs/crates/acp/src/`:
+//! Protocol contract follows OpenCode's `cli-rs/crates/acp` implementation:
 //! - Client requests: `initialize`, `session/new`, `session/load`, `session/prompt`
 //! - Client notification: `session/cancel`
 //! - Server notifications: `session/update` (`tool_call`, `tool_call_update`, `agent_message_chunk`, `agent_thought_chunk`)

@@ -6,7 +6,7 @@ import {
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { openHarnessDnaModal } from "../api/harness";
 import { kerbApi } from "../api/kerb";
-import { t } from "../i18n";
+import { locale, setLocale, t } from "../i18n";
 import { PhIcon } from "./ui/PhIcon";
 import {
   activeProject,
@@ -434,6 +434,16 @@ export function AmbientPill() {
                     >
                       <span>{appStore.theme === "carbon" ? t("Light Theme", "浅色主题") : t("Dark Theme", "暗色主题")}</span>
                       <span class="kbd">T</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-item"
+                      onClick={() => {
+                        setAppStore("ambientPopover", null);
+                        setLocale(locale() === "zh" ? "en" : "zh");
+                      }}
+                    >
+                      <span>{locale() === "zh" ? "English" : "中文"}</span>
                     </button>
                   </div>
                 </Show>

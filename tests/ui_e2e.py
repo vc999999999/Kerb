@@ -52,7 +52,7 @@ def application(browser, url, mode, tmp):
         env[f"KERB_{cli}_BIN"] = str(tmp / "missing-cli")
     backend = subprocess.Popen([str(BRIDGE), mode], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, text=True, env=env, cwd=tmp)
-    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page = browser.new_page(viewport={"width": 1440, "height": 900}, locale="en-US")
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
 

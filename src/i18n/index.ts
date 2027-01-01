@@ -4,6 +4,13 @@ export type Locale = "en" | "zh";
 
 const STORAGE_KEY = "kerb_locale_v1";
 
+function systemLocale(): Locale {
+  if (typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("zh")) {
+    return "zh";
+  }
+  return "en";
+}
+
 function readInitialLocale(): Locale {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
@@ -11,7 +18,7 @@ function readInitialLocale(): Locale {
   } catch {
     // ignore storage failures
   }
-  return "en";
+  return systemLocale();
 }
 
 const [locale, _setLocale] = createSignal<Locale>(readInitialLocale());

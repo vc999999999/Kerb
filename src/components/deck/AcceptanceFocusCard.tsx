@@ -22,8 +22,18 @@ import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
 import { PhIcon } from "../ui/PhIcon";
 
 function testBadge(status: string, label?: string): { text: string; cls: string } {
-  if (status === "passed") return { text: label || t("Tests Passed", "测试通过"), cls: "passed" };
-  if (status === "failed") return { text: label || t("Tests Failed", "测试失败"), cls: "failed" };
+  if (status === "passed") {
+    const text = label
+      ? label.replace(/^PASSED\b/, t("PASSED", "通过"))
+      : t("Tests Passed", "测试通过");
+    return { text, cls: "passed" };
+  }
+  if (status === "failed") {
+    const text = label
+      ? label.replace(/^FAILED\b/, t("FAILED", "失败"))
+      : t("Tests Failed", "测试失败");
+    return { text, cls: "failed" };
+  }
   return { text: label || t("No Tests", "无测试"), cls: "none" };
 }
 

@@ -135,7 +135,7 @@ function ProposalStrip({
                 <span class="dna-kind-pill mono" data-kind={prop.kind}>
                   DNA
                 </span>
-                <span class="dna-proposal-title">{prop.title}</span>
+                <span class="dna-proposal-title">{proposalTitle(prop.title)}</span>
                 <span class="dna-hit mono">{prop.evidence_count}×</span>
               </button>
               <div class="dna-proposal-actions">
@@ -167,6 +167,12 @@ function ProposalStrip({
       </div>
     </Show>
   );
+}
+
+function proposalTitle(title: string): string {
+  const match = title.match(/^Auto-allow `(.+)`$/);
+  if (!match) return title;
+  return t(`Auto-allow \`${match[1]}\``, `自动放行 \`${match[1]}\``);
 }
 
 export function FocusDeck() {

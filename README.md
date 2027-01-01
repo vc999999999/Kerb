@@ -4,7 +4,7 @@
 
 ## 核心机制
 
-- **极简 2 栏状态机布局**：左侧按 `01 // NEED DECISION`（`blocked` / `failed`）、`02 // RUNNING (MUTED)`（`queued` / `running` / `reviewing`）、`03 // READY TO ACCEPT`（`done`）与可折叠 `04 // ARCHIVE` 分组，底部常驻非阻塞主控入口 `COORDINATOR`。
+- **零列表 · 零过程 · 零历史的注意力舞台（Focus Deck）**：主屏同一时刻只聚焦一张注意力卡——拍板卡（`blocked` / `failed`）、方向确认卡（`/plan` 待确认）或验收卡（`done`），处理完即退场；运行中的任务不进队列，只在顶部胶囊计数与 `W` 唤出的 Who 浮层中可见，按需展开一张只读运行卡。
 - **克制的注意力纪律**：仅在 `blocked` / `failed` 且任务未静音时发送应用内 Toast（同屏最多 2 条）与后台系统原生通知；`done` 与 `running` 严禁弹窗打扰；聚焦任务时自动清除未读告警（Auto-Ack）。
 - **状态与执行解耦**：SQLite `append-only` 事件流作为唯一事实源，配合 `tasks` / `checkpoints` / `review_comments` 物化投影；支持重启崩溃恢复（`crash_recovered`）与单实例 Live 数据库文件锁（Unix）。
 - **1:1 Git Worktree 与安全回收**：默认独立 Worktree 隔离执行，支持 Shadow Git Tree Checkpoint（不污染 `git log` 与 `.git/index`）、临时索引实时 Diff、行内批注打回与 5 条件安全合并回收。
@@ -75,7 +75,7 @@
 | 非阻塞 Coordinator 规则快路径 | 已实现并验证 | 支持 `/status` 查进度、多行/分号批量并发派发、模板前缀（`/brief` `/data` `/bug` `/feat` `/refactor` `/test`）。 |
 | 可选只读 LLM `/plan` 规划器 | 实验性 · 平台受限 | 仅支持 `claude_code` / `codex`，15s 超时（Unix 进程组强杀）后自动降级为确定性规则拆解；可通过 `KERB_DISABLE_LLM_PLANNER=1` 关闭。 |
 | 关键跃迁 3 句摘要器 | 已实现并验证 | 当前为确定性摘要与错误提取（≤3 句 / ≤120 字），未接入独立在线摘要模型。 |
-| SQLite 版本迁移与备份 | 已实现并验证 | 基于 `PRAGMA user_version` 原子迁移（当前 v6，含 FTS5 个人记忆 `search_id` 映射与 `project_sql_guards` 项目级 SQL 守卫），升级前自动生成 `*.bak-v<N>` 备份。 |
+| SQLite 版本迁移与备份 | 已实现并验证 | 基于 `PRAGMA user_version` 原子迁移（当前 v10，含 FTS5 个人记忆 `search_id` 映射、`project_sql_guards` 项目级 SQL 守卫、Harness DNA 与 Autopilot 派发实例），升级前自动生成 `*.bak-v<N>` 备份。 |
 | >64KB 大日志外置与冷数据压缩 | 已实现并验证 | 超大 payload 自动落盘至 `KERB_BLOBS_DIR` 并记录 `blob_offloaded`；支持压缩 30 天前已合并/归档任务的工具明细。 |
 | CI 自动化验证 | 已实现并验证 | `.github/workflows/ci.yml` 在 `macos-latest` 上执行 `pnpm build`、`cargo fmt`、`cargo clippy -D warnings`、`cargo build --bins`、`cargo test` 与 Playwright Chromium UI E2E。 |
 | Linux / Windows 支持 | 暂未支持 · 非目标 | 目前仅在 macOS 完整验证；Windows 暂未实现单实例锁、进程组信号回收与 `sandbox-exec`。 |
@@ -144,35 +144,34 @@ pnpm test:e2e
 
 ```text
 .
-├── src/                    # SolidJS + TypeScript 前端（2 栏控制台、Diff 抽屉、弹窗、Store）
+├── src/                    # SolidJS + TypeScript 前端（Focus Deck、AmbientPill、Who 浮层、Diff 抽屉、Store）
 ├── src-tauri/
 │   ├── src/
-│   │   ├── adapters/       # AgentAdapter trait、opencode_acp、claude_code、codex、process、runtime
+│   │   ├── adapters/       # AgentAdapter trait、opencode_acp、claude_code、codex、cursor、pi_cli、process、runtime
 │   │   ├── attention/      # 注意力路由与 Toast 纪律过滤
 │   │   ├── commands/       # Tauri IPC 薄封装层（Live/Demo 门禁）
 │   │   ├── coordinator/    # 非阻塞主控调度、任务模板、确定性摘要器
 │   │   ├── event_hub/      # 广播总线与后台系统原生通知
+│   │   ├── harness/        # Harness DNA 路由策略、Lead 控制桥、验证门禁
 │   │   ├── protocol/       # 核心协议类型与 UUIDv7
 │   │   ├── quota/          # 磁盘/超时/连续报错熔断与缓存清理
 │   │   ├── security/       # Vault Guard 与缓存/sandbox-exec 封装
 │   │   ├── store/          # SQLite WAL EventStore、迁移、Blob 外置与 Demo 种子
-│   │   └── worktree/       # Git Worktree 生命周期、Shadow Checkpoint、5 条件回收
+│   │   ├── worktree/       # Git Worktree 生命周期、Shadow Checkpoint、5 条件回收
+│   │   └── bin/kerb_ctl.rs # 驱动 Lead Control Bridge 的零依赖 CLI
 │   ├── examples/ui_bridge.rs   # UI E2E 用的无监听 IPC 桥接器
 │   └── tests/              # mock_cli_matrix.rs 与 runtime_faults.rs 集成/故障测试
 ├── tests/ui_e2e.py         # Playwright 端到端 UI + Rust IPC 测试
 ├── integrations/           # 第三方 Agent 宿主的接入插件
-├── docs/                   # 产品与设计文档
+├── docs/                   # 产品设计（PRD）与交互设计（UI_DESIGN）
 ├── .github/                # CI 工作流、Issue 与 PR 模板
 └── CONTRIBUTING.md · SECURITY.md · LICENSE
 ```
 
 ## 相关文档
 
-- [`docs/PRD.md`](docs/PRD.md) — 产品定位、状态机、注意力纪律与核心设计
-- [`docs/DEV_ROADMAP_V2.md`](docs/DEV_ROADMAP_V2.md) — M4–M7 演进路线与协议规范
-- [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md) — 界面视觉与交互设计规范
-- [`docs/ade.md`](docs/ade.md) — 初版设计总结
-- [`docs/INTERACTION_REDESIGN_BLACKBOX.md`](docs/INTERACTION_REDESIGN_BLACKBOX.md) — 单卡交互重设计
+- [`docs/PRD.md`](docs/PRD.md) — 产品定位、状态机、注意力纪律、配额与技术架构
+- [`docs/UI_DESIGN.md`](docs/UI_DESIGN.md) — Focus Deck 交互模型、注意力卡、键盘闭环与渲染纪律
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 本地验证命令与提交约定
 - [`SECURITY.md`](SECURITY.md) — 漏洞上报方式
 

@@ -5,6 +5,8 @@ src-tauri/gen/schemas/
 .pnpm-store/
 # Internal research notes on comparable projects; kept locally, never published.
 refs/
+# Local audit runs (score + evidence logs); kept locally, never published.
+audit-reports/
 *.db
 *.db-wal
 *.db-shm

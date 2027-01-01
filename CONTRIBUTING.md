@@ -42,6 +42,7 @@ pnpm test:e2e
 
 - `dist/`、`src-tauri/target/`、`node_modules/`（已在 `.gitignore`）
 - `refs/`：内部参考笔记，不进公开仓库
+- `audit-reports/`：本地审计产物（评分与证据日志），不进公开仓库
 - 任何凭证、真实 API Key、含个人路径的日志
 
 ## 目录

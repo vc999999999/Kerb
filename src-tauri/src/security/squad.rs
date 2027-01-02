@@ -75,7 +75,7 @@ fn control(role: &str, argv: &[String]) -> bool {
     match role {
         "lead" => matches!(
             verb.as_str(),
-            "status" | "plan" | "spawn" | "wait" | "steer" | "diff" | "debrief" | "dna"
+            "status" | "plan" | "spawn" | "wait" | "steer" | "diff" | "dna"
         ),
         "reviewer" => verb == "diff" && !rest.is_empty(),
         _ => false,
@@ -228,6 +228,7 @@ mod tests {
                 "kerb-ctl diff x\nrm y",
                 "kerb-ctl diff x | tee y",
                 "./kerb-ctl diff x",
+                "kerb-ctl debrief x",
                 "bash -c 'cat x && touch y'",
             ] {
                 assert!(!allowed_command(role, cmd), "{cmd}");

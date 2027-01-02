@@ -252,10 +252,8 @@ mod imp {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut rx = hub.subscribe();
         let mut targets: HashSet<String> = task_ids.iter().cloned().collect();
-        let mut projects = HashSet::new();
         for id in task_ids {
             let task = store.get_task(id).map_err(|e| e.to_string())?;
-            projects.insert(task.project_id);
             targets.extend(task.parent_task_id);
         }
         let mut until = deadline;
@@ -296,9 +294,11 @@ mod imp {
                 tokio::time::timeout_at(until.min(now + Duration::from_secs(2)), rx.recv()).await
             {
                 let e = env.event;
+                // Only input addressed to the Lead or one of its children is an
+                // instruction. Task-less user events (a status query, an unrelated
+                // dispatch) belong to the project, not to this squad.
                 if e.source == EventSource::User
-                    && projects.contains(&e.project_id)
-                    && e.task_id.as_ref().is_none_or(|id| targets.contains(id))
+                    && e.task_id.as_ref().is_some_and(|id| targets.contains(id))
                     && matches!(
                         e.kind,
                         EventKind::Message

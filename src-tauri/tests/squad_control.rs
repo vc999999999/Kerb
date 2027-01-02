@@ -1,6 +1,6 @@
 #![cfg(unix)]
 use kerb_lib::{
-    adapters::runtime::RuntimeManager,
+    adapters::{opencode_acp::AcpSpawnConfig, runtime::RuntimeManager},
     coordinator::{self, classify_and_split_input, squad, CoordinatorAction, CoordinatorReply},
     event_hub::EventHub,
     harness::{dna, lead_bridge::start_lead_bridge, verify_gate},
@@ -183,6 +183,82 @@ async fn socket_guards_approval_overlap_duplicate_human_interrupt_and_stop() {
             .is_err());
         assert_eq!(store.get_task(id).unwrap().state, TaskState::Failed);
     }
+}
+
+/// A status query or an unrelated dispatch in the same project is not an
+/// instruction to this squad. Only input addressed to the Lead or one of its
+/// children may wake its wait, and it must carry that input's text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_wakes_only_for_addressed_human_input() {
+    let store = Arc::new(EventStore::demo().unwrap());
+    let hub = Arc::new(EventHub::new(64));
+    let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
+    let sock = PathBuf::from(format!("/tmp/kerb-{}.sock", new_id()));
+    let _bridge =
+        start_lead_bridge(store.clone(), hub.clone(), runtime.clone(), sock.clone()).unwrap();
+    let pid = store.list_projects().unwrap().remove(0).id;
+    let lead = dispatch(&store, &hub, &runtime, &pid).await;
+    assert_eq!(
+        send(
+            &sock,
+            json!({"cmd":"plan","parent_task_id":lead.id,"items":[
+                {"title":"A","prompt":"fix","scope_hint":"src"}]})
+        )["ok"],
+        true
+    );
+    let plan = pending(&store, &lead.id);
+    squad::confirm(&store, &hub, &runtime, &pid, &lead.id, &plan.items).unwrap();
+    // What the composer does for every coordinator message in this project.
+    let status_query = || {
+        coordinator::handle_coordinator_chat::<fn(&Task, usize) -> Option<AcpSpawnConfig>>(
+            &store, &hub, &runtime, &pid, "/status", None,
+        )
+        .unwrap();
+    };
+    let wait = |secs: u64| {
+        let sock = sock.clone();
+        let id = lead.id.clone();
+        tokio::task::spawn_blocking(move || {
+            send(
+                &sock,
+                json!({"cmd":"wait","task_ids":[id],"timeout_secs":secs}),
+            )
+        })
+    };
+
+    let chatter = wait(1);
+    while !chatter.is_finished() {
+        status_query();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let out = chatter.await.unwrap();
+    assert_eq!(out["data"]["timed_out"], true, "{out}");
+    assert_eq!(out["data"]["interrupted_by_human"], false, "{out}");
+
+    let addressed = wait(5);
+    while !addressed.is_finished() {
+        status_query();
+        coordinator::append_and_broadcast(
+            &store,
+            &hub,
+            NewEvent {
+                task_id: Some(lead.id.clone()),
+                project_id: pid.clone(),
+                source: EventSource::User,
+                kind: EventKind::Message,
+                payload: json!({"text":"暂停，先别派 B"}),
+            },
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let out = addressed.await.unwrap();
+    assert_eq!(out["data"]["interrupted_by_human"], true, "{out}");
+    assert_eq!(out["data"]["timed_out"], false, "{out}");
+    assert_eq!(
+        out["data"]["human_input"]["text"], "暂停，先别派 B",
+        "{out}"
+    );
 }
 
 struct Temp(PathBuf);

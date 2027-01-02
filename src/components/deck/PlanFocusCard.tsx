@@ -10,6 +10,7 @@ import {
   showActionError,
   togglePlanEditing,
 } from "../../store/appStore";
+import type { PlanDraft } from "../../store/state";
 import type { PlanPreviewPayload } from "../../types/protocol";
 import { AgentIcon, agentDisplayName } from "../ui/AgentIcon";
 import { LaunchButton, type LaunchState } from "../ui/LaunchButton";
@@ -24,43 +25,36 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
     if (resetTimer !== undefined) window.clearTimeout(resetTimer);
   });
 
-  const draft = () => appStore.planDraft;
+  const session = () => appStore.planSessions.find((s) => s.plan.plan_id === props.plan.plan_id);
+  const draft = () => session()?.draft;
+  const lead = () => appStore.tasks.find((task) =>
+    task.id === props.plan.plan_id && task.squad_role === "lead" && task.parent_task_id == null,
+  );
   const items = () => draft()?.items ?? props.plan.items;
   const selectedIds = () => draft()?.selectedIds ?? props.plan.items.map((it) => it.id);
   const editing = () => Boolean(draft()?.editing);
   const chosenCount = () =>
     items().filter((it) => selectedIds().includes(it.id)).length;
 
-  const toggleItem = (id: string) => {
-    setAppStore(
-      produce((st) => {
-        if (!st.planDraft) return;
-        const idx = st.planDraft.selectedIds.indexOf(id);
-        if (idx === -1) st.planDraft.selectedIds.push(id);
-        else st.planDraft.selectedIds.splice(idx, 1);
-      }),
-    );
+  const editDraft = (change: (value: PlanDraft) => void) => {
+    setAppStore("planSessions", (s) => s.plan.plan_id === props.plan.plan_id, "draft", produce(change));
   };
 
-  const updateTitle = (id: string, title: string) => {
-    setAppStore(
-      produce((st) => {
-        if (!st.planDraft) return;
-        const target = st.planDraft.items.find((it) => it.id === id);
-        if (target) target.title = title;
-      }),
-    );
-  };
+  const toggleItem = (id: string) => editDraft((value) => {
+    const idx = value.selectedIds.indexOf(id);
+    if (idx === -1) value.selectedIds.push(id);
+    else value.selectedIds.splice(idx, 1);
+  });
 
-  const removeItem = (id: string) => {
-    setAppStore(
-      produce((st) => {
-        if (!st.planDraft) return;
-        st.planDraft.items = st.planDraft.items.filter((it) => it.id !== id);
-        st.planDraft.selectedIds = st.planDraft.selectedIds.filter((x) => x !== id);
-      }),
-    );
-  };
+  const updateTitle = (id: string, title: string) => editDraft((value) => {
+    const target = value.items.find((it) => it.id === id);
+    if (target) target.title = title;
+  });
+
+  const removeItem = (id: string) => editDraft((value) => {
+    value.items = value.items.filter((it) => it.id !== id);
+    value.selectedIds = value.selectedIds.filter((x) => x !== id);
+  });
 
   const handleConfirm = async () => {
     if (busy() || chosenCount() === 0) return;
@@ -85,6 +79,9 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
         <span class="focus-tag plan">
           <span class="pill-dot plan" />
           <span>{t("PLAN", "计划")}</span>
+          <Show when={lead()}>
+            {(task) => <span>· {agentDisplayName(task().adapter_kind)} {t("Lead", "带队")}</span>}
+          </Show>
         </span>
         <span class="focus-meta-right">
           <span>{projectName(props.projectId)}</span>
@@ -166,11 +163,8 @@ export function PlanFocusCard(props: { projectId: string; plan: PlanPreviewPaylo
             size="sm"
             state={launchState()}
             squadCount={chosenCount()}
-            label={t(`Launch (${chosenCount()})`, `启动 (${chosenCount()})`)}
-            loadingLabels={[
-              t("Spawning squad…", "正在启动小队…"),
-              t("Starting tasks…", "正在启动任务…"),
-            ]}
+            label={lead() ? t("Confirm plan", "确认计划") : t(`Launch (${chosenCount()})`, `启动 (${chosenCount()})`)}
+            loadingLabels={[t("Confirming plan…", "正在确认计划…")]}
             doneLabel={t("Launched", "已启动")}
             kbd="Y"
             disabled={chosenCount() === 0}

@@ -4,7 +4,8 @@ import { appStore, setAppStore } from "./state";
 import type { GlobalSettings } from "../types/protocol";
 import { errorMessage } from "../utils/errors";
 import { refreshAllRuntimeStatuses } from "./projects";
-import { allCapsules, attentionCapsules, expandedCapsule, type CapsuleItem } from "./selectors";
+import { allCapsules, attentionCapsules, expandedCapsule, hasTaskCard, type CapsuleItem } from "./selectors";
+import { syncLeadPlan } from "./planSessions";
 import { ensureTaskDetail, upsertTask } from "./taskEvents";
 
 export { appStore, setAppStore } from "./state";
@@ -13,6 +14,7 @@ export * from "./plans";
 export * from "./projects";
 export * from "./review";
 export {
+  activePlanSession,
   allCapsules,
   attentionCapsules,
   decisionTasks,
@@ -20,7 +22,7 @@ export {
   getLatestAcceptance,
   getLatestConflictFiles,
   getUnresolvedDecision,
-  pendingPlan,
+  pendingPlans,
   projectTaskCounts,
   readyTasks,
   runningTasks,
@@ -114,6 +116,7 @@ export function syncAttentionFocus(): void {
 }
 
 export function toggleExpandCard(cardId: string): void {
+  if (!allCapsules().some((item) => item.id === cardId)) return;
   if (appStore.whoOpen && appStore.expandedCardId === cardId) {
     closeWho();
     return;
@@ -163,8 +166,8 @@ export function cycleExpandedCard(delta: 1 | -1): void {
 
 export async function focusTaskCard(taskId: string): Promise<void> {
   const existing = appStore.tasks.find((t) => t.id === taskId);
+  if (!existing || !hasTaskCard(existing)) return;
   if (
-    existing &&
     appStore.activeProjectId !== "all" &&
     appStore.activeProjectId !== existing.project_id
   ) {
@@ -210,10 +213,14 @@ export async function bootstrapApp(): Promise<void> {
         draft.globalSettings = boot.global_settings;
         draft.tasks = boot.tasks;
         draft.coordinatorEvents = boot.coordinator_events;
+        draft.planSessions = [];
         draft.loading = false;
       }),
     );
 
+    for (const task of boot.tasks) {
+      if (task.squad_phase === "plan_pending") syncLeadPlan(task);
+    }
     applyTheme(boot.mode === "demo" ? "paper" : loadInitialTheme());
     await refreshAllRuntimeStatuses();
 

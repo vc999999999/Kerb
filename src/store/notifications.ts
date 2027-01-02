@@ -1,6 +1,7 @@
 import { produce } from "solid-js/store";
 import type { ToastAlert } from "../types/protocol";
 import { errorMessage } from "../utils/errors";
+import { hasTaskCard } from "./selectors";
 import { appStore, setAppStore } from "./state";
 
 const toastTimers = new Map<string, number>();
@@ -26,6 +27,10 @@ function scheduleToastRemoval(toastId: string): void {
 }
 
 export function pushToast(alert: ToastAlert): void {
+  // Some broadcasts have no task snapshot. Never promote an unknown or child
+  // ID to a notification (and a clickable focus target) via the toast alone.
+  const task = appStore.tasks.find((item) => item.id === alert.task_id);
+  if (!task || !hasTaskCard(task) || task.muted) return;
   setAppStore(
     produce((draft) => {
       draft.toasts.push({ ...alert, paused: false });

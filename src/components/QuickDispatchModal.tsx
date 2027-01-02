@@ -106,6 +106,7 @@ export function QuickDispatchModal() {
     () => dispatchProject()?.id,
     () => appStore.quickDispatchOpen,
   );
+  const isSquad = () => pool().length > 1;
   const matchedRouteAdapter = createMemo(() => preferredAdapter(text()));
   const effectiveAdapter = () => {
     const pid = dispatchProject()?.id;
@@ -144,30 +145,26 @@ export function QuickDispatchModal() {
     setSlashOpen(false);
     try {
       const message = buildDispatchMessage(trimmed, appStore.homeTemplate, appStore.homePlanMode);
+      // The selection is ordered: Lead/reviewer first, then the engineers.
       const reply = await harnessApi.dispatchSquad(proj.id, message, pool());
       if (reply.kind === "plan") {
         const { plan } = reply;
         if (!plan.items.length) throw new Error("Plan is empty. Please refine your request.");
         setActivePlan(proj.id, plan);
-        setText("");
-        setAppStore("homeTemplate", null);
-        setAppStore("homePlanMode", false);
-        setDispatchState("done");
-        clearCloseTimer();
-        closeTimer = window.setTimeout(() => closeQuickDispatch(), 360);
       } else if (reply.kind === "tasks") {
         if (!reply.tasks.length) throw new Error("No tasks were created.");
         for (const task of reply.tasks) upsertTask(task);
-        setText("");
-        setAppStore("homeTemplate", null);
-        setDispatchState("done");
-        clearCloseTimer();
-        closeTimer = window.setTimeout(() => closeQuickDispatch(), 360);
       } else {
         setText("");
         setInlineNotice(reply.text);
         setDispatchState("idle");
+        return;
       }
+      setText("");
+      setAppStore({ homeTemplate: null, homePlanMode: false });
+      setDispatchState("done");
+      clearCloseTimer();
+      closeTimer = window.setTimeout(() => closeQuickDispatch(), 360);
     } catch (err) {
       setDispatchState("idle");
       setInlineErr(errorMessage(err));
@@ -177,8 +174,9 @@ export function QuickDispatchModal() {
   };
 
   const idleButtonLabel = () => {
+    if (isSquad()) return t("Dispatch Squad", "派发小队");
     if (appStore.homePlanMode) return t("Generate Plan", "生成计划");
-    return pool().length >= 2 ? t("Dispatch Squad", "派发小队") : t("Run", "运行");
+    return t("Run", "运行");
   };
 
   return (
@@ -247,11 +245,8 @@ export function QuickDispatchModal() {
             placeholder={
               disabledNew()
                 ? t("Add a local folder or Git repo first", "请先添加本地目录或 Git 仓库")
-                : appStore.homePlanMode
-                  ? t(
-                      "Describe a goal to split into parallel tasks…",
-                      "描述目标，自动拆分为并行任务…",
-                    )
+                : isSquad() || appStore.homePlanMode
+                  ? t("Describe the goal for a plan you can review…", "描述目标，先确认计划再执行…")
                   : t(
                       "Describe a task to run… (type / for templates, @repo to route)",
                       "输入任务描述…（输入 / 选模板，@repo 指定仓库）",
@@ -346,14 +341,16 @@ export function QuickDispatchModal() {
                 )}
               </Show>
 
-              <span class="dispatch-agent-pill" title="Active Agent CLI">
-                <AgentIcon kind={effectiveAdapter()} size={12.5} />
-                <span>
-                  {matchedRouteAdapter()
-                    ? `${t("Auto", "自动")} · ${agentDisplayName(effectiveAdapter())}`
-                    : agentDisplayName(effectiveAdapter())}
+              <Show when={!isSquad()}>
+                <span class="dispatch-agent-pill" title="Active Agent CLI">
+                  <AgentIcon kind={effectiveAdapter()} size={12.5} />
+                  <span>
+                    {matchedRouteAdapter()
+                      ? `${t("Auto", "自动")} · ${agentDisplayName(effectiveAdapter())}`
+                      : agentDisplayName(effectiveAdapter())}
+                  </span>
                 </span>
-              </span>
+              </Show>
 
               <button
                 type="button"
@@ -381,13 +378,10 @@ export function QuickDispatchModal() {
 
               <button
                 type="button"
-                class={`ai-composer-chip ${appStore.homePlanMode ? "active" : ""}`}
-                disabled={disabledNew()}
+                class={`ai-composer-chip ${isSquad() || appStore.homePlanMode ? "active" : ""}`}
+                disabled={disabledNew() || isSquad()}
                 onClick={() => setAppStore("homePlanMode", (v) => !v)}
-                title={t(
-                  "Split into a reviewable plan before running",
-                  "执行前先拆分为可审核的计划",
-                )}
+                title={t("Review the plan before work starts", "开工前先确认计划")}
               >
                 <span class="chip-led" aria-hidden="true" />
                 <PhIcon name="git-branch" size={13} class="ph-anim-nudge" />
@@ -402,18 +396,13 @@ export function QuickDispatchModal() {
               squadCount={pool().length}
               label={idleButtonLabel()}
               loadingLabels={
-                appStore.homePlanMode
-                  ? [
-                      t("Drafting plan…", "正在拟定计划…"),
-                      t("Splitting subtasks…", "拆分并行子任务…"),
-                    ]
-                  : pool().length >= 2
-                    ? [t("Assembling squad…", "集结小队…"), t("Assigning slots…", "分配槽位…")]
+                isSquad()
+                  ? [t("Starting Lead…", "正在启动带队 Agent…")]
+                  : appStore.homePlanMode
+                    ? [t("Drafting plan…", "正在拟定计划…")]
                     : [t("Booting agent…", "唤醒 Agent…"), t("Preparing slot…", "准备槽位…")]
               }
-              doneLabel={
-                appStore.homePlanMode ? t("Plan Ready", "计划已生成") : t("Dispatched", "已派发")
-              }
+              doneLabel={t("Dispatched", "已派发")}
               disabled={disabledNew() || !text().trim()}
               onClick={() => void handleDispatch()}
             />

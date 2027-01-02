@@ -5,7 +5,7 @@ use crate::protocol::{new_id, BlockedKind, EventKind, HarnessEvent, Task, ToastA
 /// may emit a Toast alert. `done`, `running`, tool batches, and checkpoints stay silent.
 pub fn evaluate_toast(event: &HarnessEvent, task: Option<&Task>) -> Option<ToastAlert> {
     let task = task?;
-    if task.muted {
+    if task.muted || task.parent_task_id.is_some() {
         return None;
     }
 
@@ -73,6 +73,10 @@ mod tests {
             branch_name: "kerb/sample".to_string(),
             adapter_kind: "opencode".to_string(),
             task_template: None,
+            parent_task_id: None,
+            squad_role: None,
+            base_ref: None,
+            squad_phase: None,
             session_id: None,
             last_error_summary: None,
             quota_disk_limit_bytes: 1024 * 1024 * 1024,
@@ -96,6 +100,16 @@ mod tests {
             source: EventSource::Harness,
             kind,
             payload,
+        }
+    }
+
+    #[test]
+    fn squad_children_stay_silent_even_when_unmuted() {
+        let mut child = sample_task(false);
+        child.parent_task_id = Some(new_id());
+        for kind in [EventKind::DecisionRequired, EventKind::Error] {
+            let event = sample_event(&child.id, kind, json!({}));
+            assert!(evaluate_toast(&event, Some(&child)).is_none());
         }
     }
 

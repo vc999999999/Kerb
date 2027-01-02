@@ -12,7 +12,7 @@ use crate::{
     harness::dna,
     protocol::{new_id, truncate_chars, EventKind, EventSource, NewEvent, Task},
     quota::{self, QuotaBreach, QuotaLimits, QuotaTracker},
-    security::vault_guard,
+    security::{squad, vault_guard},
     store::EventStore,
     worktree,
 };
@@ -43,7 +43,9 @@ pub(super) fn capture_checkpoint(
     label: &str,
     anchor: SessionAnchor,
 ) {
-    if !worktree::is_real_worktree(&cwd.to_string_lossy()) {
+    if squad::read_only(task.squad_role.as_deref())
+        || !worktree::is_real_worktree(&cwd.to_string_lossy())
+    {
         return;
     }
     let existing = store.list_checkpoints(&task.id).unwrap_or_default();
@@ -125,6 +127,9 @@ pub(super) fn spawn_cli(
     failure_title: &str,
 ) -> Result<ManagedChild, String> {
     let mut cmd = process::adapter_command(spawn, stdin);
+    if squad::read_only(task.squad_role.as_deref()) {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_PAGER", "cat");
+    }
     ManagedChild::spawn(&mut cmd).map_err(|err| {
         let msg = format!("{failure_title} ({}): {err}", spawn.program.display());
         emit_event(
@@ -336,6 +341,9 @@ pub(super) fn evaluate_live_permission(
     wants_escalation: bool,
     can_accept: bool,
 ) -> LivePermissionVerdict {
+    if risk.is_some_and(vault_guard::VaultRisk::is_squad_denial) {
+        return LivePermissionVerdict::AutoDeny;
+    }
     if let Some(pat) = risk.and_then(vault_guard::VaultRisk::dna_deny_pattern) {
         dna::increment_rule_hit(store, &task.project_id, "guard_deny", pat);
         emit_event(
@@ -492,6 +500,15 @@ impl StreamActions<'_> {
 
     /// Returns `Some(risk)` when execution must be aborted by Vault Guard.
     pub fn handle_tool_start(&mut self, start: StreamToolStart) -> Option<vault_guard::VaultRisk> {
+        if let Some(denial) = vault_guard::inspect_squad(
+            self.task,
+            &start.name,
+            start.command.as_deref(),
+            &start.paths,
+            self.cwd,
+        ) {
+            return Some(denial);
+        }
         if !self.bypass_guard {
             if let Some(risk) = self.custom_vault.inspect(
                 &start.name,
@@ -585,7 +602,7 @@ pub(super) fn run_tool_paths(val: &Value, keys: &[&str]) -> Vec<String> {
 pub(super) async fn run_stream_turn<F>(
     spec: StreamRunSpec,
     task: Task,
-    spawn: AcpSpawnConfig,
+    mut spawn: AcpSpawnConfig,
     store: Arc<EventStore>,
     hub: Arc<EventHub>,
     vault_approvals: Arc<vault_guard::VaultApprovals>,
@@ -598,6 +615,16 @@ pub(super) async fn run_stream_turn<F>(
 where
     F: FnMut(&Value, &mut StreamActions<'_>) -> StreamLineResult,
 {
+    let mut control = if task.squad_role.is_some() {
+        if !matches!(spec.batch, ToolBatch::Claude) {
+            return Err("此适配器无法强制执行小队权限".into());
+        }
+        Some(super::claude_code::SquadControl::prepare(
+            &mut spawn, &task,
+        )?)
+    } else {
+        None
+    };
     capture_checkpoint(
         &store,
         &hub,
@@ -608,7 +635,15 @@ where
     );
 
     let mut quota = quota_tracker(&task, &spawn.cwd);
-    let mut child = spawn_cli(&store, &hub, &task, &spawn, Stdio::null(), spec.spawn_error)?;
+    let stdin = if control.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    if cancel_rx.try_recv().is_ok() {
+        return Ok(TurnOutcome::default());
+    }
+    let mut child = spawn_cli(&store, &hub, &task, &spawn, stdin, spec.spawn_error)?;
     let stdout = child
         .stdout
         .take()
@@ -621,10 +656,13 @@ where
 
     let mut lines = BufReader::new(stdout).lines();
     let custom_vault = vault_guard::GuardRules::load(&store, &task.project_id)?;
-    let bypass_guard = store
-        .get_global_settings()
-        .permission_policy
-        .eq_ignore_ascii_case("bypass");
+    let policy = store.get_global_settings().permission_policy;
+    let bypass_guard = policy.eq_ignore_ascii_case("bypass");
+    if let Some(control) = &control {
+        control
+            .initialize(child.stdin.as_mut().ok_or("Claude 缺少 stdin")?)
+            .await?;
+    }
     let mut finished_tools: Vec<Value> = Vec::new();
     let mut in_flight: HashMap<String, InFlightTool> = HashMap::new();
     let mut state = StreamState::default();
@@ -660,6 +698,10 @@ where
             }
             _ = monitor_tick.tick() => {
                 tick_count += 1;
+                if tick_count >= 30 && control.as_ref().is_some_and(|c| c.initializing()) {
+                    let _ = child.kill().await;
+                    return Err("Claude 未在 15 秒内确认小队权限通道".into());
+                }
                 if let Some(b) = quota.check_timeout() {
                     error_breach = Some(b);
                     let _ = child.kill().await;
@@ -728,6 +770,18 @@ where
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        if let Some(control) = control.as_mut() {
+            control
+                .handle(
+                    &msg,
+                    &mut child.stdin,
+                    &task,
+                    &custom_vault,
+                    &spawn.cwd,
+                    &policy,
+                )
+                .await?;
+        }
 
         let mut actions = StreamActions {
             store: &store,

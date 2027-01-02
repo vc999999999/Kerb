@@ -16,7 +16,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
-      KERB_DISABLE_LLM_PLANNER: "1"
+      KERB_DISABLE_BRAIN: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,3 +58,4 @@ jobs:
           python3 -m pip install -r tests/requirements.txt
           python3 -m playwright install --only-shell chromium
           pnpm test:e2e
+          python3 tests/squad_ui.py

@@ -10,7 +10,7 @@ const V003_COLD_INDEX: &str = include_str!("v003_cold_archive_index.sql");
 const V004_GRANTS: &str = include_str!("v004_protocol_v2_grants.sql");
 const V005_MEMORIES: &str = include_str!("v005_memories.sql");
 
-pub const LATEST_SCHEMA_VERSION: i64 = 10;
+pub const LATEST_SCHEMA_VERSION: i64 = 11;
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     let sql = format!("PRAGMA table_info({table});");
@@ -178,6 +178,29 @@ pub fn run_migrations_with_backup(
     if version < 10 {
         tx.execute_batch(include_str!("v010_dispatch_instances.sql"))?;
         version = 10;
+        tx.pragma_update(None, "user_version", version)?;
+    }
+
+    if version < 11 {
+        ensure_column(&tx, "tasks", "parent_task_id", "TEXT")?;
+        ensure_column(
+            &tx,
+            "tasks",
+            "squad_role",
+            "TEXT CHECK (squad_role IN ('lead', 'engineer', 'reviewer'))",
+        )?;
+        ensure_column(&tx, "tasks", "base_ref", "TEXT")?;
+        ensure_column(
+            &tx,
+            "tasks",
+            "squad_phase",
+            "TEXT CHECK (squad_phase IN ('scouting', 'plan_pending', 'executing',
+                                         'reviewing', 'ready', 'stopped'))",
+        )?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_parent_task_id ON tasks(parent_task_id);",
+        )?;
+        version = 11;
         tx.pragma_update(None, "user_version", version)?;
     }
     tx.commit()?;

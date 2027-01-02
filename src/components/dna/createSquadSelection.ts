@@ -7,7 +7,7 @@ import {
 } from "../../api/harness";
 import { appStore } from "../../store/appStore";
 import type { AdapterKind, HarnessRule } from "../../types/protocol";
-import { availableAdaptersForProject } from "./SquadAgentPicker";
+import { availableAdaptersForProject, supportsSquad } from "./SquadAgentPicker";
 
 export function createSquadSelection(
   projectId: Accessor<string | undefined>,
@@ -30,6 +30,7 @@ export function createSquadSelection(
     setPool((current) => {
       const selected = selectionChanged ? loadSquadPool(id) : current;
       const kept = selected.filter((adapter) => available.includes(adapter));
+      if (kept.length > 1 && !kept.every(supportsSquad)) return [kept[0]];
       return kept.length ? kept : [available[0]];
     });
   });

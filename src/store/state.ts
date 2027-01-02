@@ -16,10 +16,16 @@ interface ToastItem extends ToastAlert {
   paused: boolean;
 }
 
-interface PlanDraftState {
+export interface PlanDraft {
   items: PlanTaskItem[];
   selectedIds: string[];
   editing: boolean;
+}
+
+interface PlanSession {
+  projectId: string;
+  plan: PlanPreviewPayload;
+  draft: PlanDraft;
 }
 
 interface AppStoreState {
@@ -50,13 +56,9 @@ interface AppStoreState {
   ambientPopover: null | "repo" | "demo" | "policy";
   expandedCardId: string | null;
   whoOpen: boolean;
-  planDraft: PlanDraftState | null;
+  planSessions: PlanSession[];
   homeTemplate: string | null;
   homePlanMode: boolean;
-  activePlanSession: {
-    projectId: string;
-    plan: PlanPreviewPayload;
-  } | null;
   queuedFollowUps: Record<string, string>;
   repoModalOpen: boolean;
   settingsModalOpen: boolean;
@@ -96,10 +98,9 @@ export const [appStore, setAppStore] = createStore<AppStoreState>({
   ambientPopover: null,
   expandedCardId: null,
   whoOpen: false,
-  planDraft: null,
+  planSessions: [],
   homeTemplate: null,
   homePlanMode: false,
-  activePlanSession: null,
   queuedFollowUps: {},
   repoModalOpen: false,
   settingsModalOpen: false,

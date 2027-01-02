@@ -383,6 +383,9 @@ pub async fn run_acp_turn_with_vault_and_gate(
     verify_rework_remaining: u8,
     verify_rework_round: u8,
 ) -> Result<crate::adapters::TurnOutcome, String> {
+    if task.squad_role.is_some() {
+        return Err("OpenCode ACP 无法强制执行小队权限".into());
+    }
     // Capture pre-turn Shadow Checkpoint without polluting git log
     let pre_label = if task.state == crate::protocol::TaskState::Reviewing {
         "打回重改前"

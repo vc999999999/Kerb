@@ -12,7 +12,6 @@ import {
   MERGE_SECRET_MARKER,
   openDiffDrawer,
   projectById,
-  sendMessageToTask,
   setAppStore,
   showActionError,
 } from "../../store/appStore";
@@ -223,30 +222,6 @@ export function AcceptanceFocusCard(props: { task: Task }) {
       <p class="focus-card-summary">
         {acc()?.summary ?? t("Task completed and ready for review.", "任务已完成，等待验收。")}
       </p>
-
-      <Show
-        when={
-          appStore.mode === "live" &&
-          acc()?.lead_review?.verdict === "needs_more_evidence" &&
-          acc()?.lead_review?.rework_note
-        }
-      >
-        <div class="lead-review-box">
-          <span>{acc()!.lead_review!.rework_note}</span>
-          <button
-            type="button"
-            class="btn sm"
-            onClick={() => {
-              const note = acc()?.lead_review?.rework_note;
-              if (note) {
-                void sendMessageToTask(props.task.id, note).catch(showActionError);
-              }
-            }}
-          >
-            {t("Request Rework", "要求返工")}
-          </button>
-        </div>
-      </Show>
 
       <Show when={changedFiles().length > 0}>
         <div class="focus-files-list">

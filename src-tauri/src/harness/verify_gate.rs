@@ -5,6 +5,7 @@
 use super::{dna, policy, store as dna_store};
 use crate::adapters::TurnOutcome;
 use crate::coordinator;
+use crate::coordinator::squad;
 use crate::event_hub::EventHub;
 use crate::protocol::{
     EventKind, EventSource, NewEvent, ProbeResult, Task, TaskState, VerifyGateReport,
@@ -285,6 +286,47 @@ pub async fn complete_turn_or_rework(
     rework_round: u8,
     mut cancel: Option<&mut mpsc::Receiver<()>>,
 ) -> Result<TurnOutcome, String> {
+    let role = task.squad_role.as_deref();
+    let is_lead = role == Some("lead");
+    if is_lead {
+        let current = store.get_task(&task.id).map_err(|e| e.to_string())?;
+        // A child permission or quota card is already on the Lead. Ending this
+        // turn must not replace it with a "continue coordinating" question.
+        if current.state == TaskState::Blocked {
+            return Ok(TurnOutcome::default());
+        }
+        match current.squad_phase.as_deref() {
+            Some("stopped" | "plan_pending") => return Ok(TurnOutcome::default()),
+            Some("reviewing") if reviewed_head(store, &current).is_ok() => {}
+            _ => {
+                let reason = if current.squad_phase.as_deref() == Some("scouting") {
+                    "指挥官未能提交计划"
+                } else {
+                    "小队尚无通过审查的完整版本"
+                };
+                coordinator::append_and_broadcast(
+                    store,
+                    hub,
+                    NewEvent {
+                        task_id: Some(task.id.clone()),
+                        project_id: task.project_id.clone(),
+                        source: EventSource::Harness,
+                        kind: EventKind::DecisionRequired,
+                        payload: json!({"kind":"question","card_id":crate::protocol::new_id(),
+                        "summary":format!("{reason}：{}",crate::protocol::truncate_chars(assistant_text,300)),
+                        "actions":[{"id":"retry","label":"继续协调","key":"Y","style":"primary"},{"id":"abort","label":"停止小队","key":"N","style":"ghost"}]}),
+                    },
+                )?;
+                return Ok(TurnOutcome::default());
+            }
+        }
+    }
+    // A read-only seat must never be asked to repair a failed probe.
+    let rework_remaining = if matches!(role, Some("lead" | "reviewer")) {
+        0
+    } else {
+        rework_remaining
+    };
     let gate = evaluate_before_acceptance(
         store,
         hub,
@@ -303,11 +345,53 @@ pub async fn complete_turn_or_rework(
             rework_prompt: Some(rework_prompt),
         });
     }
-    let diff = worktree::collect_worktree_diff(cwd).unwrap_or(worktree::WorktreeDiffSummary {
-        changed_files: Vec::new(),
-        diff_files: Vec::new(),
-        disk_usage_bytes: task.disk_usage_bytes,
-    });
+    if gate.test_status == "failed" && task.squad_role.is_some() {
+        if let Some(parent) = task.parent_task_id.as_ref() {
+            let report = json!({"summary":"Verify Gate 失败，已交回指挥官","child_task_id":task.id,
+                "verify_gate_report":gate.report,"role":"squad_failure"});
+            coordinator::append_and_broadcast(
+                store,
+                hub,
+                NewEvent {
+                    task_id: Some(task.id.clone()),
+                    project_id: task.project_id.clone(),
+                    source: EventSource::Harness,
+                    kind: EventKind::Error,
+                    payload: report.clone(),
+                },
+            )?;
+            coordinator::append_and_broadcast(
+                store,
+                hub,
+                NewEvent {
+                    task_id: Some(parent.clone()),
+                    project_id: task.project_id.clone(),
+                    source: EventSource::Harness,
+                    kind: EventKind::Message,
+                    payload: report,
+                },
+            )?;
+            return Ok(TurnOutcome::default());
+        }
+        return Err("汇总版本 Verify Gate 未通过，需要指挥官协调返工".into());
+    }
+    let mut head = None;
+    let diff = if role.is_some() {
+        let start = squad::initial(store, task.parent_task_id.as_deref().unwrap_or(&task.id))?;
+        let (oid, diff) =
+            worktree::squad_snapshot(cwd, start["start_oid"].as_str().ok_or("缺少起始版本")?)?;
+        if oid != worktree::squad_clean_head(cwd)? {
+            return Err("版本在验证期间发生变化".into());
+        }
+        head = Some(oid);
+        diff
+    } else {
+        worktree::collect_worktree_diff(cwd).unwrap_or(worktree::WorktreeDiffSummary {
+            changed_files: Vec::new(),
+            diff_files: Vec::new(),
+            disk_usage_bytes: task.disk_usage_bytes,
+        })
+    };
     let mut payload = coordinator::finalize_acceptance_payload(
         store,
         task,
@@ -318,6 +402,21 @@ pub async fn complete_turn_or_rework(
     .await;
     if let Some(report) = gate.report {
         payload["verify_gate_report"] = serde_json::to_value(report).unwrap_or(Value::Null);
+    }
+    if let Some(oid) = &head {
+        payload["head_oid"] = json!(oid);
+        if role == Some("reviewer") {
+            payload["review_approved"] = json!(
+                task.base_ref.as_ref() == Some(oid)
+                    && assistant_text
+                        .trim()
+                        .lines()
+                        .last()
+                        .is_some_and(|line| line.trim() == format!("APPROVE {oid}"))
+            );
+            payload["review_feedback"] =
+                json!(crate::protocol::truncate_chars(assistant_text, 4000));
+        }
     }
     // A cancel that landed while the gate ran, or a manual stop that already moved the task
     // to a terminal state, must not be overwritten by a late acceptance from this turn.
@@ -338,7 +437,17 @@ pub async fn complete_turn_or_rework(
             return Ok(TurnOutcome::default());
         }
     }
-    let _ = coordinator::append_and_broadcast(
+    let _guard = if is_lead {
+        let guard = squad::lock(&task.id)?;
+        if Some(reviewed_head(store, task)?) != head {
+            return Err("审查版本已变化，请重新审查".into());
+        }
+        squad::transition(store, &task.id, "reviewing", "ready")?;
+        Some(guard)
+    } else {
+        None
+    };
+    coordinator::append_and_broadcast(
         store,
         hub,
         NewEvent {
@@ -348,8 +457,26 @@ pub async fn complete_turn_or_rework(
             kind: EventKind::AcceptanceReady,
             payload,
         },
-    );
+    )?;
     Ok(TurnOutcome::default())
+}
+
+fn reviewed_head(store: &EventStore, lead: &Task) -> Result<String, String> {
+    let children = store.list_children(&lead.id).map_err(|e| e.to_string())?;
+    let reviewer = children
+        .iter()
+        .rev()
+        .find(|t| t.squad_role.as_deref() == Some("reviewer"))
+        .ok_or("缺少审查")?;
+    let head = worktree::squad_clean_head(Path::new(&lead.worktree_path))?;
+    let review = squad::acceptance(store, reviewer)?;
+    if reviewer.state != TaskState::Done
+        || review["review_approved"] != true
+        || review["head_oid"] != head
+    {
+        return Err("当前版本没有通过审查".into());
+    }
+    Ok(head)
 }
 
 pub async fn probe_command_for_project(

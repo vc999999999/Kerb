@@ -16,6 +16,10 @@ pub struct VaultRisk {
 }
 
 impl VaultRisk {
+    pub(crate) fn is_squad_denial(&self) -> bool {
+        self.category == "squad"
+    }
+
     pub fn dna_deny_pattern(&self) -> Option<&str> {
         (self.category == "dna_deny")
             .then(|| self.rule_key.strip_prefix("dna_deny:"))
@@ -392,7 +396,48 @@ pub struct GuardRules {
     learned_deny: Vec<String>,
 }
 
+pub(crate) fn inspect_squad(
+    task: &crate::protocol::Task,
+    tool: &str,
+    command: Option<&str>,
+    paths: &[String],
+    root: &Path,
+) -> Option<VaultRisk> {
+    let role = task.squad_role.as_deref()?;
+    if role == "engineer"
+        && matches!(
+            tool.to_ascii_lowercase().as_str(),
+            "write" | "edit" | "write_file" | "apply_patch" | "filechange"
+        )
+    {
+        // Even bypass mode may not write Git metadata or another checkout.
+        let resolved = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        if paths.is_empty() || paths.iter().any(|p| path_escapes(&resolved, root, p)) {
+            return Some(VaultRisk {
+                category: "squad".into(),
+                rule_key: "squad:engineer".into(),
+                reason: "工程师只能修改当前工作区的普通文件".into(),
+                detail: paths.join(", "),
+            });
+        }
+    }
+    super::squad::inspect(Some(role), tool, command)
+}
+
 impl GuardRules {
+    /// Role denials outrank all project rules, grants and permission modes.
+    pub(crate) fn inspect_for_task(
+        &self,
+        task: &crate::protocol::Task,
+        tool: &str,
+        command: Option<&str>,
+        paths: &[String],
+        root: &Path,
+    ) -> Option<VaultRisk> {
+        inspect_squad(task, tool, command, paths, root)
+            .or_else(|| self.inspect(tool, command, paths, root))
+    }
+
     pub fn load(store: &crate::store::EventStore, project_id: &str) -> Result<Self, String> {
         let patterns = store.get_global_settings().custom_vault_patterns;
         let conn = store.conn();

@@ -30,7 +30,9 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 fn usage() -> &'static str {
     "Usage:
   kerb-ctl status [--project <id>]
-  kerb-ctl spawn --title <t> --prompt <p> [--project <id>] [--adapter <a|auto>] [--template <tpl>]
+  kerb-ctl plan <lead_id> '<JSON array of {title,prompt,scope_hint}>'
+  kerb-ctl spawn --parent <lead_id> --role engineer|reviewer --title <approved title> [--adapter <a>] [--base-ref <branch|oid>]
+  kerb-ctl stop_squad <lead_id>
   kerb-ctl wait <task_id>... [--timeout <secs>]
   kerb-ctl steer <task_id> <message>
   kerb-ctl diff <task_id>
@@ -72,16 +74,26 @@ fn build_payload(args: &[String]) -> Result<Value, String> {
             "cmd": "status",
             "project_id": flag_value(rest, "--project"),
         })),
+        "plan" => {
+            let [parent, items] = rest else {
+                return Err(usage().into());
+            };
+            let items: Vec<Value> = serde_json::from_str(items).map_err(|e| e.to_string())?;
+            Ok(json!({"cmd":"plan","parent_task_id":parent,"items":items}))
+        }
+        "stop_squad" => {
+            Ok(json!({"cmd":"stop_squad","parent_task_id":rest.first().ok_or("缺少 lead_id")?}))
+        }
         "spawn" => {
             let title = flag_value(rest, "--title").ok_or("缺少 --title")?;
-            let prompt = flag_value(rest, "--prompt").ok_or("缺少 --prompt")?;
             Ok(json!({
                 "cmd": "spawn",
                 "project_id": flag_value(rest, "--project"),
                 "title": title,
-                "prompt": prompt,
+                "parent_task_id":flag_value(rest,"--parent").ok_or("缺少 --parent")?,
+                "squad_role":flag_value(rest,"--role").ok_or("缺少 --role")?,
+                "base_ref":flag_value(rest,"--base-ref"),
                 "adapter": flag_value(rest, "--adapter"),
-                "template": flag_value(rest, "--template"),
             }))
         }
         "wait" => {

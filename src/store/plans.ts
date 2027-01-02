@@ -1,9 +1,12 @@
-import { produce } from "solid-js/store";
 import { kerbApi } from "../api/kerb";
 import { appStore, setAppStore } from "./state";
-import type { PlanPreviewPayload, Task } from "../types/protocol";
-import { attentionCapsules } from "./selectors";
+import type { Task } from "../types/protocol";
+import { activePlanSession, attentionCapsules } from "./selectors";
+import { removePlan } from "./planSessions";
+import { showActionError } from "./notifications";
 import { ensureTaskDetail, upsertTask } from "./taskEvents";
+
+export { setActivePlan } from "./planSessions";
 
 export function openQuickDispatch(opts?: { template?: string | null; planMode?: boolean }): void {
   setAppStore({
@@ -18,70 +21,46 @@ export function closeQuickDispatch(): void {
   setAppStore("quickDispatchOpen", false);
 }
 
-export function setActivePlan(projectId: string, plan: PlanPreviewPayload): void {
-  setAppStore({
-    activePlanSession: {
-      projectId,
-      plan,
-    },
-    planDraft: {
-      items: plan.items.map((it) => ({ ...it })),
-      selectedIds: plan.items.map((it) => it.id),
-      editing: false,
-    },
-  });
-}
-
-function clearPlan(planId?: string): void {
-  const cardId = planId !== undefined ? `plan:${planId}` : null;
-  const wasExpanded = cardId !== null && appStore.expandedCardId === cardId;
-  setAppStore(
-    produce((draft) => {
-      draft.activePlanSession = null;
-      draft.planDraft = null;
-    }),
-  );
-  if (wasExpanded) {
+function clearPlan(planId: string): void {
+  removePlan(planId);
+  if (appStore.expandedCardId === `plan:${planId}`) {
     const next = attentionCapsules()[0] ?? null;
     setAppStore("expandedCardId", next?.id ?? null);
   }
 }
 
 export function togglePlanEditing(): void {
-  setAppStore(
-    produce((draft) => {
-      if (draft.planDraft) draft.planDraft.editing = !draft.planDraft.editing;
-    }),
-  );
+  const id = activePlanSession()?.plan.plan_id;
+  if (id) setAppStore("planSessions", (s) => s.plan.plan_id === id, "draft", "editing", (v) => !v);
 }
 
 export async function confirmActivePlan(): Promise<Task[]> {
-  const session = appStore.activePlanSession;
-  const draft = appStore.planDraft;
-  if (!session || !draft) return [];
+  const session = activePlanSession();
+  if (!session) return [];
+  const { draft } = session;
   const chosen = draft.items.filter((item) => draft.selectedIds.includes(item.id));
   if (!chosen.length) return [];
-  const created = await kerbApi.confirmDispatchPlan(
+  // Squad confirmation returns the updated Lead, not one task per item.
+  const tasks = await kerbApi.confirmDispatchPlan(
     session.projectId,
     chosen,
     session.plan.plan_id,
   );
-  for (const task of created) {
+  for (const task of tasks) {
     upsertTask(task);
     await ensureTaskDetail(task.id);
   }
   clearPlan(session.plan.plan_id);
-  return created;
+  return tasks;
 }
 
 export async function cancelActivePlan(): Promise<void> {
-  const session = appStore.activePlanSession;
-  if (session) {
-    try {
-      await kerbApi.cancelDispatchPlan(session.projectId, session.plan.plan_id);
-    } catch {
-      // The local editor can still close when cancellation fails.
-    }
+  const session = activePlanSession();
+  if (!session) return;
+  try {
+    await kerbApi.cancelDispatchPlan(session.projectId, session.plan.plan_id);
+    clearPlan(session.plan.plan_id);
+  } catch (err) {
+    showActionError(err);
   }
-  clearPlan(session?.plan.plan_id);
 }

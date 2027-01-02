@@ -2,8 +2,64 @@
 use super::StoreError;
 use crate::protocol::{new_id, EventKind};
 use crate::quota::DEFAULT_DISK_LIMIT_BYTES;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
+
+/// Check the lead in the same transaction as the append, not against a worker's
+/// snapshot. A purged lead must not make a stopped child runnable again.
+pub(super) fn guard_squad_transition(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    kind: EventKind,
+    payload: &Value,
+) -> Result<(), StoreError> {
+    if !matches!(
+        kind,
+        EventKind::StateChanged
+            | EventKind::DecisionRequired
+            | EventKind::DecisionResolved
+            | EventKind::Error
+            | EventKind::AcceptanceReady
+            | EventKind::ReviewCommentsSent
+            | EventKind::CrashRecovered
+    ) {
+        return Ok(());
+    }
+    let stopped_state: Option<String> = tx
+        .query_row(
+            "SELECT t.state FROM tasks t LEFT JOIN tasks lead ON lead.id = t.parent_task_id
+             WHERE t.id = ?1 AND (t.squad_phase = 'stopped' OR lead.squad_phase = 'stopped'
+                 OR (t.parent_task_id IS NOT NULL AND lead.id IS NULL))",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(state) = stopped_state else {
+        return Ok(());
+    };
+
+    // Cancellation projects to `failed`. A delayed cancel must not undo cleanup.
+    let can_cancel = !matches!(state.as_str(), "archived" | "deleted" | "merged");
+    let cleanup = match kind {
+        EventKind::StateChanged => match payload.get("to").and_then(Value::as_str) {
+            Some("failed") => can_cancel,
+            Some("archived") => state != "deleted",
+            Some("deleted") => true,
+            _ => false,
+        },
+        EventKind::DecisionResolved => match payload.get("action_id").and_then(Value::as_str) {
+            Some("dismiss") => true,
+            Some("keep_manual") => false,
+            Some("abort") => can_cancel,
+            _ => can_cancel && payload.get("stop_task").and_then(Value::as_bool) == Some(true),
+        },
+        _ => false,
+    };
+    if !cleanup {
+        return Err(StoreError::SquadStopped);
+    }
+    Ok(())
+}
 
 pub(super) fn apply_projection(
     tx: &rusqlite::Transaction<'_>,
@@ -22,7 +78,9 @@ pub(super) fn apply_projection(
                 tx.execute(
                     "UPDATE tasks SET state = ?2, stage = ?3,
                      disk_usage_bytes = COALESCE(?4, disk_usage_bytes),
-                     blocked_kind = CASE WHEN ?5 THEN NULL ELSE blocked_kind END,
+                     blocked_kind = CASE WHEN ?5 OR (?2 = 'failed' AND
+                         (parent_task_id IS NOT NULL OR squad_phase = 'stopped'))
+                         THEN NULL ELSE blocked_kind END,
                      unread_alert = CASE WHEN ?5 THEN 0 ELSE unread_alert END,
                      updated_at = ?6 WHERE id = ?1",
                     params![task_id, to, stage, disk, clear_blocked, ts],
@@ -55,7 +113,8 @@ pub(super) fn apply_projection(
                 .flatten();
             tx.execute(
                 "UPDATE tasks SET state = 'blocked', blocked_kind = ?2, stage = ?3,
-                 unread_alert = 1, last_error_summary = COALESCE(?4, last_error_summary),
+                 unread_alert = (parent_task_id IS NULL),
+                 last_error_summary = COALESCE(?4, last_error_summary),
                  updated_at = ?5 WHERE id = ?1",
                 params![task_id, bkind, stage, err_summary, ts],
             )?;
@@ -119,7 +178,8 @@ pub(super) fn apply_projection(
                 .and_then(Value::as_str);
             tx.execute(
                 "UPDATE tasks SET state = 'failed', blocked_kind = 'error', stage = '执行报错熔断',
-                 unread_alert = 1, last_error_summary = COALESCE(?2, last_error_summary),
+                 unread_alert = (parent_task_id IS NULL),
+                 last_error_summary = COALESCE(?2, last_error_summary),
                  updated_at = ?3 WHERE id = ?1",
                 params![task_id, err_summary, ts],
             )?;

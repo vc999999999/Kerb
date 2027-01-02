@@ -8,7 +8,7 @@ import {
   ensureTaskDetail,
   expandedCapsule,
   openQuickDispatch,
-  pendingPlan,
+  pendingPlans,
   quickInitWorkspace,
   readyTasks,
   runningTasks,
@@ -188,14 +188,14 @@ export function FocusDeck() {
   const readies = createMemo(readyTasks);
   const runnings = createMemo(runningTasks);
   const attention = createMemo(attentionCapsules);
-  const decisionCount = () => decisions().length + (pendingPlan() ? 1 : 0);
+  const decisionCount = () => decisions().length + pendingPlans().length;
   const proposals = createProposals(decisionCount, () => readies().length);
   const [nowMs, setNowMs] = createSignal(Date.now());
 
   createEffect(() => {
     void appStore.tasks;
     void appStore.activeProjectId;
-    void appStore.activePlanSession?.plan.plan_id;
+    void appStore.planSessions;
     void appStore.expandedCardId;
     void appStore.whoOpen;
     syncAttentionFocus();

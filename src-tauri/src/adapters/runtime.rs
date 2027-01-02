@@ -64,6 +64,25 @@ impl Drop for TurnGuard {
     }
 }
 
+fn ensure_squad_live(store: &EventStore, task: &Task) -> Result<(), String> {
+    let parent = match (task.squad_role.as_deref(), task.parent_task_id.as_deref()) {
+        (None, None) => return Ok(()),
+        (Some("lead"), None) => task.id.as_str(),
+        (Some("engineer" | "reviewer"), Some(id)) => id,
+        _ => return Err("小队成员身份无效".into()),
+    };
+    let lead = store.get_task(parent).map_err(|e| e.to_string())?;
+    if lead.squad_role.as_deref() != Some("lead")
+        || lead.parent_task_id.is_some()
+        || lead.project_id != task.project_id
+        || lead.state.is_hidden_archive()
+        || matches!(lead.squad_phase.as_deref(), None | Some("stopped"))
+    {
+        return Err("小队已停止或不可用".into());
+    }
+    Ok(())
+}
+
 fn report_failure(store: &EventStore, hub: &EventHub, task: &Task, reason: &str) {
     // Adapters can have already emitted a richer Error, or the user cancelled this turn.
     if let Ok(current) = store.get_task(&task.id) {
@@ -222,8 +241,14 @@ impl RuntimeManager {
             active: self.active_tasks.clone(),
             id: task_id,
         };
+        // Register first: a racing stop either sees and cancels this turn or
+        // has already committed 'stopped'. Drop the guard on every rejection.
+        ensure_squad_live(&self.store, &task)?;
         let prepare = || -> Result<_, String> {
             let adapter = self.adapter(&task.adapter_kind).ok_or("不支持的适配器")?;
+            if task.squad_role.is_some() && !matches!(adapter.kind(), "claude_code" | "codex") {
+                return Err("小队权限目前仅支持 Claude Code 和 Codex".into());
+            }
             let handle = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
             if let Some(spawn) = spawn_override {
                 return Ok((handle, adapter, spawn));
@@ -276,6 +301,9 @@ impl RuntimeManager {
             let mut rework_round: u8 = 0;
 
             let failure = loop {
+                if cur_cancel_rx.try_recv().is_ok() || ensure_squad_live(&store, &cur_task).is_err() {
+                    break None;
+                }
                 let ctx = AdapterRunContext {
                     task: cur_task.clone(),
                     prompt: cur_prompt.clone(),
@@ -293,7 +321,7 @@ impl RuntimeManager {
                 let adapter_cloned = adapter.clone();
                 // Await a separate Tokio task so an adapter panic cannot bypass cleanup.
                 let result =
-                    tokio::spawn(async move { adapter_cloned.run_turn(ctx).await }).await;
+                    super::process::run_reaped(async move { adapter_cloned.run_turn(ctx).await }).await;
                 match result {
                     Ok(Ok(outcome)) => {
                         if let Some(next_prompt) = outcome.rework_prompt {
@@ -441,8 +469,11 @@ impl RuntimeManager {
         if active.cancelling {
             return false;
         }
-        active.cancelling = active.cancel.try_send(()).is_ok();
-        active.cancelling
+        // Between verify/rework turns the old receiver may already be closed.
+        // Still latch cancellation so a new receiver cannot replace it.
+        active.cancelling = true;
+        let _ = active.cancel.try_send(());
+        true
     }
 }
 
@@ -453,6 +484,198 @@ mod tests {
     use crate::protocol::GlobalSettings;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    fn squad_fixture() -> (RuntimeManager, Task, Task, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kerb-rt-squad-{}", new_id()));
+        let store =
+            Arc::new(EventStore::open_with_blobs(&dir.join("test.db"), dir.join("blobs")).unwrap());
+        let mut settings = store.get_global_settings();
+        settings.permission_policy = "bypass".into();
+        store.save_global_settings(&settings).unwrap();
+        let project = store
+            .create_project("squad", dir.to_str().unwrap(), "main", "")
+            .unwrap();
+        let insert = |adapter, parent, role, phase| {
+            store
+                .insert_task_row_squad(
+                    &project.id,
+                    role,
+                    TaskState::Running,
+                    "running",
+                    dir.to_str().unwrap(),
+                    "main",
+                    adapter,
+                    None,
+                    1 << 30,
+                    30,
+                    3,
+                    0,
+                    parent,
+                    Some(role),
+                    None,
+                    phase,
+                )
+                .unwrap()
+        };
+        let lead = insert("claude_code", None, "lead", Some("executing"));
+        let child = insert("codex", Some(&lead.id), "engineer", None);
+        (
+            RuntimeManager::new(store, Arc::new(EventHub::new(32))),
+            lead,
+            child,
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn squad_rejection_releases_registration_even_for_stale_turns() {
+        let (runtime, lead, child, dir) = squad_fixture();
+        let mut unsupported = child.clone();
+        unsupported.adapter_kind = "pi".into();
+        assert!(runtime
+            .spawn_task_turn(unsupported, "run".into(), None)
+            .unwrap_err()
+            .contains("Claude"));
+        assert!(!runtime.is_task_running(&child.id));
+        assert!(runtime
+            .store
+            .set_squad_phase(&lead.id, "executing", "stopped")
+            .unwrap());
+        for task in [lead, child] {
+            let err = runtime
+                .spawn_task_turn(task.clone(), "retry".into(), None)
+                .unwrap_err();
+            assert!(err.contains("停止"));
+            assert!(!runtime.is_task_running(&task.id));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn squad_edits_are_confined_to_engineer_worktree() {
+        let (_runtime, lead, engineer, dir) = squad_fixture();
+        let edit =
+            |task, path: &str| vault_guard::inspect_squad(task, "Edit", None, &[path.into()], &dir);
+        assert!(edit(&engineer, "src/main.rs").is_none());
+        assert!(edit(&lead, "src/main.rs").unwrap().is_squad_denial());
+        assert!(edit(&engineer, ".git/HEAD").unwrap().is_squad_denial());
+        assert!(edit(&engineer, "../repo/file").unwrap().is_squad_denial());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn squad_native_denials_precede_bypass_and_wait_reaps_cli() {
+        let (runtime, lead, engineer, dir) = squad_fixture();
+        let reviewer = runtime
+            .store
+            .insert_task_row_squad(
+                &lead.project_id,
+                "review",
+                TaskState::Running,
+                "running",
+                &lead.worktree_path,
+                "main",
+                "codex",
+                None,
+                1 << 30,
+                30,
+                3,
+                0,
+                Some(&lead.id),
+                Some("reviewer"),
+                None,
+                None,
+            )
+            .unwrap();
+        let mock = dir.join("guard.mjs");
+        std::fs::write(&mock, r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import readline from 'node:readline';
+const send = x => console.log(JSON.stringify(x));
+const ready = () => fs.writeFileSync('ready', String(process.pid));
+const params = {threadId:'t',turnId:'u',itemId:'i'};
+const review = process.env.TEST_ROLE === 'reviewer';
+for await (const line of readline.createInterface({input:process.stdin})) {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') send({id:1,result:{}});
+  if (m.method === 'thread/start') {
+    assert.equal(m.params.sandbox, review ? 'read-only' : 'workspace-write');
+    send({id:2,result:{thread:{id:'t'},approvalPolicy:'untrusted',approvalsReviewer:'user',sandbox:{type:review ? 'readOnly' : 'workspaceWrite'}}});
+  }
+  if (m.method === 'turn/start') {
+    send({id:3,result:{turn:{id:'u'}}});
+    send({id:9,method:'item/commandExecution/requestApproval',params:{...params,command:review ? 'kerb-ctl diff lead' : 'git push'}});
+  }
+  if (m.id === 9) {
+    assert.equal(m.result.decision,review ? 'accept' : 'decline');
+    ready();
+  }
+  if (m.type === 'control_request') {
+    assert(!process.argv.includes('bypassPermissions'));
+    assert(process.argv.includes('Read,Glob,Grep,Bash'));
+    assert(m.request.hooks.PreToolUse.length);
+    send({type:'control_response',response:{subtype:'success',request_id:m.request_id}});
+  }
+  if (m.type === 'user') {
+    assert.equal(m.message.content, 'inspect');
+    send({type:'control_request',request_id:'hook',request:{subtype:'hook_callback',callback_id:'kerb-guard',
+      input:{hook_event_name:'PreToolUse',tool_name:'Bash',tool_input:{command:'touch forbidden'}}}});
+  }
+  if (m.response?.request_id === 'hook') {
+    assert.equal(m.response.response.hookSpecificOutput.permissionDecision,'deny');
+    send({type:'control_request',request_id:'read',request:{subtype:'can_use_tool',tool_name:'Bash',input:{command:'kerb-ctl status'}}});
+  }
+  if (m.response?.request_id === 'read') {
+    assert.equal(m.response.response.behavior,'allow');
+    ready();
+  }
+}
+"#).unwrap();
+        for task in [lead, engineer, reviewer] {
+            let mut spawn = AcpSpawnConfig {
+                program: "node".into(),
+                cwd: dir.clone(),
+                args: vec![mock.to_string_lossy().into_owned()],
+                env: vec![("TEST_ROLE".into(), task.squad_role.clone().unwrap())],
+            };
+            if task.adapter_kind == "claude_code" {
+                spawn.args.extend(
+                    ["--permission-mode", "bypassPermissions", "--", "inspect"].map(str::to_owned),
+                );
+            }
+            runtime.allow_vault_rule_for_task(&task.id, "squad:engineer");
+            runtime
+                .spawn_task_turn(task.clone(), "inspect".into(), Some(spawn))
+                .unwrap();
+            let ready = dir.join("ready");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !ready.exists() && runtime.is_task_running(&task.id) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{} mock CLI timed out", task.adapter_kind));
+            assert!(ready.exists(), "{}", task.adapter_kind);
+            assert!(runtime.cancel_task(&task.id));
+            runtime
+                .wait_until_stopped(&task.id, Duration::from_secs(5), "still active")
+                .await
+                .unwrap();
+            let pid = std::fs::read_to_string(&ready)
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            std::fs::remove_file(ready).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     struct PanickingAdapter;
 

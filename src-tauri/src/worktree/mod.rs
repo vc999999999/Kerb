@@ -1,6 +1,9 @@
 //! Git Worktree lifecycle, real unified diff collection, and 5-condition safe recycle check.
 
 pub mod checkpoint;
+mod squad;
+
+pub use squad::{squad_clean_head, squad_integrate, squad_snapshot};
 
 use crate::protocol::{ChangedFileStat, DiffFileSnapshot, DiffLineItem};
 use serde::{Deserialize, Serialize};
@@ -170,6 +173,30 @@ fn validate_branch(repo: &Path, branch: &str) -> Result<(), WorktreeError> {
     }
     run_git(repo, &["check-ref-format", &format!("refs/heads/{branch}")])?;
     Ok(())
+}
+
+/// Pin the start point before creating a worktree or computing a cumulative diff.
+fn resolve_commit(repo: &Path, base: &str) -> Result<String, WorktreeError> {
+    if base != "HEAD" && !checkpoint::is_valid_oid(base) {
+        validate_branch(repo, base)?;
+        // A relay passes the engineer's short branch name. Git's normal revision
+        // lookup prefers a same-named tag, which could silently drop their commits.
+        if !base.starts_with("refs/") {
+            let branch = format!("refs/heads/{base}");
+            if let Ok(oid) = run_git(repo, &["show-ref", "--verify", "--hash", &branch]) {
+                return Ok(oid);
+            }
+        }
+    }
+    run_git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
+    )
 }
 
 pub(super) fn run_git_with_env(
@@ -409,7 +436,7 @@ pub fn create_worktree(
     branch_name: &str,
     worktree_root: &Path,
 ) -> Result<WorktreeInfo, WorktreeError> {
-    validate_branch(repo_root, base_branch)?;
+    let base_commit = resolve_commit(repo_root, base_branch)?;
     validate_branch(repo_root, branch_name)?;
     if !branch_name.starts_with("kerb/")
         || !worktree_root.is_absolute()
@@ -444,7 +471,7 @@ pub fn create_worktree(
     let wt_str = wt_path.to_string_lossy().to_string();
     run_git(
         repo_root,
-        &["worktree", "add", "-b", branch_name, &wt_str, base_branch],
+        &["worktree", "add", "-b", branch_name, &wt_str, &base_commit],
     )?;
 
     // From here on the branch and directory exist. Any failure must undo them, or the next
@@ -464,8 +491,6 @@ pub fn create_worktree(
             admin.join("kerb-owner.json"),
             serde_json::to_vec(&owner).map_err(std::io::Error::other)?,
         )?;
-        let base_commit = run_git(&wt_path, &["rev-parse", "--short", "HEAD"])
-            .unwrap_or_else(|_| "HEAD".to_string());
         Ok(WorktreeInfo {
             path: wt_path.clone(),
             branch: branch_name.to_string(),
@@ -604,29 +629,27 @@ pub fn create_worktree_with_setup(
 }
 
 pub fn collect_worktree_diff(worktree_path: &Path) -> Result<WorktreeDiffSummary, WorktreeError> {
-    let mut diff_files = Vec::new();
-    let mut changed_files = Vec::new();
-
     // Fast path (Section 7.1): isolated temporary GIT_INDEX_FILE captures both tracked
     // changes and untracked files in one pass without ever touching the real `.git/index`.
     let unified = checkpoint::diff_working_tree_via_temp_index(worktree_path)?;
-    if !unified.is_empty() {
-        for snap in parse_unified_diff(&unified) {
-            changed_files.push(ChangedFileStat {
-                path: snap.path.clone(),
-                added: snap.added,
-                deleted: snap.deleted,
-            });
-            diff_files.push(snap);
-        }
-    }
+    Ok(summarize_diff(worktree_path, &unified))
+}
 
-    let disk_usage_bytes = estimate_dir_bytes(worktree_path, DISK_SCAN_MAX_DEPTH);
-    Ok(WorktreeDiffSummary {
+fn summarize_diff(worktree_path: &Path, unified: &str) -> WorktreeDiffSummary {
+    let diff_files = parse_unified_diff(unified);
+    let changed_files = diff_files
+        .iter()
+        .map(|snap| ChangedFileStat {
+            path: snap.path.clone(),
+            added: snap.added,
+            deleted: snap.deleted,
+        })
+        .collect();
+    WorktreeDiffSummary {
         changed_files,
         diff_files,
-        disk_usage_bytes,
-    })
+        disk_usage_bytes: estimate_dir_bytes(worktree_path, DISK_SCAN_MAX_DEPTH),
+    }
 }
 
 /// A single diff line longer than this is stored clipped: one minified line must not
@@ -854,6 +877,28 @@ pub fn merge_and_recycle(
     commit_msg: &str,
     has_running_process: bool,
 ) -> Result<MergeRecycleOutcome, WorktreeError> {
+    merge_reviewed_and_recycle(
+        repo_root,
+        worktree_path,
+        branch_name,
+        default_branch,
+        commit_msg,
+        has_running_process,
+        None,
+    )
+}
+
+/// A reviewed squad patch must not go through the solo auto-commit path.
+/// Merge the actual reviewed object, even if a branch moves after validation.
+pub fn merge_reviewed_and_recycle(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch_name: &str,
+    default_branch: &str,
+    commit_msg: &str,
+    has_running_process: bool,
+    reviewed_oid: Option<&str>,
+) -> Result<MergeRecycleOutcome, WorktreeError> {
     if has_running_process {
         return Err(WorktreeError::Git(
             "Worktree 内仍有运行中的子进程，请先中止后再合并".to_string(),
@@ -889,7 +934,11 @@ pub fn merge_and_recycle(
 
     // 2. Commit uncommitted worktree changes onto the task branch
     let wt_status = run_git(worktree_path, &["status", "--porcelain"])?;
-    if !wt_status.is_empty() {
+    if let Some(oid) = reviewed_oid {
+        if squad_clean_head(worktree_path).map_err(WorktreeError::Git)? != oid {
+            return Err(WorktreeError::Git("小队版本已变化，请重新审查".into()));
+        }
+    } else if !wt_status.is_empty() {
         run_git(worktree_path, &["add", "-A"])?;
         run_git(
             worktree_path,
@@ -915,7 +964,7 @@ pub fn merge_and_recycle(
             "user.email=kerb@local",
             "merge",
             "--no-ff",
-            branch_name,
+            reviewed_oid.unwrap_or(branch_name),
             "-m",
             commit_msg,
         ],
@@ -1759,6 +1808,10 @@ mod tests {
             branch_name: "local".into(),
             adapter_kind: "codex".into(),
             task_template: None,
+            parent_task_id: None,
+            squad_role: None,
+            base_ref: None,
+            squad_phase: None,
             session_id: None,
             last_error_summary: None,
             disk_usage_bytes: 0,

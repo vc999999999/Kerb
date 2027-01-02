@@ -1,6 +1,7 @@
 use crate::adapters::runtime::RuntimeManager;
 use crate::adapters::{self, opencode_acp};
 use crate::coordinator;
+use crate::coordinator::squad;
 use crate::event_hub::EventHub;
 use crate::protocol::{
     new_id, Autopilot, AutopilotCreateInput, BlockedKind, BootstrapState, CompactionReport,
@@ -21,6 +22,7 @@ use tauri_plugin_dialog::DialogExt;
 mod autopilot;
 pub use autopilot::{AutopilotRunResult, AutopilotRunner};
 
+#[derive(Clone)]
 pub struct AppState {
     pub store: Arc<EventStore>,
     pub hub: Arc<EventHub>,
@@ -475,6 +477,18 @@ pub async fn get_task_live_diff(
         if !worktree::is_real_worktree(&wt_path.to_string_lossy()) {
             return Ok(Vec::new());
         }
+        if task.squad_role.is_some() {
+            let start = squad::initial(
+                &state.store,
+                task.parent_task_id.as_deref().unwrap_or(&task.id),
+            )?;
+            return Ok(worktree::squad_snapshot(
+                &wt_path,
+                start["start_oid"].as_str().ok_or("缺少起始版本")?,
+            )?
+            .1
+            .diff_files);
+        }
         let summary = worktree::collect_worktree_diff(&wt_path).map_err(|e| e.to_string())?;
         Ok(summary.diff_files)
     })
@@ -488,17 +502,33 @@ pub async fn confirm_dispatch_plan(
     items: Vec<PlanTaskItem>,
     plan_id: Option<String>,
 ) -> Result<Vec<Task>, String> {
+    let lead_id = plan_id
+        .as_deref()
+        .filter(|id| {
+            state
+                .store
+                .get_task(id)
+                .is_ok_and(|t| t.squad_role.as_deref() == Some("lead"))
+        })
+        .map(str::to_owned);
+    if let Some(id) = &lead_id {
+        state
+            .runtime
+            .wait_until_stopped(
+                id,
+                std::time::Duration::from_secs(5),
+                "指挥官尚未结束侦察，请稍后确认",
+            )
+            .await?;
+    }
     run_blocking(&state, move |state| {
-        let tasks = coordinator::dispatch_plan_items::<
-            fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>,
-        >(
-            &state.store,
-            &state.hub,
-            &state.runtime,
-            &project_id,
-            &items,
-            None,
-        )?;
+        let tasks = if let Some(id) = &lead_id {
+            vec![squad::confirm(&state.store, &state.hub, &state.runtime, &project_id, id, &items)?]
+        } else {
+            coordinator::dispatch_plan_items::<fn(&Task, usize) -> Option<opencode_acp::AcpSpawnConfig>>(
+                &state.store, &state.hub, &state.runtime, &project_id, &items, None,
+            )?
+        };
         if let Ok((ev, _)) = state.store.append_event(NewEvent {
             task_id: None,
             project_id,
@@ -507,7 +537,7 @@ pub async fn confirm_dispatch_plan(
             payload: json!({
                 "plan_id": plan_id.unwrap_or_default(),
                 "dispatched_task_ids": tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
-                "text": format!("已确认拆解计划，派发 {} 个任务。", tasks.len())
+                "text": if lead_id.is_some() { "已确认小队计划，交由指挥官执行。".to_owned() } else { format!("已确认计划，派发 {} 个任务。", tasks.len()) }
             }),
         }) {
             state.hub.publish(HubEnvelope {
@@ -521,12 +551,19 @@ pub async fn confirm_dispatch_plan(
     .await
 }
 
-#[tauri::command(async)]
-pub fn cancel_dispatch_plan(
+#[tauri::command]
+pub async fn cancel_dispatch_plan(
     state: State<'_, AppState>,
     project_id: String,
     plan_id: String,
 ) -> Result<(), String> {
+    if let Ok(parent) = state.store.get_task(&plan_id) {
+        if parent.project_id != project_id || parent.squad_phase.as_deref() != Some("plan_pending")
+        {
+            return Err("计划已过期或不属于该项目".into());
+        }
+        squad::stop(&state.store, &state.hub, &state.runtime, &plan_id).await?;
+    }
     let (ev, _) = state
         .store
         .append_event(NewEvent {
@@ -987,6 +1024,103 @@ fn resolve_decision_inner(
     }) {
         return Err("无效的决策操作".into());
     }
+    if action_id == "abort"
+        && task.squad_role.as_deref() == Some("lead")
+        && card.payload["squad_child_id"].is_null()
+    {
+        return tokio::runtime::Handle::current().block_on(squad::stop(
+            &state.store,
+            &state.hub,
+            &state.runtime,
+            &task_id,
+        ));
+    }
+    if let Some(child_id) = card.payload["squad_child_id"].as_str() {
+        let child = state.store.get_task(child_id).map_err(|e| e.to_string())?;
+        if task.squad_role.as_deref() != Some("lead")
+            || child.parent_task_id.as_deref() != Some(&task_id)
+        {
+            return Err("审批不属于当前小队".into());
+        }
+        resolve_decision_inner(
+            state.clone(),
+            child_id.into(),
+            card_id.clone(),
+            kind,
+            action_id.clone(),
+            action_label.clone(),
+        )?;
+        // Record the response on the Lead as well, without expanding its quota
+        // or granting the Lead the permissions of the worker.
+        let env = coordinator::append_and_broadcast(
+            &state.store,
+            &state.hub,
+            NewEvent {
+                task_id: Some(task_id.clone()),
+                project_id: task.project_id.clone(),
+                source: EventSource::User,
+                kind: EventKind::DecisionResolved,
+                payload: json!({
+                    "card_id": card_id,
+                    "kind": kind,
+                    "action_id": "squad_child_resolved",
+                    "action_label": action_label,
+                    "child_action_id": action_id,
+                    "squad_child_id": child_id,
+                    "quota_delta_bytes": 0,
+                    "stop_task": false
+                }),
+            },
+        )?;
+        let waiting = state
+            .store
+            .list_children(&task_id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|child| {
+                child.state == crate::protocol::TaskState::Blocked
+                    && matches!(
+                        child.blocked_kind,
+                        Some(BlockedKind::Permission | BlockedKind::Quota)
+                    )
+            });
+        if let Some(waiting) = waiting {
+            return coordinator::append_and_broadcast(
+                &state.store,
+                &state.hub,
+                NewEvent {
+                    task_id: Some(task_id),
+                    project_id: task.project_id,
+                    source: EventSource::Harness,
+                    kind: EventKind::StateChanged,
+                    payload: json!({
+                        "to": "blocked",
+                        "stage": "等待其他小队审批",
+                        "blocked_kind": waiting.blocked_kind.map(|kind| kind.as_str()),
+                    }),
+                },
+            );
+        }
+        // The Lead turn may already have ended while the human was deciding.
+        // Resume coordination only when no process is still inside wait.
+        let lead = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
+        if !state.store.is_demo()
+            && !state.runtime.is_task_running(&task_id)
+            && matches!(lead.squad_phase.as_deref(), Some("executing" | "reviewing"))
+            && lead.state == crate::protocol::TaskState::Running
+        {
+            coordinator::resume_task_with_message(
+                &state.store,
+                &state.hub,
+                &state.runtime,
+                &task_id,
+                EventSource::Coordinator,
+                "用户已处理子任务审批，请继续协调小队。",
+                "审批已处理，指挥官继续协调",
+            )?;
+        }
+        return Ok(env);
+    }
     if is_real && action_id != "dismiss" && action_id != "abort" && action_id != "keep_manual" {
         workspace(&state.store, &task)?;
     }
@@ -1153,9 +1287,15 @@ pub async fn steer_task_sampling(
     Ok(env)
 }
 
-#[tauri::command(async)]
-pub fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<HubEnvelope, String> {
+#[tauri::command]
+pub async fn cancel_task(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<HubEnvelope, String> {
     let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
+    if task.squad_role.as_deref() == Some("lead") {
+        return squad::stop(&state.store, &state.hub, &state.runtime, &task_id).await;
+    }
     if !task.state.is_active_background() && task.state != crate::protocol::TaskState::Blocked {
         return Err("任务已停止".into());
     }
@@ -1187,6 +1327,9 @@ pub async fn retry_task(
     run_blocking(&state, move |state| {
         let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
         require_idle(&state, &task_id)?;
+        if task.parent_task_id.is_some() {
+            return Err("由指挥官协调子任务重试".into());
+        }
         if task.state != crate::protocol::TaskState::Failed {
             return Err("仅失败任务可重试".into());
         }
@@ -1277,7 +1420,9 @@ pub async fn delete_task(
         .await?;
     }
 
-    if !state.store.is_demo() && state.runtime.is_task_running(&task_id) {
+    if task.squad_role.as_deref() == Some("lead") && !task.state.is_hidden_archive() {
+        squad::stop(&state.store, &state.hub, &state.runtime, &task_id).await?;
+    } else if !state.store.is_demo() && state.runtime.is_task_running(&task_id) {
         state.runtime.cancel_task(&task_id);
         state
             .runtime
@@ -1516,6 +1661,13 @@ pub async fn submit_review_comments(
 ) -> Result<HubEnvelope, String> {
     run_blocking(&state, move |state| {
         require_idle(&state, &task_id)?;
+        let current = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
+        if current.parent_task_id.is_some() {
+            return Err("请通过指挥官提交审查意见".into());
+        }
+        if current.squad_role.as_deref() == Some("lead") {
+            squad::transition(&state.store, &task_id, "ready", "executing")?;
+        }
         let (ev, updated) = state
             .store
             .submit_review_comments(&task_id)
@@ -1565,7 +1717,11 @@ fn merge_task_inner(
     force: bool,
 ) -> Result<Vec<HubEnvelope>, String> {
     {
+        let _guard = squad::lock(&task_id)?;
         let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
+        if task.parent_task_id.is_some() {
+            return Err("小队子任务不能直接合入主分支".into());
+        }
         let project = state
             .store
             .get_project(&task.project_id)
@@ -1584,14 +1740,28 @@ fn merge_task_inner(
         if let Some(wt_path) = linked {
             let repo_root = worktree::expand_tilde(&project.repo_path);
             guard_merge_secrets(&repo_root, &wt_path, &project.default_branch, force)?;
+            let reviewed = if task.squad_role.as_deref() == Some("lead") {
+                if task.squad_phase.as_deref() != Some("ready") {
+                    return Err("小队尚未完成审查".into());
+                }
+                Some(
+                    squad::acceptance(&state.store, &task)?["head_oid"]
+                        .as_str()
+                        .ok_or("缺少审查版本")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
             let commit_msg = format!("kerb: merge {}", task.title);
-            let outcome = match worktree::merge_and_recycle(
+            let outcome = match worktree::merge_reviewed_and_recycle(
                 &repo_root,
                 &wt_path,
                 &task.branch_name,
                 &project.default_branch,
                 &commit_msg,
                 state.runtime.is_task_running(&task_id),
+                reviewed.as_deref(),
             ) {
                 Ok(out) => out,
                 Err(WorktreeError::MergeConflict { files, detail }) => {
@@ -1685,6 +1855,20 @@ pub fn steer_task(
     let delivered_live = state
         .runtime
         .steer_running_task(&task_id, clean.to_string())?;
+    let task = state.store.get_task(&task_id).map_err(|e| e.to_string())?;
+    if task.squad_role.is_some() {
+        coordinator::append_and_broadcast(
+            &state.store,
+            &state.hub,
+            NewEvent {
+                task_id: Some(task_id),
+                project_id: task.project_id,
+                kind: EventKind::Message,
+                source: EventSource::User,
+                payload: json!({"role":"user","text":clean,"steer":true}),
+            },
+        )?;
+    }
     Ok(SteerTaskResult {
         delivered: if delivered_live {
             "live_steer".to_string()
@@ -2148,5 +2332,128 @@ mod tests {
         let _ = worktree::remove_worktree(&info.root, &wt.path, true);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn squad_seat(store: &EventStore, project_id: &str, role: &str, parent: Option<&str>) -> Task {
+        store
+            .insert_task_row_squad(
+                project_id,
+                role,
+                TaskState::Running,
+                "squad",
+                "/tmp/squad",
+                "kerb/squad",
+                "codex",
+                None,
+                1 << 30,
+                60,
+                3,
+                0,
+                parent,
+                Some(role),
+                None,
+                parent.is_none().then_some("executing"),
+            )
+            .unwrap()
+    }
+
+    fn permission_card(card_id: &str) -> serde_json::Value {
+        json!({
+            "card_id": card_id,
+            "kind": "permission",
+            "summary": "需要执行命令",
+            "actions": [
+                {"id": "reject", "label": "拒绝", "key": "N", "style": "ghost"},
+                {"id": "abort", "label": "中止", "key": "X", "style": "ghost"}
+            ]
+        })
+    }
+
+    #[test]
+    fn mirrored_child_approval_stays_on_the_lead_until_the_human_decides() {
+        let store = Arc::new(EventStore::demo().unwrap());
+        let hub = Arc::new(EventHub::new(32));
+        let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
+        let state = AppState::new(store.clone(), hub.clone(), runtime);
+        let project = store
+            .create_project("repo", "/tmp/squad", "main", "")
+            .unwrap();
+        let lead = squad_seat(&store, &project.id, "lead", None);
+        let first = squad_seat(&store, &project.id, "engineer", Some(&lead.id));
+        let second = squad_seat(&store, &project.id, "engineer", Some(&lead.id));
+
+        for (child, card_id) in [(&first, "card-a"), (&second, "card-b")] {
+            let (event, _) = store
+                .append_event(NewEvent {
+                    task_id: Some(child.id.clone()),
+                    project_id: project.id.clone(),
+                    source: EventSource::Harness,
+                    kind: EventKind::DecisionRequired,
+                    payload: permission_card(card_id),
+                })
+                .unwrap();
+            coordinator::report_task_transition(&store, &hub, &event, Some(child));
+        }
+        assert_eq!(store.get_task(&lead.id).unwrap().state, TaskState::Blocked);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(crate::harness::verify_gate::complete_turn_or_rework(
+                &store,
+                &hub,
+                &lead,
+                std::path::Path::new("/tmp/squad"),
+                "still coordinating",
+                0,
+                0,
+                None,
+            ))
+            .unwrap();
+        let lead_events = store.get_task_detail(&lead.id).unwrap().events;
+        assert_eq!(
+            lead_events
+                .iter()
+                .filter(|event| event.kind == EventKind::DecisionRequired)
+                .count(),
+            2
+        );
+        assert_eq!(store.get_task(&lead.id).unwrap().state, TaskState::Blocked);
+
+        resolve_decision_inner(
+            state.clone(),
+            lead.id.clone(),
+            "card-a".into(),
+            BlockedKind::Permission,
+            "reject".into(),
+            "拒绝".into(),
+        )
+        .unwrap();
+        assert_eq!(store.get_task(&first.id).unwrap().state, TaskState::Failed);
+        assert_eq!(
+            store.get_task(&second.id).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(store.get_task(&lead.id).unwrap().state, TaskState::Blocked);
+        assert_eq!(
+            store.get_task(&lead.id).unwrap().squad_phase.as_deref(),
+            Some("executing")
+        );
+
+        resolve_decision_inner(
+            state,
+            lead.id.clone(),
+            "card-b".into(),
+            BlockedKind::Permission,
+            "abort".into(),
+            "中止".into(),
+        )
+        .unwrap();
+        assert_eq!(store.get_task(&second.id).unwrap().state, TaskState::Failed);
+        let lead = store.get_task(&lead.id).unwrap();
+        assert_eq!(lead.squad_phase.as_deref(), Some("executing"));
+        assert_ne!(lead.state, TaskState::Failed);
     }
 }

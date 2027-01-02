@@ -520,22 +520,6 @@
   overflow-wrap: anywhere;
 }
 
-.lead-review-box {
-  margin-top: 6px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-subtle);
-  border-left: 2px solid var(--sig-quota);
-  border-radius: var(--radius-sm);
-  background: var(--sig-quota-bg);
-  color: var(--text-primary);
-  font-size: 12.5px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
 .timeline-toggle {
   display: inline-flex;
   align-items: center;
@@ -1219,12 +1203,18 @@
   transition: color 180ms ease, opacity 180ms ease;
 }
 
-.squad-mode-hint.squad {
-  color: #5E6AD2;
+.squad-roles,
+.squad-roles label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
-[data-theme="carbon"] .squad-mode-hint.squad, :root:not([data-theme="paper"]) .squad-mode-hint.squad {
-  color: #818CF8;
+.squad-roles {
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 .squad-agent-pill {
@@ -1485,6 +1475,35 @@
 
 .who-overlay .actor-name {
   font-size: 13px;
+}
+
+.who-squad {
+  margin: 0 10px 6px 18px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border-strong);
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.who-squad summary {
+  padding: 5px 0;
+  cursor: pointer;
+}
+
+.who-squad summary:hover {
+  color: var(--text-primary);
+}
+
+.who-member,
+.who-member > div {
+  margin-left: 12px;
+  line-height: 1.5;
+}
+
+.who-member .mono {
+  color: var(--text-muted);
+  font-size: 11px;
 }
 
 .who-overlay .actor-pill,

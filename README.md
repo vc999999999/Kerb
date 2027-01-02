@@ -72,10 +72,10 @@
 
 | 能力 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| 非阻塞 Coordinator 规则快路径 | 已实现并验证 | 支持 `/status` 查进度、多行/分号批量并发派发、模板前缀（`/brief` `/data` `/bug` `/feat` `/refactor` `/test`）。 |
-| 可选只读 LLM `/plan` 规划器 | 实验性 · 平台受限 | 仅支持 `claude_code` / `codex`，15s 超时（Unix 进程组强杀）后自动降级为确定性规则拆解；可通过 `KERB_DISABLE_LLM_PLANNER=1` 关闭。 |
-| 关键跃迁 3 句摘要器 | 已实现并验证 | 当前为确定性摘要与错误提取（≤3 句 / ≤120 字），未接入独立在线摘要模型。 |
-| SQLite 版本迁移与备份 | 已实现并验证 | 基于 `PRAGMA user_version` 原子迁移（当前 v10，含 FTS5 个人记忆 `search_id` 映射、`project_sql_guards` 项目级 SQL 守卫、Harness DNA 与 Autopilot 派发实例），升级前自动生成 `*.bak-v<N>` 备份。 |
+| 非阻塞 Coordinator 快路径 | 已实现 | `/status` 查进度，单选 `/plan` 可编辑完整需求，仅 `并行：` 显式列表批量派发；支持原有模板前缀。 |
+| 小队协作 | 实验性 · Unix | 目前支持 Claude Code + Codex。多选启动一个只读 Lead，使用 `kerb-ctl` 提交计划，确认后派工、接力与审查。见 [五条红线](docs/PRD.md#小队协作的五条红线)。 |
+| 关键跃迁 3 句摘要器 | 已实现 | 确定性摘要与错误提取；可选本地 Magpie 压缩长回复，不参与派工或审查。 |
+| SQLite 版本迁移与备份 | 已实现 | 基于 `PRAGMA user_version` 原子迁移（当前 v11，含小队拓扑），升级前自动生成 `*.bak-v<N>` 备份。 |
 | >64KB 大日志外置与冷数据压缩 | 已实现并验证 | 超大 payload 自动落盘至 `KERB_BLOBS_DIR` 并记录 `blob_offloaded`；支持压缩 30 天前已合并/归档任务的工具明细。 |
 | CI 自动化验证 | 已实现并验证 | `.github/workflows/ci.yml` 在 `macos-latest` 上执行 `pnpm build`、`cargo fmt`、`cargo clippy -D warnings`、`cargo build --bins`、`cargo test` 与 Playwright Chromium UI E2E。 |
 | Linux / Windows 支持 | 暂未支持 · 非目标 | 目前仅在 macOS 完整验证；Windows 暂未实现单实例锁、进程组信号回收与 `sandbox-exec`。 |
@@ -116,7 +116,7 @@ pnpm tauri:dev:demo
 | `KERB_OPENCODE_BIN` | 显式覆盖 `opencode` 可执行文件绝对路径 | 自动探测 |
 | `KERB_CLAUDE_BIN` | 显式覆盖 `claude` 可执行文件绝对路径 | 自动探测 |
 | `KERB_CODEX_BIN` | 显式覆盖 `codex` 可执行文件绝对路径 | 自动探测 |
-| `KERB_DISABLE_LLM_PLANNER` | 设为任意值可禁用只读 LLM `/plan` 规划器 | 未设置 |
+| `KERB_DISABLE_BRAIN` | 设为 `1` 禁用可选 Magpie 长回复摘要 | 未设置 |
 
 ### 本地验证与测试
 
@@ -136,6 +136,7 @@ cd ..
 python3 -m pip install -r tests/requirements.txt
 python3 -m playwright install --only-shell chromium
 pnpm test:e2e
+python3 tests/squad_ui.py
 ```
 
 ---

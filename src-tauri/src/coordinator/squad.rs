@@ -445,6 +445,24 @@ pub fn spawn(
                 &item.scope_hint,
                 None,
             )?;
+            // A verified delivery is final. Spawning the same item again would start
+            // a fresh branch from the default base and silently drop the reviewed
+            // commits, so rework goes through `steer`. A failed attempt may be
+            // started over.
+            if children
+                .iter()
+                .rev()
+                .filter(|t| t.squad_role.as_deref() == Some("engineer"))
+                .any(|t| {
+                    t.state == TaskState::Done
+                        && initial(store, &t.id).is_ok_and(|v| v["assignment"] == item.title)
+                })
+            {
+                return Err(format!(
+                    "{} 已完成并通过校验，请用 steer 返工，不要重复派发",
+                    item.title
+                ));
+            }
             let adapter = req
                 .adapter
                 .filter(|a| *a != "auto")
@@ -584,15 +602,16 @@ pub async fn stop(
     runtime: &RuntimeManager,
     id: &str,
 ) -> Result<HubEnvelope, String> {
-    let (parent, children) = {
+    let (parent, children, was_stopped) = {
         let _guard = lock(id)?;
         let parent = lead(store, id)?;
         let phase = parent.squad_phase.as_deref().ok_or("缺少小队阶段")?;
-        if phase != "stopped" {
+        let was_stopped = phase == "stopped";
+        if !was_stopped {
             transition(store, id, phase, "stopped")?;
         }
         let children = store.list_children(id).map_err(|e| e.to_string())?;
-        (parent, children)
+        (parent, children, was_stopped)
     };
     for t in children.iter().chain([&parent]) {
         runtime.cancel_task(&t.id);
@@ -619,11 +638,25 @@ pub async fn stop(
             },
         )
     };
-    for child in children
-        .iter()
-        .filter(|t| t.state.is_active_background() || t.state == TaskState::Blocked)
-    {
+    let open = |t: &Task| t.state.is_active_background() || t.state == TaskState::Blocked;
+    for child in children.iter().filter(|t| open(t)) {
         stopped(child)?;
     }
-    stopped(&parent)
+    // The first stop always closes the Lead, even from `ready`. A repeated stop
+    // must not rewrite that terminal record; it only finishes members an
+    // earlier timed-out attempt left open, and echoes the Lead's last event.
+    if !was_stopped || open(&parent) {
+        return stopped(&parent);
+    }
+    let event = store
+        .get_task_detail(&parent.id)
+        .map_err(|e| e.to_string())?
+        .events
+        .pop()
+        .ok_or("缺少小队停写记录")?;
+    Ok(HubEnvelope {
+        event,
+        task: store.get_task(&parent.id).ok(),
+        toast: None,
+    })
 }

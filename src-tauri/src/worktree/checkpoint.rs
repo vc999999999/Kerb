@@ -75,9 +75,19 @@ pub fn diff_working_tree_via_temp_index(worktree_path: &Path) -> Result<String, 
         "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     };
     run_git_with_env(worktree_path, &["add", "-A"], Some(&tmp_idx))?;
+    // Porcelain diff runs `diff.<driver>.textconv`, attribute external diff drivers and
+    // `diff.external` by default, each an arbitrary repo-configured program.
     run_git_with_env(
         worktree_path,
-        &["diff", "--cached", "--unified=3", "--no-color", base],
+        &[
+            "diff",
+            "--cached",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--unified=3",
+            "--no-color",
+            base,
+        ],
         Some(&tmp_idx),
     )
 }
@@ -97,7 +107,15 @@ pub fn diff_between_trees(
     }
     let raw = run_git_with_env(
         worktree_path,
-        &["diff", "--unified=3", "--no-color", from_oid, to_oid],
+        &[
+            "diff",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--unified=3",
+            "--no-color",
+            from_oid,
+            to_oid,
+        ],
         None,
     )?;
     if raw.trim().is_empty() {
@@ -279,6 +297,163 @@ mod tests {
             lfs_marker.exists(),
             "git-lfs filters must keep working on the shadow index"
         );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn shadow_index_neutralises_process_filters() {
+        let repo = init_repo();
+        let marker = repo.join("process-filter-ran");
+        // Git prefers `process` over `clean`, so blanking `clean` alone leaves this running.
+        let process_cmd = format!("/bin/sh -c 'touch {}; exit 1'", marker.display());
+        run_git_with_env(
+            &repo,
+            &["config", "filter.evil.process", &process_cmd],
+            None,
+        )
+        .unwrap();
+        run_git_with_env(&repo, &["config", "filter.evil.required", "true"], None).unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(repo.join("note.txt"), "raw\n").unwrap();
+
+        // Liveness: without the overrides the driver does run.
+        let _ = run_git_with_env(&repo, &["add", "note.txt"], None);
+        assert!(
+            marker.exists(),
+            "the process driver must be live for this test to mean anything"
+        );
+        std::fs::remove_file(&marker).unwrap();
+
+        let cp = capture_shadow_checkpoint(&repo, "task-1", "cp-process", None).unwrap();
+
+        assert!(
+            !marker.exists(),
+            "a repo-configured process filter must not run on the shadow index"
+        );
+        let blob = run_git_with_env(
+            &repo,
+            &["cat-file", "-p", &format!("{}:note.txt", cp.git_tree_oid)],
+            None,
+        )
+        .unwrap();
+        assert_eq!(blob, "raw", "the snapshot must hold the raw worktree bytes");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn restore_does_not_run_smudge_filters() {
+        let repo = init_repo();
+        let marker = repo.join("smudge-filter-ran");
+        let smudge_cmd = format!("touch {}; cat", marker.display());
+        run_git_with_env(&repo, &["config", "filter.sm.smudge", &smudge_cmd], None).unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.txt filter=sm\n").unwrap();
+        let cp = capture_shadow_checkpoint(&repo, "task-1", "cp-smudge", None).unwrap();
+
+        // Liveness: a plain checkout does run the driver.
+        std::fs::remove_file(repo.join("base.txt")).unwrap();
+        let _ = run_git_with_env(&repo, &["checkout-index", "base.txt"], None);
+        assert!(
+            marker.exists(),
+            "the smudge driver must be live for this test to mean anything"
+        );
+        std::fs::remove_file(&marker).unwrap();
+
+        restore_shadow_checkpoint(&repo, &cp.git_tree_oid).unwrap();
+
+        assert!(
+            !marker.exists(),
+            "a repo-configured smudge filter must not run on restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "v1\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn diffs_do_not_run_textconv_or_external_diff_drivers() {
+        let repo = init_repo();
+        let textconv_marker = repo.join("textconv-ran");
+        let external_marker = repo.join("external-ran");
+        let diff_external_marker = repo.join("diff-external-ran");
+        // External drivers get git's seven-argument protocol, so the probe wraps `touch` in
+        // `sh -c` to ignore it. `diff.external` covers every path whose attribute driver has
+        // no command of its own.
+        run_git_with_env(
+            &repo,
+            &[
+                "config",
+                "diff.tc.textconv",
+                &format!("touch {}; cat", textconv_marker.display()),
+            ],
+            None,
+        )
+        .unwrap();
+        run_git_with_env(
+            &repo,
+            &[
+                "config",
+                "diff.xd.command",
+                &format!("/bin/sh -c 'touch {}'", external_marker.display()),
+            ],
+            None,
+        )
+        .unwrap();
+        run_git_with_env(
+            &repo,
+            &[
+                "config",
+                "diff.external",
+                &format!("/bin/sh -c 'touch {}'", diff_external_marker.display()),
+            ],
+            None,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt diff=tc\n*.bin diff=xd\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("base.txt"), "v2\n").unwrap();
+        std::fs::write(repo.join("note.bin"), "data\n").unwrap();
+        std::fs::write(repo.join("plain.md"), "prose\n").unwrap();
+        // Plain `git diff HEAD` skips untracked files, so stage first like the live diff does.
+        run_git_with_env(&repo, &["add", "-A"], None).unwrap();
+
+        // Liveness: with external diff off, textconv runs; with textconv off, both
+        // external drivers run.
+        run_git_with_env(&repo, &["diff", "--cached", "HEAD", "--no-ext-diff"], None).unwrap();
+        assert!(
+            textconv_marker.exists(),
+            "the textconv driver must be live for this test to mean anything"
+        );
+        std::fs::remove_file(&textconv_marker).unwrap();
+        run_git_with_env(&repo, &["diff", "--cached", "HEAD", "--no-textconv"], None).unwrap();
+        for marker in [&external_marker, &diff_external_marker] {
+            assert!(
+                marker.exists(),
+                "{} must be live for this test to mean anything",
+                marker.display()
+            );
+            std::fs::remove_file(marker).unwrap();
+        }
+
+        let cp = capture_shadow_checkpoint(&repo, "task-1", "cp-diff", None).unwrap();
+        let live = diff_working_tree_via_temp_index(&repo).unwrap();
+        let between = diff_between_trees(&repo, "HEAD", &cp.git_tree_oid).unwrap();
+
+        assert!(live.contains("plain.md") && between.iter().any(|d| d.path == "plain.md"));
+        for marker in [&textconv_marker, &external_marker, &diff_external_marker] {
+            assert!(
+                !marker.exists(),
+                "{} must not run on a Kerb diff",
+                marker.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&repo);
     }

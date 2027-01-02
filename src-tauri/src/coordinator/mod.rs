@@ -1,5 +1,8 @@
 //! Non-blocking project Coordinator Bot:
-//! - Parses user messages into either status queries or parallel multi-task Worktree dispatches
+//! - Routes each message by the PRD's entry rule: `/status`, a solo `/plan` preview, an
+//!   explicit `并行：` batch, or one intact request. Two or more selected agents start a
+//!   read-only Lead (`squad.rs`) that reads the real code and proposes the plan; natural
+//!   language is never split on punctuation.
 //! - Injects customizable per-project `coordinator_instructions` into spawned ACP prompts
 //! - Enforces silent discipline: emits structured 5-second transition cards to the coordinator
 //!   stream ONLY on `Blocked`, `Failed`, or `Done` (never on `Running` / `ToolCallBatch`)

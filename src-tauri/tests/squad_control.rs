@@ -326,6 +326,52 @@ async fn spawn_refuses_to_redispatch_a_delivered_item_but_allows_a_failed_one() 
     assert_ne!(restarted["data"]["id"], b["data"]["id"]);
 }
 
+/// A first stop closes the Lead even from `ready`. A repeated stop writes no
+/// second terminal record; it echoes the first one by event id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_stop_writes_the_lead_record_once() {
+    let store = Arc::new(EventStore::demo().unwrap());
+    let hub = Arc::new(EventHub::new(64));
+    let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
+    let pid = store.list_projects().unwrap().remove(0).id;
+    let lead = dispatch(&store, &hub, &runtime, &pid).await;
+    // Park the Lead at `ready` (reviewed, awaiting acceptance), then stop it.
+    for (from, to) in [
+        ("scouting", "executing"),
+        ("executing", "reviewing"),
+        ("reviewing", "ready"),
+    ] {
+        assert!(store.set_squad_phase(&lead.id, from, to).unwrap());
+    }
+    coordinator::append_and_broadcast(
+        &store,
+        &hub,
+        NewEvent {
+            task_id: Some(lead.id.clone()),
+            project_id: pid.clone(),
+            source: EventSource::Coordinator,
+            kind: EventKind::AcceptanceReady,
+            payload: json!({"summary":"reviewed"}),
+        },
+    )
+    .unwrap();
+    assert_eq!(store.get_task(&lead.id).unwrap().state, TaskState::Done);
+
+    let first = squad::stop(&store, &hub, &runtime, &lead.id).await.unwrap();
+    let closed = store.get_task(&lead.id).unwrap();
+    assert_eq!(closed.state, TaskState::Failed);
+    assert_eq!(closed.squad_phase.as_deref(), Some("stopped"));
+
+    let second = squad::stop(&store, &hub, &runtime, &lead.id).await.unwrap();
+    assert_eq!(second.event.event_id, first.event.event_id);
+    let events = store.get_task_detail(&lead.id).unwrap().events;
+    let written: Vec<_> = events
+        .iter()
+        .filter(|e| e.payload["stage"] == "小队已停写")
+        .collect();
+    assert_eq!(written.len(), 1, "{events:?}");
+}
+
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {

@@ -255,13 +255,15 @@ mod tests {
         let lfs_marker = repo.join("lfs-filter-ran");
 
         let custom_cmd = format!("touch {}; cat", custom_marker.display());
-        // The keep-path keys on the command naming git-lfs, as a real LFS filter does.
+        // The keep-path keys on the command naming git-lfs, not on the driver name. A driver
+        // called `lfs` would inherit a runner's global `filter.lfs.process`, which git prefers
+        // over `clean`, so the probe uses a name of its own.
         let lfs_cmd = format!("touch {}; echo git-lfs; cat", lfs_marker.display());
         run_git_with_env(&repo, &["config", "filter.marker.clean", &custom_cmd], None).unwrap();
-        run_git_with_env(&repo, &["config", "filter.lfs.clean", &lfs_cmd], None).unwrap();
+        run_git_with_env(&repo, &["config", "filter.lfsprobe.clean", &lfs_cmd], None).unwrap();
         std::fs::write(
             repo.join(".gitattributes"),
-            "*.txt filter=marker\n*.bin filter=lfs\n",
+            "*.txt filter=marker\n*.bin filter=lfsprobe\n",
         )
         .unwrap();
         std::fs::write(repo.join("note.txt"), "hello\n").unwrap();

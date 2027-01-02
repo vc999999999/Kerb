@@ -7,9 +7,9 @@ const SEED_KEY: &str = "seeded_v1";
 const ONE_GB: i64 = 1024 * 1024 * 1024;
 
 impl EventStore {
-    /// Seeds a single realistic demo project aligned with `docs/prototype.html`
-    /// only on the very first run. Once `seeded_v1` is written to `meta`,
-    /// subsequent launches strictly reflect persisted SQLite state.
+    /// Seeds a single realistic demo project only on the very first run.
+    /// Once `seeded_v1` is written to `meta`, subsequent launches strictly reflect
+    /// persisted SQLite state.
     pub(super) fn seed_demo_if_first_run(&self) -> Result<bool, StoreError> {
         if !self.is_demo() {
             return Err(StoreError::Mode("Live 模式禁止演示数据"));

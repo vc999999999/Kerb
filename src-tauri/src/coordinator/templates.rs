@@ -1,5 +1,5 @@
 //! Built-in Task Templates (`/bug`, `/feat`, `/refactor`, `/test`).
-//! Follows `ade.md`: keep one unified worker, inject constraints and quota defaults via templates.
+//! Follows `docs/PRD.md`: keep one unified worker, inject constraints and quota defaults via templates.
 
 use crate::protocol::GlobalSettings;
 use serde::{Deserialize, Serialize};

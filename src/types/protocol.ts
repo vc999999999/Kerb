@@ -43,6 +43,10 @@ export interface Project {
 export interface Task {
   id: string;
   project_id: string;
+  parent_task_id?: string | null;
+  squad_role?: "lead" | "engineer" | "reviewer" | null;
+  base_ref?: string | null;
+  squad_phase?: "scouting" | "plan_pending" | "executing" | "reviewing" | "ready" | "stopped" | null;
   title: string;
   state: TaskState;
   blocked_kind: BlockedKind | null;
@@ -146,11 +150,6 @@ interface ExperienceSuggestion {
   suggested_guard_pattern?: string | null;
 }
 
-interface LeadReviewNotice {
-  verdict: string;
-  rework_note?: string | null;
-}
-
 export interface AcceptanceReadyPayload {
   summary: string;
   changed_files: ChangedFileStat[];
@@ -159,7 +158,7 @@ export interface AcceptanceReadyPayload {
   test_label?: string;
   diff_files?: DiffFileSnapshot[];
   experience_suggestion?: ExperienceSuggestion | null;
-  lead_review?: LeadReviewNotice | null;
+  head_oid?: string;
 }
 
 export type ExternalOpenTarget = "cursor" | "vscode" | "zed" | "terminal" | "finder";

@@ -1,4 +1,5 @@
 import {
+  activePlanSession,
   allCapsules,
   appStore,
   cancelActivePlan,
@@ -41,7 +42,7 @@ function dismissTopLayer(): void {
   if (appStore.repoModalOpen) return setAppStore("repoModalOpen", false);
   if (appStore.ambientPopover !== null) return setAppStore("ambientPopover", null);
   if (appStore.whoOpen) return setAppStore("whoOpen", false);
-  if (expandedCapsule()?.kind === "plan" && appStore.planDraft?.editing) return togglePlanEditing();
+  if (expandedCapsule()?.kind === "plan" && activePlanSession()?.draft.editing) return togglePlanEditing();
   if (expandedCapsule()?.kind === "running") collapseExpandedCard();
 }
 

@@ -46,12 +46,9 @@ pub fn resolve_control_sock_path() -> PathBuf {
 #[cfg(unix)]
 mod imp {
     use super::*;
-    use crate::adapters::opencode_acp::AcpSpawnConfig;
-    use crate::coordinator;
+    use crate::coordinator::squad;
     use crate::harness::dna;
-    use crate::protocol::{
-        new_id, EventKind, EventSource, HarnessProposalCreateInput, PlanTaskItem, Task, TaskState,
-    };
+    use crate::protocol::{EventKind, EventSource, HarnessProposalCreateInput, TaskState};
     use crate::worktree;
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
@@ -61,19 +58,20 @@ mod imp {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::time::Duration;
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Deserialize)]
     struct LeadRequest {
         cmd: String,
         #[serde(default)]
         project_id: Option<String>,
         #[serde(default)]
         title: Option<String>,
-        #[serde(default)]
-        prompt: Option<String>,
+        parent_task_id: Option<String>,
+        squad_role: Option<String>,
+        base_ref: Option<String>,
+        #[serde(default, alias = "tasks")]
+        items: Vec<squad::Assignment>,
         #[serde(default)]
         adapter: Option<String>,
-        #[serde(default)]
-        template: Option<String>,
         #[serde(default)]
         task_id: Option<String>,
         #[serde(default)]
@@ -165,6 +163,14 @@ mod imp {
             "adapter_kind": detail.task.adapter_kind,
             "stage": detail.task.stage,
             "branch_name": detail.task.branch_name,
+            "parent_task_id": detail.task.parent_task_id,
+            "squad_role": detail.task.squad_role,
+            "squad_phase": detail.task.squad_phase,
+            "base_ref": detail.task.base_ref,
+            "head_oid": acceptance.and_then(|e| e.payload.get("head_oid")),
+            "review_approved": acceptance.and_then(|e| e.payload.get("review_approved")),
+            "review_feedback": acceptance.and_then(|e| e.payload.get("review_feedback")),
+            "verify_gate_report": detail.events.iter().rev().find_map(|e| e.payload.get("verify_gate_report")),
             "last_error_summary": detail.task.last_error_summary,
             "acceptance_summary": acceptance.and_then(|e| e.payload.get("summary")),
             "test_status": acceptance.and_then(|e| e.payload.get("test_status")),
@@ -189,6 +195,10 @@ mod imp {
                     "adapter_kind": t.adapter_kind,
                     "stage": t.stage,
                     "branch_name": t.branch_name,
+                    "parent_task_id": t.parent_task_id,
+                    "squad_role": t.squad_role,
+                    "squad_phase": t.squad_phase,
+                    "base_ref": t.base_ref,
                     "updated_at": t.updated_at,
                 })
             })
@@ -210,45 +220,23 @@ mod imp {
         runtime: &Arc<RuntimeManager>,
         req: LeadRequest,
     ) -> Result<Value, String> {
-        let pid = resolve_project_id(store, req.project_id.as_deref())?;
-        let title = req.title.unwrap_or_default();
-        let prompt = req.prompt.unwrap_or_default();
-        if title.trim().is_empty() || prompt.trim().is_empty() {
-            return Err("spawn 需要 title 和 prompt".into());
-        }
-        let settings = store.get_global_settings();
-        let item = PlanTaskItem {
-            id: new_id(),
-            title,
-            prompt,
-            template: req.template,
-            adapter_kind: None,
-            scope_hint: String::new(),
-            disk_limit_mb: settings.default_disk_limit_mb,
-            timeout_secs: settings.default_timeout_secs,
-            max_errors: settings.default_max_errors,
-        };
-        let mut created = coordinator::dispatch_plan_items_with_adapter::<
-            fn(&Task, usize) -> Option<AcpSpawnConfig>,
-        >(
+        let task = squad::spawn(
             store,
             hub,
             runtime,
-            &pid,
-            &[item],
-            None,
-            req.adapter.as_deref(),
+            squad::Spawn {
+                parent: req
+                    .parent_task_id
+                    .as_deref()
+                    .ok_or("spawn 需要 parent_task_id")?,
+                project: req.project_id.as_deref(),
+                role: req.squad_role.as_deref().ok_or("spawn 需要 squad_role")?,
+                title: req.title.as_deref().ok_or("spawn 需要 title")?,
+                adapter: req.adapter.as_deref(),
+                base: req.base_ref.as_deref(),
+            },
         )?;
-        let t = created.pop().ok_or("未能创建任务")?;
-        Ok(json!({
-            "id": t.id,
-            "project_id": t.project_id,
-            "title": t.title,
-            "state": t.state.as_str(),
-            "adapter_kind": t.adapter_kind,
-            "branch_name": t.branch_name,
-            "worktree_path": t.worktree_path,
-        }))
+        Ok(json!(task))
     }
 
     async fn cmd_wait(
@@ -262,36 +250,78 @@ mod imp {
         }
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(300).clamp(1, 3600));
         let deadline = tokio::time::Instant::now() + timeout;
-        let pending: HashSet<&str> = task_ids.iter().map(String::as_str).collect();
         let mut rx = hub.subscribe();
+        let mut targets: HashSet<String> = task_ids.iter().cloned().collect();
+        let mut projects = HashSet::new();
+        for id in task_ids {
+            let task = store.get_task(id).map_err(|e| e.to_string())?;
+            projects.insert(task.project_id);
+            targets.extend(task.parent_task_id);
+        }
+        let mut until = deadline;
+        let mut human = None;
+        let mut timed_out = false;
         loop {
-            let all_done = pending.iter().all(|id| {
-                store
-                    .get_task(id)
-                    .map(|t| is_terminal_for_wait(t.state))
-                    .unwrap_or(true)
-            });
-            if all_done || tokio::time::Instant::now() >= deadline {
+            let done = task_ids
+                .iter()
+                .filter(|id| {
+                    store
+                        .get_task(id)
+                        .map(|t| {
+                            // A child's permission / quota card is being resolved
+                            // through the Lead. Do not ask the model to approve it.
+                            is_terminal_for_wait(t.state)
+                                && !(t.parent_task_id.is_some()
+                                    && t.state == TaskState::Blocked
+                                    && matches!(
+                                        t.blocked_kind,
+                                        Some(
+                                            crate::protocol::BlockedKind::Permission
+                                                | crate::protocol::BlockedKind::Quota
+                                        )
+                                    ))
+                        })
+                        .unwrap_or(true)
+                })
+                .count();
+            let now = tokio::time::Instant::now();
+            if done > 0 {
+                until = until.min(now + Duration::from_millis(1500));
+            }
+            if done == task_ids.len() || now >= until {
+                timed_out = done == 0;
                 break;
             }
-            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let _ = tokio::time::timeout(remain.min(Duration::from_secs(2)), rx.recv()).await;
+            if let Ok(Ok(env)) =
+                tokio::time::timeout_at(until.min(now + Duration::from_secs(2)), rx.recv()).await
+            {
+                let e = env.event;
+                if e.source == EventSource::User
+                    && projects.contains(&e.project_id)
+                    && e.task_id.as_ref().is_none_or(|id| targets.contains(id))
+                    && matches!(
+                        e.kind,
+                        EventKind::Message
+                            | EventKind::DecisionResolved
+                            | EventKind::ReviewCommentsSent
+                            | EventKind::StateChanged
+                    )
+                {
+                    human = Some(e.payload);
+                    break;
+                }
+            }
         }
-        let mut timed_out = false;
         let tasks: Vec<Value> = task_ids
             .iter()
             .map(|tid| match summarize_task(store, tid) {
-                Ok(val) => {
-                    let st = val.get("state").and_then(Value::as_str).unwrap_or("queued");
-                    if !is_terminal_for_wait(TaskState::from_db(st)) {
-                        timed_out = true;
-                    }
-                    val
-                }
+                Ok(val) => val,
                 Err(e) => json!({ "id": tid, "error": e }),
             })
             .collect();
-        Ok(json!({ "timed_out": timed_out, "tasks": tasks }))
+        Ok(
+            json!({ "timed_out": timed_out, "tasks": tasks, "interrupted_by_human":human.is_some(),"human_input":human }),
+        )
     }
 
     fn cmd_steer(
@@ -312,20 +342,8 @@ mod imp {
         if task.state.is_hidden_archive() {
             return Err("任务已归档".into());
         }
-        if runtime.is_task_running(&tid) {
-            let live = runtime.steer_running_task(&tid, body.trim().to_string())?;
-            return Ok(json!({ "delivered": if live { "live_steer" } else { "queued" } }));
-        }
-        crate::coordinator::resume_task_with_message(
-            store,
-            hub,
-            runtime,
-            &tid,
-            EventSource::Coordinator,
-            &body,
-            "继续执行总指挥指令...",
-        )?;
-        Ok(json!({ "delivered": "resumed_turn" }))
+        squad::steer(store, hub, runtime, &task, &body)?;
+        Ok(json!({ "delivered": true }))
     }
 
     fn cmd_diff(store: &EventStore, task_id: Option<&str>) -> Result<Value, String> {
@@ -337,9 +355,45 @@ mod imp {
             .get_project(&task.project_id)
             .map_err(|e| e.to_string())?;
         let wt = worktree::task_workspace(&project, &task)?;
-        let diff = worktree::collect_worktree_diff(&wt).map_err(|e| e.to_string())?;
+        let base = squad::initial(store, task.parent_task_id.as_deref().unwrap_or(tid))
+            .ok()
+            .and_then(|v| v["start_oid"].as_str().map(str::to_owned))
+            .unwrap_or(project.default_branch);
+        let (head_oid, mut diff) = worktree::squad_snapshot(&wt, &base)?;
+        // Charge serialized bytes (including JSON escaping), never split a UTF-8 line.
+        let mut budget = 256 * 1024usize;
+        let mut truncated = false;
+        diff.diff_files.retain_mut(|file| {
+            let mut left = budget.min(64 * 1024);
+            let mut lines = std::mem::take(&mut file.lines);
+            let overhead = serde_json::to_vec(file).unwrap_or_default().len() + 64;
+            if overhead > left {
+                truncated = true;
+                return false;
+            }
+            left -= overhead;
+            budget -= overhead;
+            for line in lines.drain(..) {
+                let cost = serde_json::to_vec(&line).unwrap_or_default().len() + 1;
+                if cost > left {
+                    file.omitted_lines += 1;
+                    file.truncated = true;
+                    left = 0;
+                } else {
+                    left -= cost;
+                    budget -= cost;
+                    file.lines.push(line);
+                }
+            }
+            truncated |= file.truncated;
+            true
+        });
         Ok(json!({
             "task_id": tid,
+            "head_oid":head_oid,
+            "base_oid":base,
+            "diff_files":diff.diff_files,
+            "truncated":truncated,
             "changed_files": diff.changed_files,
             "disk_usage_bytes": diff.disk_usage_bytes,
         }))
@@ -376,6 +430,23 @@ mod imp {
     ) -> LeadResponse {
         let res = match req.cmd.as_str() {
             "status" => cmd_status(store, req.project_id.as_deref()),
+            "plan" => squad::propose(
+                store,
+                hub,
+                req.parent_task_id.as_deref().unwrap_or_default(),
+                req.items,
+            ),
+            "stop_squad" => squad::stop(
+                store,
+                hub,
+                runtime,
+                req.parent_task_id
+                    .as_deref()
+                    .or(req.task_id.as_deref())
+                    .unwrap_or_default(),
+            )
+            .await
+            .map(|_| json!({"stopped":true,"message":"已停写"})),
             "spawn" => cmd_spawn(store, hub, runtime, req),
             "wait" => cmd_wait(store, hub, &req.task_ids, req.timeout_secs).await,
             "steer" => cmd_steer(store, hub, runtime, req),
@@ -476,6 +547,7 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::protocol::new_id;
         use std::os::unix::net::UnixStream as StdUnixStream;
 
         fn send_cmd(sock: &PathBuf, payload: Value) -> Value {

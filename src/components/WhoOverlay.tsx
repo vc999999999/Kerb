@@ -1,17 +1,19 @@
-import { For, Show, type JSX } from "solid-js";
+import { createMemo, For, Show, type JSX } from "solid-js";
 import {
   appStore,
   closeWho,
   decisionTasks,
+  ensureTaskDetail,
   getLatestAcceptance,
-  pendingPlan,
+  getUnresolvedDecision,
+  pendingPlans,
   readyTasks,
   runningTasks,
   toggleExpandCard,
 } from "../store/appStore";
 import { t } from "../i18n";
 import type { Task } from "../types/protocol";
-import { formatElapsed } from "../utils/format";
+import { formatElapsed, formatHHMM } from "../utils/format";
 import { AgentIcon, agentDisplayName } from "./ui/AgentIcon";
 import { DotMatrix } from "./ui/DotMatrix";
 import { PhIcon } from "./ui/PhIcon";
@@ -43,6 +45,49 @@ function WhoGroup(props: { group: Group; title: string; count: number; children:
   );
 }
 
+function SquadProgress(props: { parentId: string; projectId: string }) {
+  const members = createMemo(() => appStore.tasks.filter((task) =>
+    task.parent_task_id === props.parentId && task.project_id === props.projectId && task.state !== "deleted",
+  ));
+  return (
+    <Show when={members().length}>
+      <details class="who-squad">
+        <summary>{t("Squad progress", "小队进展")} · {members().length}</summary>
+        {/* Key by ID so fresh task snapshots don't close an open disclosure. */}
+        <For each={members().map((member) => member.id)}>
+          {(id) => {
+            const task = () => members().find((member) => member.id === id)!;
+            const summary = () => getUnresolvedDecision(id)?.summary ||
+              task().last_error_summary || getLatestAcceptance(id)?.summary;
+            return (
+              <details
+                class="who-member"
+                onToggle={(e) => {
+                  if (e.currentTarget.open) void ensureTaskDetail(id);
+                }}
+              >
+                <summary>
+                  <span class="actor-badge">
+                    {task().squad_role === "reviewer" ? t("Reviewer", "审查") : t("Engineer", "工程师")}
+                    {" · "}{agentDisplayName(task().adapter_kind)}
+                  </span>
+                  {" "}{task().title} · {task().state}
+                </summary>
+                <div>{formatHHMM(task().updated_at)} · {task().stage}</div>
+                <Show when={summary()}>{(text) => <div>{text()}</div>}</Show>
+                <div class="mono">
+                  <Show when={task().base_ref}>{(base) => <>{base()} → </>}</Show>
+                  {task().branch_name}
+                </div>
+              </details>
+            );
+          }}
+        </For>
+      </details>
+    </Show>
+  );
+}
+
 function WhoRow(props: {
   task: Task;
   group: Group;
@@ -56,24 +101,30 @@ function WhoRow(props: {
       ? `decision ${props.task.blocked_kind === "quota" ? "quota" : ""}`
       : props.group;
   return (
-    <button
-      type="button"
-      class={`actor-pill ${variant()}`}
-      data-color={props.color}
-      data-state={props.group === "running" ? "active" : undefined}
-      data-card-id={id()}
-      aria-pressed={appStore.expandedCardId === id()}
-      onClick={() => toggleExpandCard(id())}
-    >
-      <span class="actor-icon" aria-hidden="true">
-        {props.icon}
-      </span>
-      <span class="actor-name">{props.task.title}</span>
-      <span class="actor-agent" title={agentDisplayName(props.task.adapter_kind)}>
-        <AgentIcon kind={props.task.adapter_kind} size={12.5} />
-      </span>
-      {props.children}
-    </button>
+    <>
+      <button
+        type="button"
+        class={`actor-pill ${variant()}`}
+        data-color={props.color}
+        data-state={props.group === "running" ? "active" : undefined}
+        data-card-id={id()}
+        aria-pressed={appStore.expandedCardId === id()}
+        onClick={() => toggleExpandCard(id())}
+      >
+        <span class="actor-icon" aria-hidden="true">
+          {props.icon}
+        </span>
+        <span class="actor-name">{props.task.title}</span>
+        <Show when={props.task.squad_role === "lead"}>
+          <span class="actor-badge">Lead · {props.task.squad_phase || props.task.stage}</span>
+        </Show>
+        <span class="actor-agent" title={agentDisplayName(props.task.adapter_kind)}>
+          <AgentIcon kind={props.task.adapter_kind} size={12.5} />
+        </span>
+        {props.children}
+      </button>
+      <SquadProgress parentId={props.task.id} projectId={props.task.project_id} />
+    </>
   );
 }
 
@@ -81,7 +132,7 @@ export function WhoOverlay(props: { now: number }) {
   const decisions = () => decisionTasks();
   const readies = () => readyTasks();
   const runnings = () => runningTasks();
-  const decisionCount = () => decisions().length + (pendingPlan() ? 1 : 0);
+  const decisionCount = () => decisions().length + pendingPlans().length;
   const empty = () => decisionCount() + readies().length + runnings().length === 0;
 
   return (
@@ -114,27 +165,30 @@ export function WhoOverlay(props: { now: number }) {
             </Show>
 
             <WhoGroup group="decision" title={t("Decision", "待决策")} count={decisionCount()}>
-              <Show when={pendingPlan()}>
-                {(ps) => {
-                  const cid = () => `plan:${ps().plan.plan_id}`;
+              <For each={pendingPlans()}>
+                {({ plan, projectId }) => {
+                  const cid = `plan:${plan.plan_id}`;
                   return (
-                    <button
-                      type="button"
-                      class="actor-pill plan"
-                      data-color="orchid"
-                      data-card-id={cid()}
-                      aria-pressed={appStore.expandedCardId === cid()}
-                      onClick={() => toggleExpandCard(cid())}
-                    >
-                      <span class="actor-icon" aria-hidden="true">
-                        <PhIcon name="stack" size={15} />
-                      </span>
-                      <span class="actor-name">{ps().plan.original_prompt}</span>
-                      <span class="actor-badge mono">{ps().plan.items.length}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        class="actor-pill plan"
+                        data-color="orchid"
+                        data-card-id={cid}
+                        aria-pressed={appStore.expandedCardId === cid}
+                        onClick={() => toggleExpandCard(cid)}
+                      >
+                        <span class="actor-icon" aria-hidden="true">
+                          <PhIcon name="stack" size={15} />
+                        </span>
+                        <span class="actor-name">{plan.original_prompt}</span>
+                        <span class="actor-badge mono">{plan.items.length}</span>
+                      </button>
+                      <SquadProgress parentId={plan.plan_id} projectId={projectId} />
+                    </>
                   );
                 }}
-              </Show>
+              </For>
               <For each={decisions()}>
                 {(task) => (
                   <WhoRow

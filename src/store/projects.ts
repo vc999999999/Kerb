@@ -164,6 +164,7 @@ export async function deleteProjectById(projectId: string): Promise<void> {
         draft.tasks.filter((t) => t.project_id === projectId).map((t) => t.id),
       );
       draft.tasks = draft.tasks.filter((t) => t.project_id !== projectId);
+      draft.planSessions = draft.planSessions.filter((session) => session.projectId !== projectId);
       draft.coordinatorEvents = draft.coordinatorEvents.filter((e) => e.project_id !== projectId);
       for (const tid of removedTaskIds) {
         delete draft.taskDetails[tid];

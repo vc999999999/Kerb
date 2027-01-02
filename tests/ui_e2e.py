@@ -180,11 +180,13 @@ def run_flows(browser, url, tmp):
 
         expect(page.locator(".quick-dispatch-modal")).to_have_count(0)
         expect(page.locator(".inspector-sheet .focus-card.plan")).to_be_visible()
+        # Explicit solo planning keeps the full goal, including punctuation.
+        expect(page.locator(".focus-card.plan .plan-item")).to_have_count(1)
         expect(page.locator('.attention-dock [data-count="decision"]')).to_contain_text("1")
 
         page.keyboard.press("y")
         expect(page.locator(".focus-card.plan")).to_have_count(0)
-        expect(page.locator('.attention-dock [data-count="running"]')).to_contain_text("5")
+        expect(page.locator('.attention-dock [data-count="running"]')).to_contain_text("4")
 
         # Theme toggle via T: paper -> carbon -> paper
         page.keyboard.press("t")
@@ -193,7 +195,7 @@ def run_flows(browser, url, tmp):
         expect(page.locator("html")).to_have_attribute("data-theme", "paper")
 
         boot = invoke({"cmd": "get_bootstrap_state", "args": {}})["data"]
-        assert len(boot["tasks"]) == 6
+        assert len(boot["tasks"]) == 5
         assert all(task["worktree_path"].startswith("demo://") for task in boot["tasks"])
         for cmd, args in (
             ("add_project", {"repoPath": str(tmp)}),

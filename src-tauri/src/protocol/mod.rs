@@ -236,6 +236,14 @@ pub struct Task {
     pub adapter_kind: String,
     #[serde(default)]
     pub task_template: Option<String>,
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub squad_role: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub squad_phase: Option<String>,
     pub session_id: Option<String>,
     #[serde(default)]
     pub last_error_summary: Option<String>,

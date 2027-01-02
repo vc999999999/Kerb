@@ -4,9 +4,11 @@ import { appStore, setAppStore } from "./state";
 import type { BlockedKind, HarnessEvent, HubEnvelope, Task, TaskDetail } from "../types/protocol";
 import { errorMessage } from "../utils/errors";
 import { pushToast, showActionError } from "./notifications";
-import { attentionCapsules, taskGroup, visibleTasks } from "./selectors";
+import { attentionCapsules, cardGroup, hasTaskCard, taskGroup, visibleTasks } from "./selectors";
+import { syncLeadPlan, syncPlanEvent } from "./planSessions";
 
 export function upsertTask(task: Task): void {
+  let firstSnapshot = false;
   setAppStore(
     produce((draft) => {
       if (task.state === "deleted") {
@@ -16,6 +18,7 @@ export function upsertTask(task: Task): void {
       }
       const idx = draft.tasks.findIndex((t) => t.id === task.id);
       if (idx === -1) {
+        firstSnapshot = true;
         draft.tasks.unshift(task);
       } else {
         draft.tasks[idx] = task;
@@ -25,6 +28,7 @@ export function upsertTask(task: Task): void {
       }
     }),
   );
+  syncLeadPlan(task, firstSnapshot);
 }
 
 function advanceAttentionIfNeeded(cardId: string): void {
@@ -135,11 +139,11 @@ function recordEvent(event: HarnessEvent): void {
   );
 }
 
-function syncTaskCard(task: Task, previous: Task["state"] | undefined): void {
+function syncTaskCard(task: Task, previous: Task | undefined): void {
   const id = task.id;
   const cardId = `task:${id}`;
-  const group = taskGroup(task.state);
-  const changedGroup = previous !== undefined && taskGroup(previous) !== group;
+  const group = cardGroup(task);
+  const changedGroup = previous !== undefined && cardGroup(previous) !== group;
   if (group === "gone") {
     setAppStore(
       produce((draft) => {
@@ -172,14 +176,18 @@ const latestSequence = new Map<string, number>();
 export function applyEnvelope({ event, task, toast }: HubEnvelope): void {
   const key = event.task_id ?? "coordinator";
   const isNew = event.seq > (latestSequence.get(key) ?? -1);
-  const previous = task && appStore.tasks.find((t) => t.id === task.id);
+  const previous = appStore.tasks.find((t) => t.id === (task?.id ?? event.task_id));
   if (isNew) {
     latestSequence.set(key, event.seq);
     if (task) upsertTask(task);
   }
   recordEvent(event);
-  if (toast && isNew) pushToast(toast);
-  if (task && isNew) syncTaskCard(task, previous?.state);
+  if (!isNew || (task ?? previous)?.parent_task_id != null) return;
+  if (event.kind === "plan_proposed" || event.kind === "plan_confirmed") syncPlanEvent(event);
+  if (toast && (event.task_id == null || event.task_id === toast.task_id)) pushToast(toast);
+  if (task && (taskGroup(task.state) === "gone" || hasTaskCard(task))) {
+    syncTaskCard(task, previous);
+  }
 }
 
 async function runTaskAction(request: () => Promise<HubEnvelope>): Promise<void> {
@@ -255,10 +263,11 @@ export function resolveDecision(
 
 export async function simulateAlert(kind = "blocked_quota", taskId?: string): Promise<void> {
   if (appStore.mode !== "demo") return;
-  const fallbackTaskId =
-    taskId ??
-    visibleTasks().find((t) => t.state === "blocked" || t.state === "running")?.id ??
-    visibleTasks()[0]?.id;
+  const tasks = visibleTasks();
+  const fallbackTaskId = taskId
+    ? tasks.find((task) => task.id === taskId)?.id
+    : (tasks.find((t) => t.state === "blocked" || t.state === "running") ?? tasks[0])?.id;
+  if (!fallbackTaskId) return;
   const env = await kerbApi.simulateEvent(kind, fallbackTaskId);
   applyEnvelope(env);
   if (env.task) {

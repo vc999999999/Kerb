@@ -11,7 +11,8 @@
     "tauri:dev": "tauri dev",
     "tauri:dev:demo": "KERB_MODE=demo tauri dev",
     "tauri:build": "tauri build",
-    "test:e2e": "cargo build --locked --manifest-path src-tauri/Cargo.toml --example ui_bridge && python3 tests/ui_e2e.py"
+    "test:e2e": "cargo build --locked --manifest-path src-tauri/Cargo.toml --example ui_bridge && python3 tests/ui_e2e.py",
+    "test:squad-ui": "python3 tests/squad_ui.py"
   },
   "dependencies": {
     "@phosphor-icons/core": "^2.1.1",

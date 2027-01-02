@@ -31,8 +31,8 @@ export const SLASH_ITEMS = [
     key: "plan",
     labelEn: "Plan First",
     labelZh: "先出计划",
-    descEn: "Generate a reviewable multi-task plan before running",
-    descZh: "执行前先生成可审核的多任务计划",
+    descEn: "Review the plan before work starts",
+    descZh: "开工前先确认计划",
   },
 ] as const;
 

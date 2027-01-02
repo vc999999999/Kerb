@@ -3,4 +3,5 @@
 //! - `sandbox`: shared package cache env injection + optional macOS `sandbox-exec` wrapper
 
 pub mod sandbox;
+pub(crate) mod squad;
 pub mod vault_guard;

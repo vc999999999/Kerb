@@ -33,51 +33,69 @@ export function taskGroup(state: TaskState) {
   }
 }
 
-function scopedTasks(): Task[] {
-  if (appStore.activeProjectId === "all") {
-    return appStore.tasks;
-  }
-  return appStore.tasks.filter((t) => t.project_id === appStore.activeProjectId);
+// A Lead waiting on its plan is represented by the plan card, never a second
+// decision/running card. Children only appear inside Who, even without a parent snapshot.
+export function hasTaskCard(task: Task): boolean {
+  return (
+    task.parent_task_id == null &&
+    task.squad_phase !== "stopped" &&
+    taskGroup(task.state) !== "gone" &&
+    !appStore.planSessions.some((session) => session.plan.plan_id === task.id)
+  );
 }
 
 export function visibleTasks(): Task[] {
-  return scopedTasks().filter((t) => t.state !== "merged" && t.state !== "archived");
+  const scope = appStore.activeProjectId;
+  return appStore.tasks.filter((task) =>
+    (scope === "all" || task.project_id === scope) && hasTaskCard(task),
+  );
+}
+
+export function cardGroup(task: Task) {
+  if (
+    task.state === "done" && task.squad_role === "lead" &&
+    task.squad_phase && task.squad_phase !== "ready"
+  ) return "running";
+  return taskGroup(task.state);
 }
 
 export function runningTasks(): Task[] {
-  return scopedTasks().filter((task) => taskGroup(task.state) === "running");
+  return visibleTasks().filter((task) => cardGroup(task) === "running");
 }
 
 export function decisionTasks(): Task[] {
-  return scopedTasks().filter((task) => taskGroup(task.state) === "decision");
+  return visibleTasks().filter((task) => cardGroup(task) === "decision");
 }
 
 export function readyTasks(): Task[] {
-  return scopedTasks().filter((task) => taskGroup(task.state) === "ready");
+  return visibleTasks().filter((task) => cardGroup(task) === "ready");
 }
 
-export function pendingPlan() {
-  const session = appStore.activePlanSession;
-  if (!session) return null;
+export function pendingPlans() {
   const scope = appStore.activeProjectId;
-  return scope === "all" || session.projectId === scope ? session : null;
+  return appStore.planSessions.filter((session) => scope === "all" || session.projectId === scope);
+}
+
+export function activePlanSession() {
+  const sessions = pendingPlans();
+  return sessions.find((session) => `plan:${session.plan.plan_id}` === appStore.expandedCardId)
+    ?? sessions[0];
 }
 
 export function projectTaskCounts(projectId: string) {
   const counts = { decision: 0, ready: 0, running: 0 };
   for (const task of appStore.tasks) {
-    if (task.project_id !== projectId) continue;
-    const group = taskGroup(task.state);
+    if (task.project_id !== projectId || !hasTaskCard(task)) continue;
+    const group = cardGroup(task);
     if (group !== "gone") counts[group]++;
   }
-  if (appStore.activePlanSession?.projectId === projectId) counts.decision++;
+  counts.decision += appStore.planSessions.filter((session) => session.projectId === projectId).length;
   return counts;
 }
 
 export function allCapsules(): CapsuleItem[] {
   const list: CapsuleItem[] = [];
-  const session = pendingPlan();
-  if (session) {
+  for (const session of pendingPlans()) {
     const { plan, projectId } = session;
     list.push({ kind: "plan", id: `plan:${plan.plan_id}`, plan, projectId });
   }

@@ -10,9 +10,25 @@ use std::{io, process::ExitStatus, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::{
     process::{ChildStderr, ChildStdin, ChildStdout, Command},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
 };
+
+tokio::task_local! {
+    static TURN_LIFETIME: mpsc::Sender<()>;
+}
+
+/// Retain the runtime's active slot through process reaping even on early
+/// protocol errors or unwinding, where dropping ManagedChild only requests kill.
+pub(super) async fn run_reaped<T: Send + 'static>(
+    turn: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let (lifetime, mut reaped) = mpsc::channel(1);
+    let result = tokio::spawn(TURN_LIFETIME.scope(lifetime, turn)).await;
+    // The channel carries no messages. It closes with the last child waiter.
+    reaped.recv().await;
+    result
+}
 
 pub(super) fn adapter_command(spawn: &AcpSpawnConfig, stdin: Stdio) -> Command {
     let mut cmd = Command::new(&spawn.program);
@@ -96,7 +112,11 @@ impl ManagedChild {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let lifetime = TURN_LIFETIME.try_with(Clone::clone).ok();
         let waiter = tokio::spawn(async move {
+            let _lifetime = lifetime;
+            #[cfg(unix)]
+            let group = group;
             tokio::select! {
                 res = child.wait() => res,
                 signal = request => {
@@ -109,7 +129,9 @@ impl ManagedChild {
                     }
                     #[cfg(not(unix))]
                     let _ = signal;
-                    child.start_kill()?;
+                    #[cfg(unix)]
+                    group.signal(libc::SIGKILL);
+                    let _ = child.start_kill();
                     child.wait().await
                 }
             }
@@ -153,4 +175,25 @@ impl ManagedChild {
         }
         let _ = self.wait().await;
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn dropped_child_is_reaped_before_turn_returns() {
+    let pid = run_reaped(async {
+        let mut child = ManagedChild::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "echo $$; exec sleep 30"])
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let pid = lines.next_line().await.unwrap().unwrap();
+        // Simulate an early return without an explicit kill or wait.
+        pid.parse::<i32>().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
 }

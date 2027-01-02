@@ -14,7 +14,7 @@ use crate::protocol::{
     new_id, truncate_chars as truncate_cmd, EventKind, EventSource, GlobalSettings, NewEvent,
 };
 use crate::quota::{self, QuotaBreach};
-use crate::security::{sandbox, vault_guard};
+use crate::security::{sandbox, squad, vault_guard};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -196,7 +196,9 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
     } = ctx;
     let permission_policy =
         normalize_permission_policy(&store.get_global_settings().permission_policy);
-    let use_read_only = permission_policy == "strict"
+    let role = task.squad_role.as_deref();
+    let use_read_only = squad::read_only(role)
+        || permission_policy == "strict"
         || matches!(task.task_template.as_deref(), Some("data" | "brief"));
     let req_sandbox = if use_read_only {
         "read-only"
@@ -217,6 +219,9 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
         SessionAnchor::Current,
     );
 
+    if cancel_rx.try_recv().is_ok() {
+        return Ok(TurnOutcome::default());
+    }
     let mut child = turn::spawn_cli(
         &store,
         &hub,
@@ -426,6 +431,13 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
                         "approvalsReviewer": "user",
                         "sandbox": req_sandbox
                     });
+                    if role.is_some() {
+                        // Only the local command/file approval protocols are guarded.
+                        args["config"] = json!({
+                            "mcp_servers": {},
+                            "features": {"apps": false, "multi_agent": false, "plugins": false}
+                        });
+                    }
                     let method = if let Some(sid) = &task.session_id {
                         args["threadId"] = json!(sid);
                         "thread/resume"
@@ -531,7 +543,8 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
             let command = params["command"].as_str();
             let paths = change_paths(item);
             let file = method == "item/fileChange/requestApproval";
-            let risk = custom_vault.inspect(
+            let risk = custom_vault.inspect_for_task(
+                &task,
                 if file { "write_file" } else { "bash" },
                 command,
                 &paths,
@@ -563,6 +576,23 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
                 || params["reason"]
                     .as_str()
                     .is_some_and(|r| r.contains("without sandbox"));
+            // Only a validated bridge command may need to reach the Unix socket
+            // outside the read-only sandbox. Never grant a broader permission.
+            if role.is_some()
+                && (!params["additionalPermissions"].is_null()
+                    || !params["networkApprovalContext"].is_null()
+                    || (wants_escalation && (file || !squad::is_control(role, command)))
+                    || item["command"].as_str().is_some_and(|cmd| {
+                        file || squad::inspect(role, "bash", Some(cmd)).is_some()
+                    }))
+            {
+                send(
+                    &mut stdin,
+                    json!({ "id": msg["id"], "result": { "decision": "decline" } }),
+                )
+                .await?;
+                continue;
+            }
             let can_accept = params["availableDecisions"]
                 .as_array()
                 .is_none_or(|a| a.iter().any(|x| x == "accept"));
@@ -705,6 +735,16 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
         let item = &params["item"];
         let kind = item["type"].as_str().unwrap_or("");
         let id = item["id"].as_str().unwrap_or("");
+        if role.is_some()
+            && matches!(method, "item/started" | "item/completed")
+            && matches!(
+                kind,
+                "mcpToolCall" | "collabAgentToolCall" | "dynamicToolCall"
+            )
+        {
+            let _ = child.kill().await;
+            return Err("小队任务禁止使用未受控的外部工具".into());
+        }
         if method == "item/started" && matches!(kind, "commandExecution" | "fileChange") {
             started.insert(id.to_owned(), item.clone());
             final_answer = false;
@@ -748,6 +788,17 @@ async fn run_codex_turn(ctx: AdapterRunContext) -> Result<TurnOutcome, String> {
                 .as_str()
                 .or_else(|| original["command"].as_str());
             let paths = change_paths(item);
+            // A server can omit approval for commands it classifies as safe.
+            // Treat an unguarded role violation as a failure, even if this ID
+            // previously received approval for a different command.
+            if item["status"] != "declined" {
+                if let Some(denial) =
+                    vault_guard::inspect_squad(&task, kind, command, &paths, &spawn.cwd)
+                {
+                    let _ = child.kill().await;
+                    return Err(format!("{}，请核对是否已执行", denial.reason));
+                }
+            }
             if let Some(token) = sampling.finish(id) {
                 publish(
                     EventKind::StateChanged,

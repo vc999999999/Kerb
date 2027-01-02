@@ -10,14 +10,168 @@ use crate::adapters::opencode_acp::AcpSpawnConfig;
 use crate::adapters::{resolve_named_binary, AdapterRunContext, AgentAdapter, TurnOutcome};
 use crate::event_hub::EventHub;
 use crate::protocol::{GlobalSettings, Task};
-use crate::security::{sandbox, vault_guard};
+use crate::security::{sandbox, squad, vault_guard};
 use crate::store::EventStore;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::mpsc};
 
 pub struct ClaudeCodeAdapter;
+
+/// Squad turns use Claude's SDK control channel, not just `assistant` events
+/// (those are notifications, not a permission barrier).
+pub(super) struct SquadControl {
+    prompt: Option<String>,
+}
+
+impl SquadControl {
+    pub fn prepare(spawn: &mut AcpSpawnConfig, task: &Task) -> Result<Self, String> {
+        let args = &mut spawn.args;
+        if args.len() < 2 || args[args.len() - 2] != "--" {
+            return Err("Claude 小队任务缺少受控的启动参数".into());
+        }
+        let prompt = args.pop();
+        args.pop();
+        if let Some(i) = args.iter().position(|a| a == "--permission-mode") {
+            if i + 1 >= args.len() {
+                return Err("Claude 权限模式参数缺失".into());
+            }
+            args.drain(i..i + 2);
+        }
+        let tools = if squad::read_only(task.squad_role.as_deref()) {
+            "Read,Glob,Grep,Bash"
+        } else {
+            "Read,Glob,Grep,Bash,Write,Edit"
+        };
+        args.extend(
+            [
+                "--input-format",
+                "stream-json",
+                "--permission-prompt-tool",
+                "stdio",
+                "--permission-mode",
+                "default",
+                "--tools",
+                tools,
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+            ]
+            .map(str::to_owned),
+        );
+        Ok(Self { prompt })
+    }
+
+    pub fn initializing(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    async fn send(stdin: &mut ChildStdin, msg: Value) -> Result<(), String> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stdin.write_all(format!("{msg}\n").as_bytes()),
+        )
+        .await
+        .map_err(|_| "Claude 权限通道超时")?
+        .map_err(|err| format!("Claude 权限通道写入失败：{err}"))
+    }
+
+    pub async fn initialize(&self, stdin: &mut ChildStdin) -> Result<(), String> {
+        Self::send(
+            stdin,
+            json!({
+                "type": "control_request", "request_id": "kerb-init",
+                "request": {"subtype": "initialize", "hooks": {
+                    "PreToolUse": [{"hookCallbackIds": ["kerb-guard"]}]
+                }}
+            }),
+        )
+        .await
+    }
+
+    pub async fn handle(
+        &mut self,
+        msg: &Value,
+        stdin: &mut Option<ChildStdin>,
+        task: &Task,
+        vault: &vault_guard::GuardRules,
+        cwd: &std::path::Path,
+        policy: &str,
+    ) -> Result<(), String> {
+        let kind = msg["type"].as_str().unwrap_or("");
+        if self.prompt.is_some() {
+            if kind == "system" {
+                return Ok(());
+            }
+            if kind != "control_response"
+                || msg["response"]["request_id"] != "kerb-init"
+                || msg["response"]["subtype"] != "success"
+            {
+                return Err("Claude 未确认小队权限通道".into());
+            }
+            return Self::send(stdin.as_mut().ok_or("Claude 缺少 stdin")?, json!({
+                "type": "user", "message": {"role": "user", "content": self.prompt.take()},
+                "parent_tool_use_id": null, "session_id": task.session_id.as_deref().unwrap_or("")
+            })).await;
+        }
+        if kind == "result" {
+            stdin.take();
+        }
+        if kind != "control_request" {
+            return Ok(());
+        }
+        let request = &msg["request"];
+        let hook = request["subtype"] == "hook_callback"
+            && request["callback_id"] == "kerb-guard"
+            && request["input"]["hook_event_name"] == "PreToolUse";
+        let (tool, input) = if hook {
+            (
+                &request["input"]["tool_name"],
+                &request["input"]["tool_input"],
+            )
+        } else if request["subtype"] == "can_use_tool" {
+            (&request["tool_name"], &request["input"])
+        } else {
+            return Err("Claude 请求了未知的小队权限".into());
+        };
+        let name = tool.as_str().ok_or("Claude 缺少工具名称")?;
+        let command = input["command"].as_str();
+        let paths = run_tool_paths(input, &["file_path", "path", "filePath"]);
+        let risk = vault.inspect_for_task(task, name, command, &paths, cwd);
+        let denied = !input.is_object()
+            || input["dangerouslyDisableSandbox"] == true
+            || input["run_in_background"] == true
+            || risk
+                .as_ref()
+                .is_some_and(|r| r.is_squad_denial() || !policy.eq_ignore_ascii_case("bypass"));
+        let response = if hook {
+            if denied {
+                json!({"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                    "permissionDecisionReason": "Kerb 小队权限限制"
+                }})
+            } else {
+                // Defer to Claude's normal permissions, including can_use_tool.
+                json!({})
+            }
+        } else if denied || policy.eq_ignore_ascii_case("strict") {
+            json!({"behavior": "deny", "message": "Kerb 小队权限限制"})
+        } else {
+            json!({"behavior": "allow", "updatedInput": input})
+        };
+        Self::send(
+            stdin.as_mut().ok_or("Claude 权限通道已关闭")?,
+            json!({
+                "type": "control_response", "response": {
+                    "subtype": "success", "request_id": msg["request_id"], "response": response
+                }
+            }),
+        )
+        .await
+    }
+}
 
 #[async_trait::async_trait]
 impl AgentAdapter for ClaudeCodeAdapter {

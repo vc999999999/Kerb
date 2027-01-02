@@ -74,7 +74,36 @@ pub fn diff_working_tree_via_temp_index(worktree_path: &Path) -> Result<String, 
         // Git's well-known empty tree OID handles unborn repositories with no HEAD commit.
         "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     };
-    run_git_with_env(worktree_path, &["add", "-A"], Some(&tmp_idx))?;
+    diff_temp_index(worktree_path, &tmp_idx, base)
+}
+
+/// Compare the final working contents to a pinned commit, not just to the current HEAD.
+/// Start with the worktree's own index so even force-added ignored paths are included.
+pub(super) fn diff_working_tree_against(
+    worktree_path: &Path,
+    base_oid: &str,
+) -> Result<String, WorktreeError> {
+    if !is_valid_oid(base_oid) {
+        return Err(WorktreeError::Git("无效的基线提交".into()));
+    }
+    let index = super::run_git(
+        worktree_path,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?;
+    let tmp_idx = std::env::temp_dir().join(format!("kerb-squad-idx-{}", new_id()));
+    let _guard = TempIndexGuard(tmp_idx.clone());
+    if Path::new(&index).try_exists()? {
+        std::fs::copy(index, &tmp_idx)?;
+    }
+    diff_temp_index(worktree_path, &tmp_idx, base_oid)
+}
+
+fn diff_temp_index(
+    worktree_path: &Path,
+    tmp_idx: &Path,
+    base: &str,
+) -> Result<String, WorktreeError> {
+    run_git_with_env(worktree_path, &["add", "-A"], Some(tmp_idx))?;
     // Porcelain diff runs `diff.<driver>.textconv`, attribute external diff drivers and
     // `diff.external` by default, each an arbitrary repo-configured program.
     run_git_with_env(
@@ -86,13 +115,16 @@ pub fn diff_working_tree_via_temp_index(worktree_path: &Path) -> Result<String, 
             "--no-ext-diff",
             "--unified=3",
             "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             base,
+            "--",
         ],
-        Some(&tmp_idx),
+        Some(tmp_idx),
     )
 }
 
-fn is_valid_oid(oid: &str) -> bool {
+pub(super) fn is_valid_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

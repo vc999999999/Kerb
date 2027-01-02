@@ -5,6 +5,8 @@ pub mod memory;
 pub mod migrations;
 mod projection;
 mod seed;
+#[cfg(test)]
+mod squad_tests;
 
 use projection::apply_projection;
 
@@ -13,7 +15,8 @@ const PROJECT_COLS: &str =
 const TASK_COLS: &str = "id, project_id, title, state, blocked_kind, stage, \
     worktree_path, branch_name, adapter_kind, task_template, session_id, last_error_summary, \
     quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors, \
-    disk_usage_bytes, unread_alert, muted, created_at, updated_at";
+    disk_usage_bytes, unread_alert, muted, created_at, updated_at, \
+    parent_task_id, squad_role, base_ref, squad_phase";
 const EVENT_COLS: &str =
     "seq, event_id, task_id, project_id, source, kind, payload_json, created_at";
 const CHECKPOINT_COLS: &str =
@@ -49,6 +52,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("Not found: {0}")]
     NotFound(String),
+    #[error("小队已停止，拒绝过期的任务状态变更")]
+    SquadStopped,
     #[error("Lock poisoned")]
     LockPoisoned,
 }
@@ -257,6 +262,46 @@ impl EventStore {
         quota_max_errors: i64,
         disk_usage_bytes: i64,
     ) -> Result<Task, StoreError> {
+        self.insert_task_row_squad(
+            project_id,
+            title,
+            state,
+            stage,
+            worktree_path,
+            branch_name,
+            adapter_kind,
+            task_template,
+            quota_disk_limit_bytes,
+            quota_timeout_secs,
+            quota_max_errors,
+            disk_usage_bytes,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_task_row_squad(
+        &self,
+        project_id: &str,
+        title: &str,
+        state: TaskState,
+        stage: &str,
+        worktree_path: &str,
+        branch_name: &str,
+        adapter_kind: &str,
+        task_template: Option<&str>,
+        quota_disk_limit_bytes: i64,
+        quota_timeout_secs: i64,
+        quota_max_errors: i64,
+        disk_usage_bytes: i64,
+        parent_task_id: Option<&str>,
+        squad_role: Option<&str>,
+        base_ref: Option<&str>,
+        squad_phase: Option<&str>,
+    ) -> Result<Task, StoreError> {
         let now = now_rfc3339();
         let id = new_id();
         let tpl_kind = task_template.unwrap_or("feat");
@@ -266,8 +311,10 @@ impl EventStore {
                 id, project_id, title, state, blocked_kind, stage,
                 worktree_path, branch_name, adapter_kind, task_template, template_kind, session_id,
                 quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors,
-                disk_usage_bytes, unread_alert, muted, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14, 0, 0, ?15, ?15)",
+                disk_usage_bytes, unread_alert, muted, created_at, updated_at,
+                parent_task_id, squad_role, base_ref, squad_phase
+            ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, NULL,
+                      ?11, ?12, ?13, ?14, 0, 0, ?15, ?15, ?16, ?17, ?18, ?19)",
             params![
                 id,
                 project_id,
@@ -283,10 +330,36 @@ impl EventStore {
                 quota_timeout_secs,
                 quota_max_errors,
                 disk_usage_bytes,
-                now
+                now,
+                parent_task_id,
+                squad_role,
+                base_ref,
+                squad_phase
             ],
         )?;
         Self::get_task_with_conn(&conn, &id)
+    }
+
+    pub fn list_children(&self, parent_id: &str) -> Result<Vec<Task>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM tasks
+             WHERE parent_task_id = ?1 AND state != 'deleted' ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([parent_id], row_to_task)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Only one caller can advance a lead from the expected phase. A stop is terminal.
+    pub fn set_squad_phase(&self, id: &str, from: &str, to: &str) -> Result<bool, StoreError> {
+        let changed = self.conn().execute(
+            "UPDATE tasks SET squad_phase = ?3, updated_at = ?4,
+                unread_alert = CASE WHEN ?3 = 'stopped' THEN 0 ELSE unread_alert END
+             WHERE id = ?1 AND parent_task_id IS NULL AND squad_role = 'lead'
+               AND squad_phase = ?2 AND squad_phase != 'stopped'",
+            params![id, from, to, now_rfc3339()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Atomically appends an event to the append-only `events` table and updates
@@ -307,7 +380,17 @@ impl EventStore {
         let payload_json = serde_json::to_string(&stored_payload)?;
 
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(task_id) = input.task_id.as_deref() {
+            if let Err(err) =
+                projection::guard_squad_transition(&tx, task_id, input.kind, &stored_payload)
+            {
+                if spill_meta.is_some() {
+                    self.remove_blob_files(&[event_id]);
+                }
+                return Err(err);
+            }
+        }
 
         tx.execute(
             "INSERT INTO events (event_id, task_id, project_id, source, kind, payload_json, created_at)
@@ -369,8 +452,8 @@ impl EventStore {
         Ok((event, updated_task))
     }
 
-    /// Scans tasks left in `running`/`reviewing`/`queued` after an app restart or crash
-    /// and emits `crash_recovered` events transitioning them to `failed` ("应用重启中断 · 待恢复").
+    /// Recover interrupted background tasks and finish any interrupted squad
+    /// cancellation. Other blocked tasks are still waiting for a human decision.
     pub fn reconcile_interrupted_tasks(&self) -> Result<usize, StoreError> {
         if self.is_demo() {
             return Ok(0);
@@ -379,7 +462,9 @@ impl EventStore {
             let conn = self.conn();
             let mut stmt = conn.prepare(
                 "SELECT id, project_id, state, session_id, worktree_path
-                 FROM tasks WHERE state IN ('running', 'reviewing', 'queued')",
+                 FROM tasks WHERE state IN ('running', 'reviewing', 'queued')
+                    OR (state = 'blocked' AND (squad_phase = 'stopped' OR parent_task_id IN
+                        (SELECT id FROM tasks WHERE squad_phase = 'stopped')))",
             )?;
             let rows = stmt
                 .query_map([], |row| {
@@ -398,9 +483,9 @@ impl EventStore {
         let count = interrupted.len();
         for (task_id, project_id, from_state, session_id, wt_path) in interrupted {
             let resumable = session_id.is_some() || crate::worktree::is_real_worktree(&wt_path);
-            self.append_event(NewEvent {
-                task_id: Some(task_id),
-                project_id,
+            let result = self.append_event(NewEvent {
+                task_id: Some(task_id.clone()),
+                project_id: project_id.clone(),
                 source: EventSource::Harness,
                 kind: EventKind::CrashRecovered,
                 payload: json!({
@@ -409,7 +494,23 @@ impl EventStore {
                     "resumable": resumable,
                     "session_id": session_id
                 }),
-            })?;
+            });
+            // The app may have exited after the stop CAS but before cancellation
+            // reached every member. Finish cancelling instead of offering a retry.
+            match result {
+                Err(StoreError::SquadStopped) => {
+                    self.append_event(NewEvent {
+                        task_id: Some(task_id),
+                        project_id,
+                        source: EventSource::Harness,
+                        kind: EventKind::StateChanged,
+                        payload: json!({"from": from_state, "to": "failed", "stage": "小队已停止"}),
+                    })?;
+                }
+                other => {
+                    other?;
+                }
+            }
         }
         Ok(count)
     }
@@ -815,13 +916,10 @@ impl EventStore {
 
     pub fn list_tasks_by_project(&self, project_id: &str) -> Result<Vec<Task>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, title, state, blocked_kind, stage,
-                    worktree_path, branch_name, adapter_kind, task_template, session_id, last_error_summary,
-                    quota_disk_limit_bytes, quota_timeout_secs, quota_max_errors,
-                    disk_usage_bytes, unread_alert, muted, created_at, updated_at
-             FROM tasks WHERE project_id = ?1 AND state != 'deleted' ORDER BY updated_at DESC, created_at ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM tasks
+             WHERE project_id = ?1 AND state != 'deleted' ORDER BY updated_at DESC, created_at ASC"
+        ))?;
         let tasks = stmt
             .query_map(params![project_id], row_to_task)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1382,6 +1480,10 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         muted: muted_i != 0,
         created_at: row.get(18)?,
         updated_at: row.get(19)?,
+        parent_task_id: row.get(20)?,
+        squad_role: row.get(21)?,
+        base_ref: row.get(22)?,
+        squad_phase: row.get(23)?,
     })
 }
 

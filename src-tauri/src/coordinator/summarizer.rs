@@ -7,7 +7,7 @@ use crate::worktree::WorktreeDiffSummary;
 
 const MAX_ACCEPTANCE_SUMMARY_CHARS: usize = 120;
 
-fn first_sentences(raw: &str, max_sentences: usize, max_chars: usize) -> String {
+pub(super) fn first_sentences(raw: &str, max_sentences: usize, max_chars: usize) -> String {
     let cleaned = raw
         .lines()
         .map(str::trim)

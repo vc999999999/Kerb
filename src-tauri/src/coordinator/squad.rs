@@ -90,7 +90,7 @@ impl<'a> Seat<'a> {
             Self::Lead(pool) => format!(
                 "你是只读 Lead（兼任独立审查会话），工程师池：{}。先只读检索仓库，核实真实路径和依赖。禁止改文件。\
                  通过终端执行 {cli} plan {} '[{{\"title\":\"任务名\",\"prompt\":\"工程目标和验证要求\",\"scope_hint\":\"src/path\"}}]' \
-                 提交完整工程计划（JSON 数组，路径可空，多个相对路径用逗号分隔）。成功后立即结束本轮，等人确认。原始需求：", pool[1..].join(", "), task.id),
+                 提交完整工程计划（JSON 数组必须整体用单引号包裹，不要改用双引号，否则其中的 $ 或反引号会被拒绝；路径可空，多个相对路径用逗号分隔）。成功后立即结束本轮，等人确认。原始需求：", pool[1..].join(", "), task.id),
             Self::Child{role:"reviewer",parent,base,..} => format!(
                 "只读审查。执行 {cli} diff {parent} 并检查完整补丁；如有截断用 git diff 和源文件复核。确认 HEAD 为 {}。\
                  仅在通过时最后一行单独写 APPROVE {}，否则列出具体问题。不得修改代码。",base.unwrap_or_default(),base.unwrap_or_default()),
@@ -259,6 +259,7 @@ pub fn confirm(
     let start = initial(store, id)?;
     let cli = ctl();
     let prompt=format!("你是只读 Lead。原始需求：{}\n用户确认的工程计划：{}\n工程师池：{}，首席兼审查。\
+        桥接命令的参数一律用单引号包裹，不要用双引号。\
         逐项执行 {cli} spawn --parent {id} --role engineer --title '计划原名' [--adapter 成员] [--base-ref 前序分支]。\
         用 {cli} wait 子任务ID... 等待；仅对未完成项继续等待。收到 interrupted_by_human 先处理人类指令。\
         用 {cli} diff 子任务ID 查补丁；失败或审查打回用 {cli} steer 子任务ID '修正要求' 并重新等待。\
@@ -456,8 +457,10 @@ pub fn spawn(
             }
             item.adapter_kind = Some(adapter.into());
             if let Some(reference) = base.as_deref() {
+                // Latest first, like prepare_review: a reworked engineer is the relay source.
                 let source = children
                     .iter()
+                    .rev()
                     .find(|t| {
                         t.squad_role.as_deref() == Some("engineer")
                             && (t.branch_name == reference

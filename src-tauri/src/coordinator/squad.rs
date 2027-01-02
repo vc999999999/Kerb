@@ -445,6 +445,24 @@ pub fn spawn(
                 &item.scope_hint,
                 None,
             )?;
+            // A verified delivery is final. Spawning the same item again would start
+            // a fresh branch from the default base and silently drop the reviewed
+            // commits, so rework goes through `steer`. A failed attempt may be
+            // started over.
+            if children
+                .iter()
+                .rev()
+                .filter(|t| t.squad_role.as_deref() == Some("engineer"))
+                .any(|t| {
+                    t.state == TaskState::Done
+                        && initial(store, &t.id).is_ok_and(|v| v["assignment"] == item.title)
+                })
+            {
+                return Err(format!(
+                    "{} 已完成并通过校验，请用 steer 返工，不要重复派发",
+                    item.title
+                ));
+            }
             let adapter = req
                 .adapter
                 .filter(|a| *a != "auto")

@@ -261,6 +261,71 @@ async fn wait_wakes_only_for_addressed_human_input() {
     );
 }
 
+/// A delivered plan item is closed: spawning it again would start a fresh
+/// branch from the default base and drop the reviewed commits, so rework goes
+/// through steer. A failed attempt may be started over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_refuses_to_redispatch_a_delivered_item_but_allows_a_failed_one() {
+    let store = Arc::new(EventStore::demo().unwrap());
+    let hub = Arc::new(EventHub::new(64));
+    let runtime = Arc::new(RuntimeManager::new(store.clone(), hub.clone()));
+    let sock = PathBuf::from(format!("/tmp/kerb-{}.sock", new_id()));
+    let _bridge =
+        start_lead_bridge(store.clone(), hub.clone(), runtime.clone(), sock.clone()).unwrap();
+    let pid = store.list_projects().unwrap().remove(0).id;
+    let lead = dispatch(&store, &hub, &runtime, &pid).await;
+    assert_eq!(
+        send(
+            &sock,
+            json!({"cmd":"plan","parent_task_id":lead.id,"items":[
+                {"title":"A","prompt":"fix","scope_hint":"src"},
+                {"title":"B","prompt":"other","scope_hint":"tests"}]})
+        )["ok"],
+        true
+    );
+    let plan = pending(&store, &lead.id);
+    squad::confirm(&store, &hub, &runtime, &pid, &lead.id, &plan.items).unwrap();
+    let spawn = |title: &str| {
+        send(
+            &sock,
+            json!({"cmd":"spawn","parent_task_id":lead.id,"squad_role":"engineer","title":title}),
+        )
+    };
+    let close = |task: &Value, kind: EventKind, source: EventSource| {
+        coordinator::append_and_broadcast(
+            &store,
+            &hub,
+            NewEvent {
+                task_id: Some(task["data"]["id"].as_str().unwrap().into()),
+                project_id: pid.clone(),
+                source,
+                kind,
+                payload: json!({"summary":"closed"}),
+            },
+        )
+        .unwrap();
+    };
+
+    let a = spawn("A");
+    assert_eq!(a["ok"], true, "{a}");
+    let b = spawn("B");
+    assert_eq!(b["ok"], true, "{b}");
+    close(&b, EventKind::Error, EventSource::Harness);
+    close(&a, EventKind::AcceptanceReady, EventSource::Coordinator);
+
+    let again = spawn("A");
+    assert_eq!(again["ok"], false, "{again}");
+    assert!(
+        again["error"].as_str().is_some_and(|e| e.contains("steer")),
+        "{again}"
+    );
+    assert_eq!(store.list_children(&lead.id).unwrap().len(), 2);
+
+    let restarted = spawn("B");
+    assert_eq!(restarted["ok"], true, "{restarted}");
+    assert_ne!(restarted["data"]["id"], b["data"]["id"]);
+}
+
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {

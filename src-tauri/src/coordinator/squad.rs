@@ -457,8 +457,10 @@ pub fn spawn(
             }
             item.adapter_kind = Some(adapter.into());
             if let Some(reference) = base.as_deref() {
+                // Latest first, like prepare_review: a reworked engineer is the relay source.
                 let source = children
                     .iter()
+                    .rev()
                     .find(|t| {
                         t.squad_role.as_deref() == Some("engineer")
                             && (t.branch_name == reference

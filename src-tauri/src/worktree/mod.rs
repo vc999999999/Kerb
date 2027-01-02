@@ -208,17 +208,25 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     run_git_with_env(repo_dir, args, None)
 }
 
-/// `-c filter.<name>.clean=` overrides for every configured clean filter except git-lfs.
-/// A clean filter runs an arbitrary command, and the shadow-index paths call `git add -A`
-/// outside any agent approval chain, so a repo-configured filter would execute there.
+/// `-c` overrides that turn every configured filter driver except git-lfs into a no-op.
+/// A filter runs an arbitrary program, and the shadow-index paths call `git add -A` and
+/// `git checkout-index` outside any agent approval chain, so a repo-configured driver would
+/// execute there. `process` counts: git prefers it over `clean` and `smudge`, and a
+/// `smudge`-only driver runs on restore. `required=false` keeps git from dying on a
+/// neutralised driver, so the snapshot holds the raw worktree bytes instead.
 fn no_filter_overrides(repo_dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(listing) = run_git(
         repo_dir,
-        &["config", "--get-regexp", r"^filter\..*\.clean$"],
+        &[
+            "config",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        ],
     ) else {
         return out;
     };
+    let mut neutralised: Vec<&str> = Vec::new();
     for line in listing.lines() {
         let Some((key, command)) = line.split_once(' ') else {
             continue;
@@ -228,6 +236,19 @@ fn no_filter_overrides(repo_dir: &Path) -> Vec<String> {
         }
         out.push("-c".to_string());
         out.push(format!("{key}="));
+        let driver = key
+            .strip_prefix("filter.")
+            .and_then(|rest| rest.rsplit_once('.'))
+            .map(|(driver, _)| driver);
+        if let Some(driver) = driver {
+            if !neutralised.contains(&driver) {
+                neutralised.push(driver);
+            }
+        }
+    }
+    for driver in neutralised {
+        out.push("-c".to_string());
+        out.push(format!("filter.{driver}.required=false"));
     }
     out
 }
